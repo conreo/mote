@@ -24,6 +24,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub const PROTO_V2: u8 = 2;
 pub const CIPHER_SUITE_MLKEM768_X25519_ED25519: u8 = 2;
+pub const CIPHER_SUITE_MLKEM768_X25519_SK_ED25519: u8 = 3;
 
 pub const MLKEM768_EK_LEN: usize = 1184;
 pub const MLKEM768_CT_LEN: usize = 1088;
@@ -1120,8 +1121,16 @@ impl SessionKeysV2 {
 // 5. Hybrid Post-Quantum 3-Message Handshake (`ClientHello2` / `ServerHello2` / `ClientConfirm2`)
 // ============================================================================
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkHelloMeta {
+    pub application: String,
+    pub flags: u8,
+    pub counter: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct ClientHello2 {
+    pub cipher_suite: u8,
     pub client_pub: [u8; 32],
     pub expected_server_pub: [u8; 32],
     pub client_x25519_pub: [u8; 32],
@@ -1131,10 +1140,13 @@ pub struct ClientHello2 {
     pub requested_caps: u32,
     pub session_name: String,
     pub cert_bytes: Vec<u8>,
+    pub sk_auth: Option<SkHelloMeta>,
     pub signature: [u8; 64],
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_ch2_unsigned(
+    cipher_suite: u8,
     client_pub: &[u8; 32],
     expected_server_pub: &[u8; 32],
     client_x25519_pub: &[u8; 32],
@@ -1151,7 +1163,7 @@ fn build_ch2_unsigned(
     }
     let mut b = Vec::with_capacity(1340 + sn.len() + cert_bytes.len());
     b.push(PROTO_V2);
-    b.push(CIPHER_SUITE_MLKEM768_X25519_ED25519);
+    b.push(cipher_suite);
     b.extend_from_slice(client_pub);
     b.extend_from_slice(expected_server_pub);
     b.extend_from_slice(client_x25519_pub);
@@ -1196,7 +1208,11 @@ pub fn decode_and_verify_client_hello2(raw: &[u8]) -> Result<ClientHello2, Mote2
     if raw.len() < min_len || raw.len() > 8192 {
         return Err(Mote2CryptoError::BadPacket);
     }
-    if raw[0] != PROTO_V2 || raw[1] != CIPHER_SUITE_MLKEM768_X25519_ED25519 {
+    let cipher_suite = raw[1];
+    if raw[0] != PROTO_V2
+        || (cipher_suite != CIPHER_SUITE_MLKEM768_X25519_ED25519
+            && cipher_suite != CIPHER_SUITE_MLKEM768_X25519_SK_ED25519)
+    {
         return Err(Mote2CryptoError::BadPacket);
     }
     let client_pub: [u8; 32] = raw[2..34].try_into().unwrap();
@@ -1220,23 +1236,74 @@ pub fn decode_and_verify_client_hello2(raw: &[u8]) -> Result<ClientHello2, Mote2
     let c_off = off + 37 + sn_len;
     let cert_len = u16::from_le_bytes(raw[c_off..c_off + 2].try_into().unwrap()) as usize;
     let unsigned_end = c_off + 2 + cert_len;
-    if cert_len > 2048 || unsigned_end + 64 != raw.len() {
+    if cert_len > 2048 || unsigned_end > raw.len() {
         return Err(Mote2CryptoError::BadPacket);
     }
-    let signature: [u8; 64] = raw[unsigned_end..].try_into().unwrap();
-    let sig_ok = if 8 + unsigned_end <= 1600 {
-        let mut stack_in = [0u8; 1600];
-        stack_in[..8].copy_from_slice(b"MOTE2-CH");
-        stack_in[8..8 + unsigned_end].copy_from_slice(&raw[..unsigned_end]);
-        verify_ed25519(&client_pub, &stack_in[..8 + unsigned_end], &signature)
+
+    let (signature, sk_auth) = if cipher_suite == CIPHER_SUITE_MLKEM768_X25519_ED25519 {
+        if unsigned_end + 64 != raw.len() {
+            return Err(Mote2CryptoError::BadPacket);
+        }
+        let signature: [u8; 64] = raw[unsigned_end..].try_into().unwrap();
+        let sig_ok = if 8 + unsigned_end <= 1600 {
+            let mut stack_in = [0u8; 1600];
+            stack_in[..8].copy_from_slice(b"MOTE2-CH");
+            stack_in[8..8 + unsigned_end].copy_from_slice(&raw[..unsigned_end]);
+            verify_ed25519(&client_pub, &stack_in[..8 + unsigned_end], &signature)
+        } else {
+            let sign_in = client_hello2_signing_input(&raw[..unsigned_end]);
+            verify_ed25519(&client_pub, &sign_in, &signature)
+        };
+        if !sig_ok {
+            return Err(Mote2CryptoError::InvalidSignature);
+        }
+        (signature, None)
     } else {
+        if unsigned_end + 1 > raw.len() {
+            return Err(Mote2CryptoError::BadPacket);
+        }
+        let app_len = raw[unsigned_end] as usize;
+        let meta_end = unsigned_end + 1 + app_len + 1 + 4;
+        if app_len == 0 || meta_end + 64 != raw.len() {
+            return Err(Mote2CryptoError::BadPacket);
+        }
+        let app = core::str::from_utf8(&raw[unsigned_end + 1..unsigned_end + 1 + app_len])
+            .map_err(|_| Mote2CryptoError::BadPacket)?;
+        if !crate::openssh_compat::is_valid_sk_application(app) {
+            return Err(Mote2CryptoError::BadPacket);
+        }
+        let flags = raw[unsigned_end + 1 + app_len];
+        let counter = u32::from_le_bytes(
+            raw[unsigned_end + 2 + app_len..meta_end].try_into().unwrap(),
+        );
+        let signature: [u8; 64] = raw[meta_end..].try_into().unwrap();
         let sign_in = client_hello2_signing_input(&raw[..unsigned_end]);
-        verify_ed25519(&client_pub, &sign_in, &signature)
+        let sk_sig = crate::openssh_compat::SkSignature {
+            signature,
+            flags,
+            counter,
+        };
+        if !crate::openssh_compat::verify_sk_ed25519_signature(
+            &client_pub,
+            app,
+            &sign_in,
+            &sk_sig,
+            false,
+            false,
+        ) {
+            return Err(Mote2CryptoError::InvalidSignature);
+        }
+        (
+            signature,
+            Some(SkHelloMeta {
+                application: app.to_owned(),
+                flags,
+                counter,
+            }),
+        )
     };
-    if !sig_ok {
-        return Err(Mote2CryptoError::InvalidSignature);
-    }
     Ok(ClientHello2 {
+        cipher_suite,
         client_pub,
         expected_server_pub,
         client_x25519_pub,
@@ -1246,6 +1313,7 @@ pub fn decode_and_verify_client_hello2(raw: &[u8]) -> Result<ClientHello2, Mote2
         requested_caps,
         session_name,
         cert_bytes: raw[c_off + 2..unsigned_end].to_vec(),
+        sk_auth,
         signature,
     })
 }
@@ -1426,6 +1494,65 @@ impl ClientHandshakeV2 {
     pub fn prepare_external(
         client_pub: [u8; 32],
         expected_server_pub: [u8; 32],
+        x25519_seed: [u8; 32],
+        mlkem_d: [u8; 32],
+        mlkem_z: [u8; 32],
+        client_nonce: [u8; 16],
+        cookie: [u8; 16],
+        requested_caps: u32,
+        session_name: &str,
+        cert_bytes: &[u8],
+    ) -> Result<(Self, Vec<u8>), Mote2CryptoError> {
+        Self::prepare_external_with_suite(
+            CIPHER_SUITE_MLKEM768_X25519_ED25519,
+            client_pub,
+            expected_server_pub,
+            x25519_seed,
+            mlkem_d,
+            mlkem_z,
+            client_nonce,
+            cookie,
+            requested_caps,
+            session_name,
+            cert_bytes,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_external_sk(
+        client_pub: [u8; 32],
+        expected_server_pub: [u8; 32],
+        x25519_seed: [u8; 32],
+        mlkem_d: [u8; 32],
+        mlkem_z: [u8; 32],
+        client_nonce: [u8; 16],
+        cookie: [u8; 16],
+        requested_caps: u32,
+        session_name: &str,
+        cert_bytes: &[u8],
+    ) -> Result<(Self, Vec<u8>), Mote2CryptoError> {
+        Self::prepare_external_with_suite(
+            CIPHER_SUITE_MLKEM768_X25519_SK_ED25519,
+            client_pub,
+            expected_server_pub,
+            x25519_seed,
+            mlkem_d,
+            mlkem_z,
+            client_nonce,
+            cookie,
+            requested_caps,
+            session_name,
+            cert_bytes,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_external_with_suite(
+        cipher_suite: u8,
+        client_pub: [u8; 32],
+        expected_server_pub: [u8; 32],
         mut x25519_seed: [u8; 32],
         mut mlkem_d: [u8; 32],
         mut mlkem_z: [u8; 32],
@@ -1449,6 +1576,7 @@ impl ClientHandshakeV2 {
         let ek_bytes = mlkem_dk.encapsulation_key().to_bytes();
 
         let unsigned = build_ch2_unsigned(
+            cipher_suite,
             &client_pub,
             &expected_server_pub,
             &x_pub,
@@ -1477,10 +1605,32 @@ impl ClientHandshakeV2 {
 
     #[inline(never)]
     pub fn attach_external_sig(&mut self, sig: &[u8; 64]) -> Result<Vec<Vec<u8>>, Mote2CryptoError> {
-        if self.sig_attached {
+        if self.sig_attached || self.ch_bytes.get(1) != Some(&CIPHER_SUITE_MLKEM768_X25519_ED25519) {
             return Err(Mote2CryptoError::BadPacket);
         }
         self.ch_bytes.extend_from_slice(sig);
+        self.sig_attached = true;
+        fragment_handshake_msg(HS2_MSG_CLIENT_HELLO, self.hs_id, &self.ch_bytes)
+    }
+
+    #[inline(never)]
+    pub fn attach_external_sk_sig(
+        &mut self,
+        application: &str,
+        sig: &crate::openssh_compat::SkSignature,
+    ) -> Result<Vec<Vec<u8>>, Mote2CryptoError> {
+        if self.sig_attached
+            || self.ch_bytes.get(1) != Some(&CIPHER_SUITE_MLKEM768_X25519_SK_ED25519)
+            || !crate::openssh_compat::is_valid_sk_application(application)
+        {
+            return Err(Mote2CryptoError::BadPacket);
+        }
+        let app_b = application.as_bytes();
+        self.ch_bytes.push(app_b.len() as u8);
+        self.ch_bytes.extend_from_slice(app_b);
+        self.ch_bytes.push(sig.flags);
+        self.ch_bytes.extend_from_slice(&sig.counter.to_le_bytes());
+        self.ch_bytes.extend_from_slice(&sig.signature);
         self.sig_attached = true;
         fragment_handshake_msg(HS2_MSG_CLIENT_HELLO, self.hs_id, &self.ch_bytes)
     }

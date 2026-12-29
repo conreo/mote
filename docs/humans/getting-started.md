@@ -14,12 +14,12 @@ This guide walks you through installing `mote`, configuring keys, running the mu
 
 - **Debian / Ubuntu (`amd64` / `arm64`):**
   ```bash
-  curl -fsSLO https://github.com/conreo/mote/releases/download/v0.4.1-beta.1/mote_0.4.1-beta.1_amd64.deb
-  sudo apt install ./mote_0.4.1-beta.1_amd64.deb
+  curl -fsSLO https://github.com/conreo/mote/releases/download/v0.5.0-beta.1/mote_0.5.0-beta.1_amd64.deb
+  sudo apt install ./mote_0.5.0-beta.1_amd64.deb
   ```
 - **RHEL / Fedora / Rocky / Alma (`x86_64` / `aarch64`):**
   ```bash
-  sudo dnf install https://github.com/conreo/mote/releases/download/v0.4.1-beta.1/mote-0.4.1-beta.1-1.x86_64.rpm
+  sudo dnf install https://github.com/conreo/mote/releases/download/v0.5.0-beta.1/mote-0.5.0-beta.1-1.x86_64.rpm
   ```
 - **Arch Linux:**
   ```bash
@@ -50,10 +50,10 @@ The stripped release binary is **`961 KB`** (`984 KB` CI glibc / `801 KB` macOS 
 Mote uses **its own wire protocol** (requiring `mote` on both ends) and **Ed25519** exclusively (dropping RSA-SHA1, DSA, ECDSA, and password auth), while reusing your existing `~/.ssh` files:
 
 - **Generate fresh keys:** `mote keygen ~/.mote/server.key` creates a `0600` private key exclusively (`O_EXCL | O_NOFOLLOW`) and prints its 64-hex public key.
-- **Reuse existing OpenSSH keys:** Mote reads `~/.ssh/id_ed25519` — both plaintext and **passphrase-encrypted (`aes256-ctr` + `bcrypt`)** — or signs via your running **`ssh-agent` (`SSH_AUTH_SOCK`)** without touching private key bytes.
-- **Filter `authorized_keys` to Ed25519:**
+- **Reuse existing OpenSSH & FIDO2 / YubiKey keys:** Mote reads `~/.ssh/id_ed25519` — both plaintext and **passphrase-encrypted (`aes256-ctr` + `bcrypt`)** — and supports **FIDO2 / YubiKey hardware keys (`sk-ssh-ed25519@openssh.com`)** via **`ssh-agent` (`SSH_AUTH_SOCK`)** or `-i ~/.ssh/id_ed25519_sk` key-handle files (enforcing physical touch `UP` by default, optional `verify-required` PIN/biometric, and `no-touch-required`).
+- **Filter `authorized_keys` to Ed25519 & FIDO2 Ed25519:**
   ```bash
-  grep '^ssh-ed25519 ' ~/.ssh/authorized_keys > ~/.mote/authorized_keys
+  grep -E '^(restrict,?|no-touch-required,?|verify-required,?)*(ssh-ed25519|sk-ssh-ed25519@openssh\.com) ' ~/.ssh/authorized_keys > ~/.mote/authorized_keys
   chmod 600 ~/.mote/authorized_keys
   ```
 

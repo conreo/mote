@@ -27,9 +27,11 @@ use crate::mote2_features::{
     TcpFrameBuffer, MAX_TCP_EXT_DATA, OWNER_HUMAN, STREAM_STDERR, STREAM_STDIN, STREAM_STDOUT,
 };
 use crate::openssh_compat::{
-    format_openssh_ed25519_pub, parse_authorized_keys_mixed, parse_openssh_ed25519_private_key_prompt,
-    parse_target_spec, resolve_host_addr, resolve_ssh_config, ssh_agent_list_ed25519,
-    ssh_agent_sign_ed25519, verify_known_hosts, OpenSshError,
+    format_openssh_ed25519_pub, parse_authorized_keys_all, parse_authorized_keys_mixed,
+    parse_openssh_ed25519_private_key_prompt, parse_openssh_sk_ed25519_key_handle_pub,
+    parse_openssh_sk_ed25519_pub, parse_target_spec, resolve_host_addr, resolve_ssh_config,
+    ssh_agent_list_identities, ssh_agent_sign_ed25519, ssh_agent_sign_sk_ed25519,
+    verify_known_hosts, AgentIdentity, OpenSshError, SkAuthorizedKey, SkEd25519PubKey,
 };
 use crate::session::ProtocolError;
 use crate::varint::{hex_decode_32, CodecError};
@@ -210,6 +212,14 @@ pub fn load_authorized_keys_any(path: &str) -> Result<Vec<[u8; 32]>, String> {
     let text =
         read_text_bounded(path, MAX_AUTH_FILE_BYTES, "read auth keys").map_err(fmt_rt_err)?;
     parse_authorized_keys_mixed(&text).map_err(|e| fmt_rt_err(e.into()))
+}
+
+pub fn load_authorized_keys_full(
+    path: &str,
+) -> Result<(Vec<[u8; 32]>, Vec<SkAuthorizedKey>), String> {
+    let text =
+        read_text_bounded(path, MAX_AUTH_FILE_BYTES, "read auth keys").map_err(fmt_rt_err)?;
+    parse_authorized_keys_all(&text).map_err(|e| fmt_rt_err(e.into()))
 }
 
 #[cfg(unix)]
@@ -755,26 +765,53 @@ pub(crate) fn verify_env_known_hosts(
     Ok(())
 }
 
+pub(crate) enum ClientAuthSource {
+    Local(IdentityKey),
+    AgentEd25519(String, [u8; 32]),
+    AgentSkEd25519(String, SkEd25519PubKey),
+}
+
+#[cold]
 #[inline(never)]
-pub(crate) fn resolve_client_auth(
-    key_or_agent: &str,
-) -> Result<(Option<IdentityKey>, Option<(String, [u8; 32])>), RtErr> {
+pub(crate) fn resolve_client_auth(key_or_agent: &str) -> Result<ClientAuthSource, RtErr> {
     if key_or_agent == "agent" {
         let sock = std::env::var("SSH_AUTH_SOCK").map_err(|_| "SSH_AUTH_SOCK not set")?;
-        let keys = ssh_agent_list_ed25519(&sock)?;
-        let pub_k = *keys.first().ok_or("no ssh-ed25519 key in ssh-agent")?;
-        Ok((None, Some((sock, pub_k))))
-    } else {
-        Ok((Some(load_identity_any(key_or_agent)?), None))
+        let ids = ssh_agent_list_identities(&sock)?;
+        return match ids.into_iter().next() {
+            Some(AgentIdentity::Ed25519(pk)) => Ok(ClientAuthSource::AgentEd25519(sock, pk)),
+            Some(AgentIdentity::SkEd25519(sk)) => Ok(ClientAuthSource::AgentSkEd25519(sock, sk)),
+            None => Err(RtErr::Msg("no ssh-ed25519 or sk-ssh-ed25519 key in ssh-agent")),
+        };
     }
+    let mut text = read_text_bounded(key_or_agent, MAX_KEY_FILE_BYTES, "read key")?;
+    let sk_opt = if text
+        .lines()
+        .any(|l| l.trim() == "-----BEGIN OPENSSH PRIVATE KEY-----")
+    {
+        parse_openssh_sk_ed25519_key_handle_pub(&text).ok()
+    } else if text.contains(crate::openssh_compat::SK_ED25519_ALGO) {
+        parse_openssh_sk_ed25519_pub(text.trim())
+            .ok()
+            .map(|a| SkEd25519PubKey {
+                pub_key: a.pub_key,
+                application: a.application,
+            })
+    } else {
+        None
+    };
+    text.zeroize();
+    if let Some(sk) = sk_opt {
+        let sock = std::env::var("SSH_AUTH_SOCK")
+            .map_err(|_| "FIDO2 hardware key requires ssh-agent (SSH_AUTH_SOCK not set)")?;
+        return Ok(ClientAuthSource::AgentSkEd25519(sock, sk));
+    }
+    Ok(ClientAuthSource::Local(load_identity_any(key_or_agent)?))
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_pq_client_hello(
-    key_or_agent: &str,
-    local_id: Option<&IdentityKey>,
-    agent_info: Option<(&str, [u8; 32])>,
+    auth: &ClientAuthSource,
     expected_server_pub: [u8; 32],
     nonce: [u8; 16],
     cookie: [u8; 16],
@@ -785,26 +822,42 @@ pub(crate) fn build_pq_client_hello(
     let x_sk = Zeroizing::new(random_bytes::<32>()?);
     let kem_d = Zeroizing::new(random_bytes::<32>()?);
     let kem_z = Zeroizing::new(random_bytes::<32>()?);
-    if key_or_agent == "agent" {
-        let (sock_path, pub_key) = agent_info.ok_or("no ssh-agent Ed25519 identity")?;
-        let (mut hs, sign_msg) = ClientHandshakeV2::prepare_external(
-            pub_key,
-            expected_server_pub,
-            *x_sk,
-            *kem_d,
-            *kem_z,
-            nonce,
-            cookie,
-            requested_caps,
-            session_name,
-            cert_bytes,
-        )?;
-        let sig = ssh_agent_sign_ed25519(sock_path, &pub_key, &sign_msg)?;
-        let frags = hs.attach_external_sig(&sig)?;
-        Ok((hs, frags))
-    } else {
-        let cid = local_id.ok_or("missing client identity")?;
-        Ok(ClientHandshakeV2::start(
+    match auth {
+        ClientAuthSource::AgentEd25519(sock_path, pub_key) => {
+            let (mut hs, sign_msg) = ClientHandshakeV2::prepare_external(
+                *pub_key,
+                expected_server_pub,
+                *x_sk,
+                *kem_d,
+                *kem_z,
+                nonce,
+                cookie,
+                requested_caps,
+                session_name,
+                cert_bytes,
+            )?;
+            let sig = ssh_agent_sign_ed25519(sock_path, pub_key, &sign_msg)?;
+            let frags = hs.attach_external_sig(&sig)?;
+            Ok((hs, frags))
+        }
+        ClientAuthSource::AgentSkEd25519(sock_path, sk_key) => {
+            let (mut hs, sign_msg) = ClientHandshakeV2::prepare_external_sk(
+                sk_key.pub_key,
+                expected_server_pub,
+                *x_sk,
+                *kem_d,
+                *kem_z,
+                nonce,
+                cookie,
+                requested_caps,
+                session_name,
+                cert_bytes,
+            )?;
+            let sk_sig = ssh_agent_sign_sk_ed25519(sock_path, sk_key, &sign_msg)?;
+            let frags = hs.attach_external_sk_sig(&sk_key.application, &sk_sig)?;
+            Ok((hs, frags))
+        }
+        ClientAuthSource::Local(cid) => Ok(ClientHandshakeV2::start(
             cid,
             expected_server_pub,
             *x_sk,
@@ -815,7 +868,7 @@ pub(crate) fn build_pq_client_hello(
             requested_caps,
             session_name,
             cert_bytes,
-        )?)
+        )?),
     }
 }
 
@@ -1012,6 +1065,7 @@ pub(crate) fn accept_pq_tcp_handshake(
     mut conn: TcpStream,
     server_id: IdentityKey,
     authorized_clients: Vec<[u8; 32]>,
+    authorized_sk_clients: Vec<SkAuthorizedKey>,
     trusted_cas: Vec<[u8; 32]>,
     stop: Option<&AtomicBool>,
 ) -> Result<Option<(ConfirmedClientMeta, Zeroizing<[u8; 32]>, TcpV2Channel)>, RtErr> {
@@ -1029,6 +1083,7 @@ pub(crate) fn accept_pq_tcp_handshake(
         authorized_clients,
         trusted_cas,
     );
+    hub.authorized_sk_clients = authorized_sk_clients;
     let epoch = Instant::now();
     let mut tb = TcpFrameBuffer::new();
     let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
@@ -1124,13 +1179,10 @@ pub(crate) fn connect_pq_tcp_with_cert(
     verify_env_known_hosts(&pt.host, pt.port, &expected_server_pub)?;
     let addr = resolve_host_addr(&pt.host, pt.port)?;
 
-    let (local_id, agent_opt) = resolve_client_auth(key_or_agent)?;
-    let agent_ref = agent_opt.as_ref().map(|(s, pk)| (s.as_str(), *pk));
+    let auth = resolve_client_auth(key_or_agent)?;
     let nonce = random_bytes::<16>()?;
     let (hs, ch_frags) = build_pq_client_hello(
-        key_or_agent,
-        local_id.as_ref(),
-        agent_ref,
+        &auth,
         expected_server_pub,
         nonce,
         [0u8; 16],
@@ -1315,8 +1367,14 @@ fn run_mote2_tcp_exec_server_inner(
     }
     let listener = TcpListener::bind(bind_addr).map_err(|e| RtErr::Io("tcp bind", e))?;
     let (conn, _) = listener.accept().map_err(|e| RtErr::Io("tcp accept", e))?;
-    let Some((link, _mac, mut ch)) =
-        accept_pq_tcp_handshake(conn, server_id, authorized_clients, trusted_cas, None)?
+    let Some((link, _mac, mut ch)) = accept_pq_tcp_handshake(
+        conn,
+        server_id,
+        authorized_clients,
+        Vec::new(),
+        trusted_cas,
+        None,
+    )?
     else {
         return Ok(());
     };

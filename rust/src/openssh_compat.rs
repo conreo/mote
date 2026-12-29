@@ -10,11 +10,51 @@ use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::IdentityKey;
-use crate::mote2_crypto::ct_eq_32;
+use crate::mote2_crypto::{ct_eq_32, verify_ed25519};
 use crate::varint::hex_decode_32;
 
 const MAX_OPENSSH_PRIV_PEM_LEN: usize = 16_384;
 const MAX_BCRYPT_ROUNDS: u32 = 4_096;
+
+/// OpenSSH `PROTOCOL.u2f` hardware-backed FIDO2 / YubiKey Ed25519 key type.
+pub const SK_ED25519_ALGO: &str = "sk-ssh-ed25519@openssh.com";
+/// FIDO2 authenticator flag bit 0: User Presence (physical touch).
+pub const SK_FLAG_USER_PRESENCE: u8 = 0x01;
+/// FIDO2 authenticator flag bit 2: User Verification (PIN / biometric).
+pub const SK_FLAG_USER_VERIFIED: u8 = 0x04;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkEd25519PubKey {
+    pub pub_key: [u8; 32],
+    pub application: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkAuthorizedKey {
+    pub pub_key: [u8; 32],
+    pub application: String,
+    pub require_up: bool,
+    pub require_uv: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkSignature {
+    pub signature: [u8; 64],
+    pub flags: u8,
+    pub counter: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentIdentity {
+    Ed25519([u8; 32]),
+    SkEd25519(SkEd25519PubKey),
+}
+
+pub fn is_valid_sk_application(app: &str) -> bool {
+    !app.is_empty()
+        && app.len() <= 255
+        && app.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
 
 #[cold]
 #[inline(never)]
@@ -308,6 +348,100 @@ pub fn encode_openssh_ed25519_blob(pub_key: &[u8; 32]) -> Vec<u8> {
     b
 }
 
+pub fn encode_openssh_sk_ed25519_blob(
+    pub_key: &[u8; 32],
+    application: &str,
+) -> Result<Vec<u8>, OpenSshError> {
+    if !is_valid_sk_application(application) {
+        return Err(OpenSshError::MalformedKey);
+    }
+    let mut b = Vec::with_capacity(68 + application.len());
+    push_ssh_string(&mut b, SK_ED25519_ALGO.as_bytes());
+    push_ssh_string(&mut b, pub_key);
+    push_ssh_string(&mut b, application.as_bytes());
+    Ok(b)
+}
+
+#[cold]
+#[inline(never)]
+pub fn format_openssh_sk_ed25519_pub(
+    pub_key: &[u8; 32],
+    application: &str,
+    comment: &str,
+) -> Result<String, OpenSshError> {
+    let b64 = base64_encode(&encode_openssh_sk_ed25519_blob(pub_key, application)?);
+    let mut s = String::with_capacity(SK_ED25519_ALGO.len() + 2 + b64.len() + comment.len());
+    s.push_str(SK_ED25519_ALGO);
+    s.push(' ');
+    s.push_str(&b64);
+    if !comment.is_empty() {
+        s.push(' ');
+        s.push_str(comment);
+    }
+    Ok(s)
+}
+
+#[inline(never)]
+pub fn parse_openssh_sk_ed25519_blob(blob: &[u8]) -> Result<SkEd25519PubKey, OpenSshError> {
+    let mut pos = 0;
+    let algo = core::str::from_utf8(read_ssh_string(blob, &mut pos)?)
+        .map_err(|_| OpenSshError::MalformedKey)?;
+    if algo != SK_ED25519_ALGO {
+        return Err(OpenSshError::UnsupportedLegacyAlgorithm);
+    }
+    let pk = read_ssh_string(blob, &mut pos)?;
+    let app = core::str::from_utf8(read_ssh_string(blob, &mut pos)?)
+        .map_err(|_| OpenSshError::MalformedKey)?;
+    if pk.len() != 32 || !is_valid_sk_application(app) || pos != blob.len() {
+        return Err(OpenSshError::MalformedKey);
+    }
+    Ok(SkEd25519PubKey {
+        pub_key: pk.try_into().unwrap(),
+        application: app.to_owned(),
+    })
+}
+
+/// Exact OpenSSH `PROTOCOL.u2f` 69-byte hardware-signed message:
+/// `SHA256(application) || flags (1 B) || counter (4 B BE) || SHA256(message)`.
+pub fn build_sk_ed25519_signed_data(
+    application: &str,
+    flags: u8,
+    counter: u32,
+    message: &[u8],
+) -> [u8; 69] {
+    let app_hash: [u8; 32] = Sha256::digest(application.as_bytes()).into();
+    let msg_hash: [u8; 32] = Sha256::digest(message).into();
+    let mut out = [0u8; 69];
+    out[0..32].copy_from_slice(&app_hash);
+    out[32] = flags;
+    out[33..37].copy_from_slice(&counter.to_be_bytes());
+    out[37..69].copy_from_slice(&msg_hash);
+    out
+}
+
+/// Verify an OpenSSH `sk-ssh-ed25519@openssh.com` FIDO2/YubiKey hardware signature.
+#[inline(never)]
+pub fn verify_sk_ed25519_signature(
+    pub_key: &[u8; 32],
+    application: &str,
+    message: &[u8],
+    sig: &SkSignature,
+    require_up: bool,
+    require_uv: bool,
+) -> bool {
+    if !is_valid_sk_application(application) {
+        return false;
+    }
+    if require_up && (sig.flags & SK_FLAG_USER_PRESENCE) == 0 {
+        return false;
+    }
+    if require_uv && (sig.flags & SK_FLAG_USER_VERIFIED) == 0 {
+        return false;
+    }
+    let signed = build_sk_ed25519_signed_data(application, sig.flags, sig.counter, message);
+    verify_ed25519(pub_key, &signed, &sig.signature)
+}
+
 #[cold]
 #[inline(never)]
 pub fn format_openssh_ed25519_pub(pub_key: &[u8; 32], comment: &str) -> String {
@@ -360,6 +494,95 @@ pub fn parse_openssh_ed25519_pub(line: &str) -> Result<[u8; 32], OpenSshError> {
         return Err(OpenSshError::MalformedKey);
     }
     parse_openssh_ed25519_algo_b64(toks[algo_idx], toks[algo_idx + 1])
+}
+
+fn parse_sk_auth_options(opt_str: &str) -> Result<(bool, bool), OpenSshError> {
+    let mut require_up = true;
+    let mut require_uv = false;
+    for opt in opt_str.split(',') {
+        match opt {
+            "restrict" => {}
+            "no-touch-required" => require_up = false,
+            "verify-required" => {
+                require_uv = true;
+                require_up = true;
+            }
+            _ => return Err(OpenSshError::UnsupportedAuthorizedKeyOption),
+        }
+    }
+    if require_uv {
+        require_up = true;
+    }
+    Ok((require_up, require_uv))
+}
+
+#[cold]
+#[inline(never)]
+pub fn parse_openssh_sk_ed25519_pub(line: &str) -> Result<SkAuthorizedKey, OpenSshError> {
+    let toks = split_horiz_quote_aware(line.trim())?;
+    if toks.len() < 2 {
+        return Err(OpenSshError::MalformedKey);
+    }
+    let (algo_idx, require_up, require_uv) = if !is_known_key_type(toks[0]) {
+        if toks.len() >= 3 && is_known_key_type(toks[1]) {
+            let (up, uv) = parse_sk_auth_options(toks[0])?;
+            (1, up, uv)
+        } else {
+            return Err(OpenSshError::UnsupportedLegacyAlgorithm);
+        }
+    } else {
+        (0, true, false)
+    };
+    if algo_idx + 1 >= toks.len() {
+        return Err(OpenSshError::MalformedKey);
+    }
+    if toks[algo_idx] != SK_ED25519_ALGO {
+        return Err(OpenSshError::UnsupportedLegacyAlgorithm);
+    }
+    let blob = base64_decode(toks[algo_idx + 1])?;
+    let sk = parse_openssh_sk_ed25519_blob(&blob)?;
+    Ok(SkAuthorizedKey {
+        pub_key: sk.pub_key,
+        application: sk.application,
+        require_up,
+        require_uv,
+    })
+}
+
+/// Parse an `authorized_keys` file containing hex Ed25519 keys, OpenSSH `ssh-ed25519` keys,
+/// and/or FIDO2/YubiKey `sk-ssh-ed25519@openssh.com` keys (fail-closed on legacy RSA/DSA/ECDSA).
+#[cold]
+#[inline(never)]
+pub fn parse_authorized_keys_all(
+    text: &str,
+) -> Result<(Vec<[u8; 32]>, Vec<SkAuthorizedKey>), OpenSshError> {
+    let mut ed_keys = Vec::new();
+    let mut sk_keys = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.len() == 64 && !t.contains(' ') && !t.contains('\t') {
+            ed_keys.push(hex_decode_32(t).map_err(|_| OpenSshError::MalformedKey)?);
+            continue;
+        }
+        let toks = split_horiz_quote_aware(t)?;
+        if toks.len() < 2 {
+            return Err(OpenSshError::MalformedKey);
+        }
+        let algo = if !is_known_key_type(toks[0]) && toks.len() >= 3 && is_known_key_type(toks[1]) {
+            toks[1]
+        } else {
+            toks[0]
+        };
+        if algo == SK_ED25519_ALGO {
+            sk_keys.push(parse_openssh_sk_ed25519_pub(t)?);
+        } else {
+            ed_keys.push(parse_openssh_ed25519_pub(t)?);
+        }
+    }
+    Ok((ed_keys, sk_keys))
 }
 
 #[cold]
@@ -447,11 +670,7 @@ pub(crate) fn parse_openssh_ed25519_private_key_prompt(
 
 #[cold]
 #[inline(never)]
-fn parse_openssh_pem_inner(
-    pem: &str,
-    passphrase: Option<&[u8]>,
-    prompt: Option<&mut dyn FnMut() -> Option<Zeroizing<String>>>,
-) -> Result<IdentityKey, OpenSshError> {
+fn unwrap_openssh_private_pem(pem: &str) -> Result<Zeroizing<Vec<u8>>, OpenSshError> {
     if pem.len() > MAX_OPENSSH_PRIV_PEM_LEN {
         return Err(OpenSshError::MalformedKey);
     }
@@ -492,10 +711,43 @@ fn parse_openssh_pem_inner(
     }
     let decoded = base64_decode(&b64);
     b64.zeroize();
-    let mut raw = decoded?;
-    let res = parse_openssh_key_raw(&raw, passphrase, prompt);
-    raw.zeroize();
-    res
+    Ok(Zeroizing::new(decoded?))
+}
+
+/// Extract the unencrypted outer `sk-ssh-ed25519@openssh.com` public key + application from an
+/// OpenSSH `id_ed25519_sk` key-handle PEM file (so signing can be delegated cleanly to `ssh-agent`).
+#[cold]
+#[inline(never)]
+pub fn parse_openssh_sk_ed25519_key_handle_pub(pem: &str) -> Result<SkEd25519PubKey, OpenSshError> {
+    let raw = unwrap_openssh_private_pem(pem)?;
+    if raw.len() < 16 || &raw[..15] != b"openssh-key-v1\0" {
+        return Err(OpenSshError::MalformedKey);
+    }
+    let mut pos = 15;
+    let _cipher = read_ssh_string(&raw, &mut pos)?;
+    let _kdf = read_ssh_string(&raw, &mut pos)?;
+    let _kdf_opts = read_ssh_string(&raw, &mut pos)?;
+    if pos + 4 > raw.len() {
+        return Err(OpenSshError::MalformedKey);
+    }
+    let nkeys = u32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap());
+    pos += 4;
+    if nkeys != 1 {
+        return Err(OpenSshError::MalformedKey);
+    }
+    let outer_pub_blob = read_ssh_string(&raw, &mut pos)?;
+    parse_openssh_sk_ed25519_blob(outer_pub_blob)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_openssh_pem_inner(
+    pem: &str,
+    passphrase: Option<&[u8]>,
+    prompt: Option<&mut dyn FnMut() -> Option<Zeroizing<String>>>,
+) -> Result<IdentityKey, OpenSshError> {
+    let raw = unwrap_openssh_private_pem(pem)?;
+    parse_openssh_key_raw(&raw, passphrase, prompt)
 }
 
 #[cold]
@@ -1214,7 +1466,7 @@ mod agent_imp {
 
     #[cold]
     #[inline(never)]
-    pub fn ssh_agent_list_ed25519(sock_path: &str) -> Result<Vec<[u8; 32]>, OpenSshError> {
+    pub fn ssh_agent_list_identities(sock_path: &str) -> Result<Vec<AgentIdentity>, OpenSshError> {
         let resp = agent_roundtrip(sock_path, &[SSH_AGENTC_REQUEST_IDENTITIES])?;
         if resp.len() < 5 || resp[0] != SSH_AGENT_IDENTITIES_ANSWER {
             return Err(OpenSshError::AgentProtocolError);
@@ -1226,7 +1478,8 @@ mod agent_imp {
         let mut pos = 5;
         let mut keys = Vec::new();
         for _ in 0..nkeys {
-            let blob = read_ssh_string(&resp, &mut pos).map_err(|_| OpenSshError::AgentProtocolError)?;
+            let blob =
+                read_ssh_string(&resp, &mut pos).map_err(|_| OpenSshError::AgentProtocolError)?;
             let _comment =
                 read_ssh_string(&resp, &mut pos).map_err(|_| OpenSshError::AgentProtocolError)?;
             let mut bpos = 0;
@@ -1240,13 +1493,74 @@ mod agent_imp {
                 if pk.len() != 32 || bpos != blob.len() {
                     return Err(OpenSshError::AgentProtocolError);
                 }
-                keys.push(pk.try_into().unwrap());
+                keys.push(AgentIdentity::Ed25519(pk.try_into().unwrap()));
+            } else if algo == SK_ED25519_ALGO {
+                let sk = parse_openssh_sk_ed25519_blob(blob)
+                    .map_err(|_| OpenSshError::AgentProtocolError)?;
+                keys.push(AgentIdentity::SkEd25519(sk));
             }
         }
         if pos != resp.len() {
             return Err(OpenSshError::AgentProtocolError);
         }
         Ok(keys)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn ssh_agent_list_ed25519(sock_path: &str) -> Result<Vec<[u8; 32]>, OpenSshError> {
+        let mut keys = Vec::new();
+        for id in ssh_agent_list_identities(sock_path)? {
+            if let AgentIdentity::Ed25519(pk) = id {
+                keys.push(pk);
+            }
+        }
+        Ok(keys)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn ssh_agent_sign_sk_ed25519(
+        sock_path: &str,
+        key: &SkEd25519PubKey,
+        data: &[u8],
+    ) -> Result<SkSignature, OpenSshError> {
+        let key_blob = encode_openssh_sk_ed25519_blob(&key.pub_key, &key.application)?;
+        let mut req = Vec::with_capacity(16 + key_blob.len() + data.len());
+        req.push(SSH_AGENTC_SIGN_REQUEST);
+        push_ssh_string(&mut req, &key_blob);
+        push_ssh_string(&mut req, data);
+        req.extend_from_slice(&0u32.to_be_bytes());
+        let resp = agent_roundtrip(sock_path, &req)?;
+        if resp.len() < 5 || resp[0] != SSH_AGENT_SIGN_RESPONSE {
+            return Err(OpenSshError::AgentKeyNotFound);
+        }
+        let mut pos = 1;
+        let sig_blob =
+            read_ssh_string(&resp, &mut pos).map_err(|_| OpenSshError::AgentProtocolError)?;
+        if pos != resp.len() {
+            return Err(OpenSshError::AgentProtocolError);
+        }
+        let mut spos = 0;
+        let algo = core::str::from_utf8(
+            read_ssh_string(sig_blob, &mut spos).map_err(|_| OpenSshError::AgentProtocolError)?,
+        )
+        .map_err(|_| OpenSshError::AgentProtocolError)?;
+        if algo != SK_ED25519_ALGO {
+            return Err(OpenSshError::AgentProtocolError);
+        }
+        let sig = read_ssh_string(sig_blob, &mut spos)
+            .map_err(|_| OpenSshError::AgentProtocolError)?;
+        if sig.len() != 64 || spos + 5 != sig_blob.len() {
+            return Err(OpenSshError::AgentProtocolError);
+        }
+        let flags = sig_blob[spos];
+        let counter = u32::from_be_bytes(sig_blob[spos + 1..spos + 5].try_into().unwrap());
+        Ok(SkSignature {
+            signature: sig.try_into().unwrap(),
+            flags,
+            counter,
+        })
     }
 
     #[cold]
@@ -1291,7 +1605,10 @@ mod agent_imp {
 
 #[cfg(not(unix))]
 mod agent_imp {
-    use super::OpenSshError;
+    use super::{AgentIdentity, OpenSshError, SkEd25519PubKey, SkSignature};
+    pub fn ssh_agent_list_identities(_sock_path: &str) -> Result<Vec<AgentIdentity>, OpenSshError> {
+        Err(OpenSshError::AgentUnavailable)
+    }
     pub fn ssh_agent_list_ed25519(_sock_path: &str) -> Result<Vec<[u8; 32]>, OpenSshError> {
         Err(OpenSshError::AgentUnavailable)
     }
@@ -1304,6 +1621,18 @@ mod agent_imp {
     ) -> Result<[u8; 64], OpenSshError> {
         Err(OpenSshError::AgentUnavailable)
     }
+    #[cold]
+    #[inline(never)]
+    pub fn ssh_agent_sign_sk_ed25519(
+        _sock_path: &str,
+        _key: &SkEd25519PubKey,
+        _data: &[u8],
+    ) -> Result<SkSignature, OpenSshError> {
+        Err(OpenSshError::AgentUnavailable)
+    }
 }
 
-pub use agent_imp::{ssh_agent_list_ed25519, ssh_agent_sign_ed25519};
+pub use agent_imp::{
+    ssh_agent_list_ed25519, ssh_agent_list_identities, ssh_agent_sign_ed25519,
+    ssh_agent_sign_sk_ed25519,
+};

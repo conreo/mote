@@ -79,5 +79,5 @@ fi
 %license %{_datadir}/licenses/mote/LICENSE
 
 %changelog
-* Wed Dec 30 2026 Mote Contributors <https://github.com/conreo/mote> - 0.4.1~beta.1-1
-- Native Linux distro packages (.deb, .rpm, Arch PKGBUILD), Linux ARM64 support, pure-Rust zero-C build, --privsep sandboxing, and Human <-> AI co-pilot commands.
+* Wed Dec 30 2026 Mote Contributors <https://github.com/conreo/mote> - 0.5.0~beta.1-1
+- FIDO2 / YubiKey (sk-ssh-ed25519@openssh.com) hardware key support via ssh-agent and id_ed25519_sk key handles, 35 Lean 4 proofs, native Linux .deb/.rpm/Arch packages & ARM64.

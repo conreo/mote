@@ -677,6 +677,7 @@ pub struct Mote2DaemonHub {
     pub cookie_auth: CookieAuthority,
     pub require_cookie: bool,
     pub authorized_clients: Vec<[u8; 32]>,
+    pub authorized_sk_clients: Vec<crate::openssh_compat::SkAuthorizedKey>,
     pub trusted_cas: Vec<[u8; 32]>,
     pub reassembler: HandshakeReassembler,
     pub provisional: Vec<ProvisionalV2>,
@@ -722,6 +723,7 @@ impl Mote2DaemonHub {
             cookie_auth: CookieAuthority::new(cookie_secret),
             require_cookie,
             authorized_clients,
+            authorized_sk_clients: Vec::new(),
             trusted_cas,
             reassembler: HandshakeReassembler::new(),
             provisional: Vec::new(),
@@ -816,12 +818,46 @@ impl Mote2DaemonHub {
             if !ct_eq_32(&cert.subject_pub, &ch.client_pub) {
                 return Err(Mote2CryptoError::UnauthorizedPeer);
             }
+            // Hardware-backed FIDO2 certs always require physical user presence (UP flag).
+            if let Some(ref sk) = ch.sk_auth {
+                if (sk.flags & crate::openssh_compat::SK_FLAG_USER_PRESENCE) == 0 {
+                    return Err(Mote2CryptoError::UnauthorizedPeer);
+                }
+            }
             cert.verify(&self.trusted_cas, now_s)?;
             (
                 cert.caps_mask & ch.requested_caps,
                 cert.allowed_cmd_prefix,
                 Some(cert.valid_before_s),
             )
+        } else if let Some(ref sk) = ch.sk_auth {
+            // Strict domain separation: hardware FIDO2 suite=3 ONLY matches authorized_sk_clients
+            // with exact pubkey + application + required UP/UV flags (never plain ssh-ed25519).
+            let sk_ok = self.authorized_sk_clients.iter().any(|entry| {
+                ct_eq_32(&entry.pub_key, &ch.client_pub)
+                    && entry.application == sk.application
+                    && (!entry.require_up
+                        || (sk.flags & crate::openssh_compat::SK_FLAG_USER_PRESENCE) != 0)
+                    && (!entry.require_uv
+                        || (sk.flags & crate::openssh_compat::SK_FLAG_USER_VERIFIED) != 0)
+            });
+            if sk_ok {
+                (
+                    ch.requested_caps & (CAP_ALL_INTERACTIVE | CAP_READ_ONLY),
+                    String::new(),
+                    None,
+                )
+            } else {
+                self.audit.append(
+                    &self.server_id,
+                    now_us,
+                    0,
+                    "system",
+                    "auth_denied",
+                    "unauthorized fido2 sk key or missing UP/UV/app match",
+                );
+                return Err(Mote2CryptoError::UnauthorizedPeer);
+            }
         } else if self
             .authorized_clients
             .iter()

@@ -39,12 +39,12 @@ use crate::mote2_features::{
 use crate::mote2_features::CHAN_KIND_UNIX_FWD;
 use crate::mote2_runtime::{
     connect_pq_tcp_with_cert, fmt_rt_err, is_would_block, load_authorized_keys_any,
-    read_text_bounded, wall_unix_seconds, write_tcp_frame, RtErr, TcpV2Channel,
-    EXEC_HANDSHAKE_TIMEOUT, MAX_AUTH_FILE_BYTES,
+    load_authorized_keys_full, read_text_bounded, wall_unix_seconds, write_tcp_frame, RtErr,
+    TcpV2Channel, EXEC_HANDSHAKE_TIMEOUT, MAX_AUTH_FILE_BYTES,
 };
 use crate::openssh_compat::{
     append_known_host_ed25519, format_openssh_fingerprint_sha256, parse_target_spec,
-    resolve_host_addr, verify_known_hosts, OpenSshError,
+    resolve_host_addr, verify_known_hosts, OpenSshError, SkAuthorizedKey,
 };
 use crate::pty_sys::{read_stdin_nonblocking, LocalTty, PtyProcess};
 use crate::varint::{hex_decode_32, hex_encode_into};
@@ -339,6 +339,7 @@ fn apply_process_hardening_inner(sandbox: bool) -> Result<(), RtErr> {
 #[derive(Clone)]
 pub struct AuthStore {
     pub authorized_clients: Vec<[u8; 32]>,
+    pub authorized_sk_clients: Vec<SkAuthorizedKey>,
     pub trusted_cas: Vec<[u8; 32]>,
     pub auth_path: Option<PathBuf>,
     pub ca_path: Option<PathBuf>,
@@ -382,21 +383,22 @@ pub fn request_auth_reload() {
 /// previous keys intact if the edited file is unreadable, malformed, or empty).
 #[inline(never)]
 pub fn reload_auth_store_now(store: &SharedAuthStore) -> Result<(usize, usize), String> {
-    let (auth_path, ca_path, cur_auth, cur_cas) = {
+    let (auth_path, ca_path, cur_auth, cur_sk, cur_cas) = {
         let g = store.read().map_err(|_| "auth store poisoned".to_owned())?;
         (
             g.auth_path.clone(),
             g.ca_path.clone(),
             g.authorized_clients.clone(),
+            g.authorized_sk_clients.clone(),
             g.trusted_cas.clone(),
         )
     };
-    let new_auth = match &auth_path {
+    let (new_auth, new_sk) = match &auth_path {
         Some(p) => {
             let s = p.to_str().ok_or("non-UTF-8 auth path")?;
-            load_authorized_keys_any(s)?
+            load_authorized_keys_full(s)?
         }
-        None => cur_auth,
+        None => (cur_auth, cur_sk),
     };
     let new_cas = match &ca_path {
         Some(p) => {
@@ -405,14 +407,15 @@ pub fn reload_auth_store_now(store: &SharedAuthStore) -> Result<(usize, usize), 
         }
         None => cur_cas,
     };
-    if new_auth.is_empty() && new_cas.is_empty() {
+    if new_auth.is_empty() && new_sk.is_empty() && new_cas.is_empty() {
         return Err("refusing to reload empty authorization set".into());
     }
-    let counts = (new_auth.len(), new_cas.len());
+    let counts = (new_auth.len() + new_sk.len(), new_cas.len());
     let mut g = store
         .write()
         .map_err(|_| "auth store poisoned".to_owned())?;
     g.authorized_clients = new_auth;
+    g.authorized_sk_clients = new_sk;
     g.trusted_cas = new_cas;
     g.reloaded_epoch = current_reload_epoch();
     Ok(counts)
@@ -439,6 +442,19 @@ pub fn snapshot_auth(store: &SharedAuthStore) -> (Vec<[u8; 32]>, Vec<[u8; 32]>) 
     match store.read() {
         Ok(g) => (g.authorized_clients.clone(), g.trusted_cas.clone()),
         Err(_) => (Vec::new(), Vec::new()),
+    }
+}
+
+pub fn snapshot_auth_full(
+    store: &SharedAuthStore,
+) -> (Vec<[u8; 32]>, Vec<SkAuthorizedKey>, Vec<[u8; 32]>) {
+    match store.read() {
+        Ok(g) => (
+            g.authorized_clients.clone(),
+            g.authorized_sk_clients.clone(),
+            g.trusted_cas.clone(),
+        ),
+        Err(_) => (Vec::new(), Vec::new(), Vec::new()),
     }
 }
 
@@ -2452,10 +2468,13 @@ pub fn load_subject_pubkey(arg: &str) -> Result<[u8; 32], String> {
         return Ok(pk);
     }
     if let Ok(txt) = read_text_bounded(arg, MAX_AUTH_FILE_BYTES, "read subject pub") {
-        let keys = crate::openssh_compat::parse_authorized_keys_mixed(&txt)
+        let (ed_keys, sk_keys) = crate::openssh_compat::parse_authorized_keys_all(&txt)
             .map_err(|e| e.to_string())?;
-        if let Some(first) = keys.first() {
+        if let Some(first) = ed_keys.first() {
             return Ok(*first);
+        }
+        if let Some(first_sk) = sk_keys.first() {
+            return Ok(first_sk.pub_key);
         }
     }
     Err("subject must be a 64-hex Ed25519 public key or .pub file".into())

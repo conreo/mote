@@ -40,7 +40,7 @@ use crate::mote2_runtime::{
     new_daemon_hub, poll_tcp_nb, serve_tcp_exec_req_with_broker, wall_unix_seconds,
     write_tcp_frame, RtErr, TcpV2Channel, EXEC_IO_TIMEOUT,
 };
-use crate::openssh_compat::resolve_host_addr;
+use crate::openssh_compat::{resolve_host_addr, SkAuthorizedKey};
 use crate::privsep::{apply_daemon_seccomp, apply_strict_worker_sandbox, ExecBrokerClient};
 use crate::pty_sys::{create_exclusive_file_0600, LocalTty, PtyExit, PtyProcess};
 use crate::runtime::{handle_udp_client_hello2, pump_server_pty_step, ClientTtyDriver};
@@ -49,8 +49,8 @@ use crate::sync::StateSyncServer;
 use crate::v03_ops::{
     apply_process_hardening, check_unpack_dst_dir, current_reload_epoch, drop_privileges_to_user,
     fmt_sock_addr, install_sighup_handler, pack_dir_archive, poll_sighup_reload, push_u64_str,
-    serve_raw_pty_channel, snapshot_auth, unpack_dir_archive, validate_unix_sock_path, AuthStore,
-    PersistentAuditLog, SharedAuthStore,
+    serve_raw_pty_channel, snapshot_auth_full, unpack_dir_archive, validate_unix_sock_path,
+    AuthStore, PersistentAuditLog, SharedAuthStore,
 };
 use crate::varint::hex_encode;
 use crate::vt::VirtualTerminal;
@@ -168,6 +168,7 @@ pub struct DaemonConfig {
 
 #[derive(Default, Clone)]
 pub struct DaemonOptions {
+    pub authorized_sk_clients: Vec<SkAuthorizedKey>,
     pub auth_path: Option<PathBuf>,
     pub ca_path: Option<PathBuf>,
     pub audit_log_path: Option<PathBuf>,
@@ -625,9 +626,10 @@ fn run_udp_daemon_loop(
 ) -> Result<(), RtErr> {
     let server_id = IdentityKey::from_seed(*server_id_seed);
     drop(server_id_seed);
-    let (init_auth, init_cas) = snapshot_auth(&auth_store);
+    let (init_auth, init_sk, init_cas) = snapshot_auth_full(&auth_store);
     let cookie_secret = Zeroizing::new(random_bytes::<32>()?);
     let mut hub = new_daemon_hub(server_id, *cookie_secret, true, init_auth, init_cas);
+    hub.authorized_sk_clients = init_sk;
     let epoch = Instant::now();
     let mut active: Vec<ActiveUdpPty> = Vec::new();
     let mut rate = IpRateLimiter::new();
@@ -640,8 +642,9 @@ fn run_udp_daemon_loop(
         let now_s = wall_unix_seconds();
         hub.expire_provisional(now, now_s);
         if poll_and_log_sighup(&auth_store) || last_auth_sync.elapsed() >= Duration::from_millis(500) {
-            let (na, nc) = snapshot_auth(&auth_store);
+            let (na, nsk, nc) = snapshot_auth_full(&auth_store);
             hub.authorized_clients = na;
+            hub.authorized_sk_clients = nsk;
             hub.trusted_cas = nc;
             last_auth_sync = Instant::now();
         }
@@ -941,6 +944,7 @@ fn handle_tcp_client(
     conn: TcpStream,
     server_id_seed: Zeroizing<[u8; 32]>,
     authorized_clients: Vec<[u8; 32]>,
+    authorized_sk_clients: Vec<SkAuthorizedKey>,
     trusted_cas: Vec<[u8; 32]>,
     audit_log: Option<Arc<PersistentAuditLog>>,
     collab: SharedCollabHub,
@@ -954,8 +958,14 @@ fn handle_tcp_client(
     let audit_id = IdentityKey::from_seed(*server_id_seed);
     drop(server_id_seed);
 
-    let Some((link, confirm_mac, mut ch)) =
-        accept_pq_tcp_handshake(conn, server_id, authorized_clients, trusted_cas, Some(&stop))?
+    let Some((link, confirm_mac, mut ch)) = accept_pq_tcp_handshake(
+        conn,
+        server_id,
+        authorized_clients,
+        authorized_sk_clients,
+        trusted_cas,
+        Some(&stop),
+    )?
     else {
         return Ok(());
     };
@@ -1544,7 +1554,7 @@ fn run_tcp_accept_loop(
                     continue;
                 };
                 let s_seed = Zeroizing::new(*seed);
-                let (a, c) = snapshot_auth(&auth_store);
+                let (a, sk, c) = snapshot_auth_full(&auth_store);
                 let alog = audit_log.clone();
                 let col_c = collab.clone();
                 let brk_c = exec_broker.clone();
@@ -1557,6 +1567,7 @@ fn run_tcp_accept_loop(
                         conn,
                         s_seed,
                         a,
+                        sk,
                         c,
                         alog,
                         col_c,
@@ -1594,7 +1605,10 @@ pub fn run_daemon_with_options(cfg: DaemonConfig, opts: DaemonOptions) -> Result
 #[cold]
 #[inline(never)]
 fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr> {
-    if cfg.authorized_clients.is_empty() && cfg.trusted_cas.is_empty() {
+    if cfg.authorized_clients.is_empty()
+        && opts.authorized_sk_clients.is_empty()
+        && cfg.trusted_cas.is_empty()
+    {
         return Err(RtErr::Msg("daemon requires at least one authorized key or CA"));
     }
     let server_pub = IdentityKey::from_seed(*cfg.server_id_seed).public;
@@ -1651,6 +1665,7 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
 
     let auth_store: SharedAuthStore = Arc::new(std::sync::RwLock::new(AuthStore {
         authorized_clients: cfg.authorized_clients,
+        authorized_sk_clients: opts.authorized_sk_clients,
         trusted_cas: cfg.trusted_cas,
         auth_path: opts.auth_path,
         ca_path: opts.ca_path,

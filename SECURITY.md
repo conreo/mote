@@ -2,10 +2,10 @@
 
 ## Cryptographic Primitives
 
-| Component | Unified Mote PQ Protocol (`v0.4.0-beta.1`) |
+| Component | Unified Mote PQ Protocol (`v0.5.0-beta.1`) |
 | --- | --- |
 | **Key Exchange** | Hybrid **NIST FIPS 203 `ML-KEM-768` + `X25519`** across every transport (UDP & TCP) |
-| **Identity & Signatures** | `Ed25519` (client + pinned server), `SSH_AUTH_SOCK` (`ssh-agent`), `MoteCert` CA, passphrase-encrypted `id_ed25519` (`aes256-ctr` + `bcrypt` capped at 4,096 rounds) |
+| **Identity & Signatures** | `Ed25519`, **FIDO2 / YubiKey `sk-ssh-ed25519@openssh.com`** (OpenSSH `PROTOCOL.u2f` via `SSH_AUTH_SOCK` / `id_ed25519_sk` key handles, enforcing `UP`/`verify-required` & strict suite separation), `MoteCert` CA, passphrase-encrypted `id_ed25519` (`aes256-ctr` + `bcrypt` capped at 4,096 rounds) |
 | **KDF & Transcript Binding** | `HKDF-SHA256(salt = SHA256("MOTE2-TH" \|\| CH2 \|\| SH2), ikm = x25519_ss \|\| mlkem_ss)` binding intended server identity |
 | **AEAD Transport** | `ChaCha20-Poly1305` (monotonic per-direction nonces) + forward-secret rekey epochs (`u32`) |
 | **Anti-Replay** | Per-epoch 64-slot sliding bitmap (`pkt_num == 0` rejected) + immediate previous-key retirement on `max_seen >= 2` |
@@ -15,7 +15,7 @@
 ## Explicitly Dropped Legacy Algorithms (Fail-Closed)
 
 Mote deliberately refuses obsolete and historically vulnerable algorithms:
-- **No** `ssh-rsa`, `ssh-dss` (DSA), `ecdsa-sha2-*`, or SSH-1.
+- **No** `ssh-rsa`, `ssh-dss` (DSA), `ecdsa-sha2-*`, `sk-ecdsa-*`, or SSH-1.
 - **No** `CBC`, `RC4`, `MD5`, SHA-1 signatures, or unauthenticated compression.
 - **No** password authentication, X11 forwarding, PAM/utmp daemon surface, or legacy SFTP v3.
 - **No** C libraries on the wire (no OpenSSL, no `libzstd` C dependency).
@@ -28,7 +28,7 @@ Mote deliberately refuses obsolete and historically vulnerable algorithms:
 - **Exclusive `0600` key generation & safe file transfer:** `O_CREAT | O_EXCL | O_NOFOLLOW` with mode `0600`; `MOTEDIR1` recursive copy validates paths, depth, conflicts, and regular-file `O_NOFOLLOW` fds before writing a single byte.
 - **Human ↔ AI Agent isolation:** Session snapshots prevent cross-user squatting; `authorize_handoff` prevents non-owner AI agents from stealing write control from a human-owned session; `BlobStore` enforces per-owner SHA-256 access isolation; every handoff and session event is recorded in an append-only Ed25519-signed hash-chained JSONL audit log verified by a strict single-pass structural JSON parser.
 - **Terminal & command safety:** Control-character injection rejected on the wire; `ATTR_HIDDEN` redacted in both live viewport and scrollback; restricted certificate grants validate exact token boundaries with zero shell metacharacters and execute directly (`execvp`) without `/bin/sh -c`.
-- **Formal verification:** **33 core protocol invariants** machine-checked in [proofs/MoteProtocol.lean](proofs/MoteProtocol.lean) (`Lean 4.35.0`, zero `sorryAx`).
+- **Formal verification:** **35 core protocol invariants** (including FIDO2 `UP`/`UV`/application binding and hardware-vs-software cross-suite isolation) machine-checked in [proofs/MoteProtocol.lean](proofs/MoteProtocol.lean) (`Lean 4.35.0`, zero `sorryAx`).
 
 ## Note on Production vs Prototype Builds & Audit Status
 

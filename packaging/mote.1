@@ -1,4 +1,4 @@
-.TH MOTE 1 "December 2026" "Mote 0.4.1-beta.1" "User Commands"
+.TH MOTE 1 "December 2026" "Mote 0.5.0-beta.1" "User Commands"
 .SH NAME
 mote \- post-quantum, ultra-low-bandwidth roaming remote shell
 .SH SYNOPSIS
@@ -47,9 +47,11 @@ Interactive sessions synchronize the visible terminal viewport over roaming UDP
 .SH CLIENT OPTIONS
 .TP
 .BR \-i " " \fIKEY\fR
-Path to an Ed25519 private key (Mote hex format or OpenSSH \fIid_ed25519\fR,
-including passphrase-encrypted \fIaes256-ctr\fR + \fIbcrypt\fR keys) or
-\fBagent\fR to sign via \fISSH_AUTH_SOCK\fR.
+Path to an Ed25519 private key (Mote hex format, OpenSSH \fIid_ed25519\fR
+including passphrase-encrypted \fIaes256-ctr\fR + \fIbcrypt\fR keys, or FIDO2
+hardware key handle \fIid_ed25519_sk\fR delegated to \fBssh-agent\fR) or
+\fBagent\fR to sign via \fISSH_AUTH_SOCK\fR (supports both \fIssh-ed25519\fR
+and FIDO2/YubiKey \fIsk-ssh-ed25519@openssh.com\fR keys).
 .TP
 .BR \-\-tofu
 On first connection to an unknown host, probe the server public key over TCP

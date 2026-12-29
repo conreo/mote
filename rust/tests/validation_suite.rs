@@ -220,6 +220,10 @@ fn fuzz_all_untrusted_parsers_no_panic_or_oom() {
         let s = rng.next_ascii_string(256);
         let _ = parse_openssh_ed25519_pub(&s);
         let _ = parse_authorized_keys_mixed(&s);
+        let _ = mote::openssh_compat::parse_openssh_sk_ed25519_pub(&s);
+        let _ = mote::openssh_compat::parse_authorized_keys_all(&s);
+        let _ = mote::openssh_compat::parse_openssh_sk_ed25519_key_handle_pub(&s);
+        let _ = mote::openssh_compat::parse_openssh_sk_ed25519_blob(s.as_bytes());
         let _ = parse_openssh_ed25519_private_key(&s);
         let _ = verify_known_hosts(&s, "prod.example.com", 22, &id.public);
         let _ = resolve_ssh_config(&s, "prod");

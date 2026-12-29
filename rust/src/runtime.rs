@@ -610,8 +610,7 @@ fn run_live_client_inner(
     verify_env_known_hosts(&target.host, target.port, &expected_server_pub)?;
     let remote_addr = resolve_host_addr(&target.host, target.port)?;
 
-    let (local_id, agent_opt) = resolve_client_auth(key_or_agent)?;
-    let agent_info = agent_opt.as_ref().map(|(s, pk)| (s.as_str(), *pk));
+    let auth = resolve_client_auth(key_or_agent)?;
 
     let bind_addr: SocketAddr = match remote_addr {
         SocketAddr::V4(_) => SocketAddr::from(([0u8; 4], 0)),
@@ -638,9 +637,7 @@ fn run_live_client_inner(
     let mut rx_buf = [0u8; 2048];
     let (hs, sh_body) = loop {
         let (hs, ch_frags) = build_pq_client_hello(
-            key_or_agent,
-            local_id.as_ref(),
-            agent_info,
+            &auth,
             expected_server_pub,
             nonce,
             cookie,

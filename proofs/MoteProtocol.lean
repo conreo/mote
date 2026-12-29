@@ -595,6 +595,34 @@ theorem decompression_respects_hard_limit (expandedSize maxLimit outSize : Nat)
     omega
   · cases h
 
+/-- Theorem 25 (FIDO2 Hardware `sk-ssh-ed25519` Policy & Application Binding):
+    Hardware key authorization succeeds ONLY when suite = 3 (SK), pubkey matches, application
+    string matches, `requireUp → hasUp`, and `requireUv → hasUv`. -/
+def skAuthAccept (suite : Nat) (keyMatch appMatch requireUp hasUp requireUv hasUv : Bool) : Bool :=
+  (suite == 3) && keyMatch && appMatch && (!requireUp || hasUp) && (!requireUv || hasUv)
+
+theorem sk_ed25519_requires_user_presence_and_app_binding
+    (suite : Nat) (keyMatch appMatch requireUp hasUp requireUv hasUv : Bool)
+    (h : skAuthAccept suite keyMatch appMatch requireUp hasUp requireUv hasUv = true) :
+    suite = 3 ∧ keyMatch = true ∧ appMatch = true ∧
+    (requireUp = true → hasUp = true) ∧ (requireUv = true → hasUv = true) := by
+  unfold skAuthAccept at h
+  cases keyMatch <;> cases appMatch <;> cases requireUp <;> cases hasUp <;> cases requireUv <;> cases hasUv <;>
+    simp_all
+
+/-- Theorem 26 (Strict Software vs Hardware Key-Type Domain Separation):
+    A software suite (`suite = 2`) can NEVER authorize against an `sk-ssh-ed25519` hardware entry,
+    and a hardware suite (`suite = 3`) can NEVER authorize against a plain `ssh-ed25519` entry. -/
+def softAuthAccept (suite : Nat) (keyMatch : Bool) : Bool :=
+  (suite == 2) && keyMatch
+
+theorem sk_ed25519_no_cross_suite_confusion
+    (keyMatch appMatch requireUp hasUp requireUv hasUv : Bool) :
+    skAuthAccept 2 keyMatch appMatch requireUp hasUp requireUv hasUv = false ∧
+    softAuthAccept 3 keyMatch = false := by
+  unfold skAuthAccept softAuthAccept
+  simp
+
 -- ============================================================================
 -- Axiom Audit (must list ONLY standard Lean kernel axioms, ZERO sorryAx!)
 -- ============================================================================
@@ -632,5 +660,7 @@ theorem decompression_respects_hard_limit (expandedSize maxLimit outSize : Nat)
 #print axioms auth_reload_fail_closed
 #print axioms handoff_blocks_agent_when_human_owns
 #print axioms decompression_respects_hard_limit
+#print axioms sk_ed25519_requires_user_presence_and_app_binding
+#print axioms sk_ed25519_no_cross_suite_confusion
 
 end MoteProtocol

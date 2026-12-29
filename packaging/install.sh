@@ -6,10 +6,10 @@ set -euo pipefail
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/conreo/mote/main/packaging/install.sh | bash
-#   ./packaging/install.sh [--version v0.4.1-beta.1] [--dir /usr/local/bin] [--static]
+#   ./packaging/install.sh [--version v0.5.0-beta.1] [--dir /usr/local/bin] [--static]
 
 REPO="conreo/mote"
-VERSION="v0.4.1-beta.1"
+VERSION="v0.5.0-beta.1"
 INSTALL_DIR=""
 USE_STATIC=0
 

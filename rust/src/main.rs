@@ -17,12 +17,13 @@ use mote::daemon::{
 use mote::dict::compress_raw_no_dict;
 use mote::mote2_crypto::{Mote2CryptoError, MoteCert};
 use mote::mote2_runtime::{
-    bench_pq_handshake_pair, load_authorized_keys_any, load_identity_any, read_text_file_bounded,
-    run_mote2_benchmark_report, run_mote2_tcp_exec_client_with_options, run_mote2_tcp_exec_server,
-    sort_u64_small, MAX_EXEC_CAPTURE_BYTES,
+    bench_pq_handshake_pair, load_authorized_keys_any, load_authorized_keys_full,
+    load_identity_any, read_text_file_bounded, run_mote2_benchmark_report,
+    run_mote2_tcp_exec_client_with_options, run_mote2_tcp_exec_server, sort_u64_small,
+    MAX_EXEC_CAPTURE_BYTES,
 };
 use mote::openssh_compat::{
-    lookup_known_host_ed25519, parse_target_spec, resolve_ssh_config, ssh_agent_list_ed25519,
+    lookup_known_host_ed25519, parse_target_spec, resolve_ssh_config, ssh_agent_list_identities,
     verify_known_hosts, OpenSshError,
 };
 use mote::privsep::{read_privsep_bootstrap_from_stdin, spawn_exec_broker, spawn_privsep_worker};
@@ -261,12 +262,18 @@ fn resolve_ssh_style_target(
         expand_tilde(&c.identity_file)
     } else if std::env::var("SSH_AUTH_SOCK")
         .ok()
-        .and_then(|s| ssh_agent_list_ed25519(&s).ok())
+        .and_then(|s| ssh_agent_list_identities(&s).ok())
         .is_some_and(|k| !k.is_empty())
     {
         "agent".to_owned()
     } else {
-        expand_tilde("~/.ssh/id_ed25519")
+        let ed = expand_tilde("~/.ssh/id_ed25519");
+        let sk = expand_tilde("~/.ssh/id_ed25519_sk");
+        if !Path::new(&ed).exists() && Path::new(&sk).exists() {
+            sk
+        } else {
+            ed
+        }
     };
 
     let cert_bytes = match opts.cert {
@@ -789,9 +796,9 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
     };
 
     let srv_id = load_identity_any(kp)?;
-    let auth = match auth_path {
-        Some(ap) => load_authorized_keys_any(ap)?,
-        None => Vec::new(),
+    let (auth, auth_sk) = match auth_path {
+        Some(ap) => load_authorized_keys_full(ap)?,
+        None => (Vec::new(), Vec::new()),
     };
     let cas = match ca_path {
         Some(cp) => load_authorized_keys_any(cp)?,
@@ -808,6 +815,7 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
             stop: Arc::new(AtomicBool::new(false)),
         },
         DaemonOptions {
+            authorized_sk_clients: auth_sk,
             auth_path: auth_path.map(PathBuf::from),
             ca_path: ca_path.map(PathBuf::from),
             audit_log_path,
