@@ -287,8 +287,13 @@ fn resolve_ssh_style_target(
         } else {
             let ed = expand_tilde("~/.ssh/id_ed25519");
             let sk = expand_tilde("~/.ssh/id_ed25519_sk");
-            if !Path::new(&ed).exists() && Path::new(&sk).exists() {
+            let mote_ed = expand_tilde("~/.mote/id_ed25519");
+            if Path::new(&ed).exists() {
+                ed
+            } else if Path::new(&sk).exists() {
                 sk
+            } else if Path::new(&mote_ed).exists() {
+                mote_ed
             } else {
                 ed
             }

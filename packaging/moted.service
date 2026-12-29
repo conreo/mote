@@ -14,7 +14,7 @@ ExecStart=/usr/bin/mote daemon \
   --audit-log /var/log/mote/audit.jsonl \
   --udp 0.0.0.0:4242 \
   --tcp 0.0.0.0:4443 \
-  --privsep
+  --sandbox
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3s

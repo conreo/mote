@@ -245,6 +245,7 @@ fn audit_rec(
 #[inline(never)]
 fn deny_privsep_pty(aud: &ClientAudit<'_>, detail: &str) -> RtErr {
     aud.rec("privsep_pty_denied", detail);
+    eprintln!("mote-daemon: interactive PTY denied under --privsep (use --sandbox for interactive shells)");
     RtErr::Msg("interactive PTY disabled in --privsep worker")
 }
 
@@ -688,6 +689,7 @@ fn run_udp_daemon_loop(
                                 {
                                     let cid = keys.cid;
                                     if strict_worker_sandbox {
+                                        eprintln!("mote-daemon: interactive UDP PTY denied under --privsep (use --sandbox for interactive shells)");
                                         if let Some(ref alog) = audit_log {
                                             alog.record(
                                                 &hub.server_id,
@@ -1563,7 +1565,7 @@ fn run_tcp_accept_loop(
                 let st_c = st.clone();
                 std::thread::spawn(move || {
                     let _slot = slot;
-                    let _ = handle_tcp_client(
+                    if let Err(e) = handle_tcp_client(
                         conn,
                         s_seed,
                         a,
@@ -1576,7 +1578,9 @@ fn run_tcp_accept_loop(
                         shell_c,
                         det_c,
                         st_c,
-                    );
+                    ) {
+                        eprintln!("mote-daemon: tcp session closed: {}", fmt_rt_err(e));
+                    }
                 });
             }
             Err(e) if is_would_block(&e) => {
