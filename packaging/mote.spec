@@ -79,5 +79,5 @@ fi
 %license %{_datadir}/licenses/mote/LICENSE
 
 %changelog
-* Wed Dec 30 2026 Mote Contributors <https://github.com/conreo/mote> - 0.6.0~beta.1-1
-- Modern QR device pairing (mote pair / mote join over ML-KEM-768+X25519 with single-use 60s token & Proof-of-Possession), ephemeral LLM delegation (mote grant / MOTE_GRANT), and 37 Lean 4 proofs.
+* Wed Dec 30 2026 Mote Contributors <https://github.com/conreo/mote> - 0.6.1~beta.1-1
+- Switch default moted.service to --sandbox for interactive roaming PTYs, encode ready-to-paste mote join command directly in QR code, auto-detect ~/.mote/id_ed25519 & propose interactive first-run keygen.

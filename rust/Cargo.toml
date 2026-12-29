@@ -1,6 +1,6 @@
 [package]
 name = "mote"
-version = "0.6.0-beta.1"
+version = "0.6.1-beta.1"
 edition = "2021"
 description = "Mote: Post-quantum, ultra-low-bandwidth roaming remote shell (reuses ~/.ssh Ed25519 keys & config)"
 license = "MIT OR Apache-2.0"

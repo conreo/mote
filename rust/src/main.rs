@@ -294,8 +294,38 @@ fn resolve_ssh_style_target(
                 sk
             } else if Path::new(&mote_ed).exists() {
                 mote_ed
+            } else if io::stdin().is_terminal() {
+                use std::io::Write;
+                eprint!("No client key found. Generate {mote_ed} (0600)? [Y/n]: ");
+                let _ = io::stderr().flush();
+                let mut ans = String::new();
+                if io::stdin().read_line(&mut ans).is_ok() {
+                    let t = ans.trim();
+                    if t.is_empty() || t.eq_ignore_ascii_case("y") || t.eq_ignore_ascii_case("yes")
+                    {
+                        if let Some(p) = Path::new(&mote_ed).parent() {
+                            let _ = std::fs::create_dir_all(p);
+                        }
+                        let pk = generate_identity_file(&mote_ed)?;
+                        eprintln!(
+                            "Generated {mote_ed}\nPublic key: {}",
+                            mote::openssh_compat::format_openssh_ed25519_pub(&pk, "mote")
+                        );
+                        mote_ed
+                    } else {
+                        return Err(CliErr::Msg(
+                            "no client Ed25519 key found (run: mote keygen ~/.mote/id_ed25519 or mote join <uri>)",
+                        ));
+                    }
+                } else {
+                    return Err(CliErr::Msg(
+                        "no client Ed25519 key found (run: mote keygen ~/.mote/id_ed25519 or mote join <uri>)",
+                    ));
+                }
             } else {
-                ed
+                return Err(CliErr::Msg(
+                    "no client Ed25519 key found (run: mote keygen ~/.mote/id_ed25519, mote join <uri>, or set MOTE_GRANT)",
+                ));
             }
         };
         let cb = match opts.cert {

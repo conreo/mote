@@ -14,12 +14,12 @@ This guide walks you through installing `mote`, configuring keys, running the mu
 
 - **Debian / Ubuntu (`amd64` / `arm64`):**
   ```bash
-  curl -fsSLO https://github.com/conreo/mote/releases/download/v0.6.0-beta.1/mote_0.6.0-beta.1_amd64.deb
-  sudo apt install ./mote_0.6.0-beta.1_amd64.deb
+  curl -fsSLO https://github.com/conreo/mote/releases/download/v0.6.1-beta.1/mote_0.6.1-beta.1_amd64.deb
+  sudo apt install ./mote_0.6.1-beta.1_amd64.deb
   ```
 - **RHEL / Fedora / Rocky / Alma (`x86_64` / `aarch64`):**
   ```bash
-  sudo dnf install https://github.com/conreo/mote/releases/download/v0.6.0-beta.1/mote-0.6.0-beta.1-1.x86_64.rpm
+  sudo dnf install https://github.com/conreo/mote/releases/download/v0.6.1-beta.1/mote-0.6.1-beta.1-1.x86_64.rpm
   ```
 - **Arch Linux:**
   ```bash
