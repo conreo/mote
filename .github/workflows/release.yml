@@ -46,19 +46,14 @@ jobs:
             artifact: mote-linux-x86_64-static
             run_tests: false
             musl: true
-          - name: macos-arm64
-            os: macos-latest
+          - name: macos-arm64-and-x86_64
+            os: macos-14
             target: aarch64-apple-darwin
+            extra_target: x86_64-apple-darwin
             bin: mote
             artifact: mote-macos-arm64
+            extra_artifact: mote-macos-x86_64
             run_tests: true
-            musl: false
-          - name: macos-x86_64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            bin: mote
-            artifact: mote-macos-x86_64
-            run_tests: false
             musl: false
           - name: windows-x86_64
             os: windows-latest
@@ -76,7 +71,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.extra_target && format('{0},{1}', matrix.target, matrix.extra_target) || matrix.target }}
       - name: Run full Rust protocol, WAN roaming, and fuzz test suite
         if: matrix.run_tests
         working-directory: rust
@@ -86,6 +81,10 @@ jobs:
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo build --release --target ${{ matrix.target }}
+      - name: Build secondary target release binary
+        if: matrix.extra_target != ''
+        working-directory: rust
+        run: cargo build --release --target ${{ matrix.extra_target }}
       - name: Run benchmark sanity check
         if: matrix.run_tests
         working-directory: rust
@@ -95,11 +94,14 @@ jobs:
         run: |
           mkdir -p dist
           cp "rust/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
-          ls -lh "dist/${{ matrix.artifact }}"
+          if [ -n "${{ matrix.extra_target }}" ]; then
+            cp "rust/target/${{ matrix.extra_target }}/release/${{ matrix.bin }}" "dist/${{ matrix.extra_artifact }}"
+          fi
+          ls -lh dist/
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}
+          path: dist/*
 
   publish-release:
     name: Publish GitHub Release
