@@ -441,7 +441,7 @@ mod imp {
         CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
         InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
         EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-        STARTUPINFOEXW,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW,
     };
 
     pub struct PtyProcess {
@@ -516,6 +516,11 @@ mod imp {
 
                 let mut si: STARTUPINFOEXW = core::mem::zeroed();
                 si.StartupInfo.cb = core::mem::size_of::<STARTUPINFOEXW>() as u32;
+                // Required by Windows ConPTY when the parent process has redirected stdio
+                // (e.g., Windows Services or CI runners): passing STARTF_USESTDHANDLES with null
+                // std handles binds the child's stdio directly to the Pseudo Console instead of
+                // inheriting the parent's pipes.
+                si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
                 si.lpAttributeList = attr_list as _;
                 let mut pi: PROCESS_INFORMATION = core::mem::zeroed();
 
