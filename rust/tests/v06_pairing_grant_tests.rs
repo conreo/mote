@@ -98,7 +98,10 @@ fn live_pq_device_pairing_e2e_and_adversarial_security_checks() {
     )
     .unwrap();
     let uri = invite.encode_uri().unwrap();
-    assert!(QrCode::encode_bytes(uri.as_bytes()).is_ok());
+    let join_cmd = format!("mote join '{uri}'");
+    assert!(QrCode::encode_bytes(join_cmd.as_bytes()).is_ok());
+    let parsed_from_cmd = PairInvite::parse_uri(&join_cmd).unwrap();
+    assert_eq!(parsed_from_cmd.server_pub, srv_pub);
 
     let auth_c = auth_path.clone();
     let srv_h = std::thread::spawn(move || {

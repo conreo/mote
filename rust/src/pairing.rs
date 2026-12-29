@@ -136,7 +136,10 @@ pub struct PairInvite {
 impl PairInvite {
     pub fn encode_uri(&self) -> Result<String, String> {
         let pt = parse_target_spec(&self.host_port, 4449).map_err(|e| e.to_string())?;
-        if pt.host.contains('&') || pt.host.contains('?') || pt.host.contains(' ') {
+        if !self.host_port.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+        }) || pt.host.is_empty()
+        {
             return Err("invalid host for pairing URI".into());
         }
         let pub_b64 = b64url_encode(&self.server_pub);
@@ -148,8 +151,14 @@ impl PairInvite {
     }
 
     pub fn parse_uri(uri: &str) -> Result<Self, String> {
-        let rest = uri
-            .trim()
+        let mut s = uri.trim();
+        if let Some(after) = s.strip_prefix("mote join") {
+            s = after.trim();
+        }
+        if (s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"')) {
+            s = &s[1..s.len() - 1];
+        }
+        let rest = s
             .strip_prefix("mote://pair?")
             .ok_or("pairing URI must start with mote://pair?")?;
         let mut host_port: Option<String> = None;
@@ -624,13 +633,17 @@ pub fn run_pair_server(opts: PairServerOptions) -> Result<PairSuccess, String> {
         opts.ttl_secs,
     )?;
     let uri = invite.encode_uri()?;
+    let join_cmd = format!("mote join '{uri}'");
     let fp = format_openssh_fingerprint_sha256(&server_pub);
     if opts.print_qr {
-        let qr = QrCode::encode_bytes(uri.as_bytes()).map_err(str::to_owned)?;
+        let qr = QrCode::encode_bytes(join_cmd.as_bytes()).map_err(str::to_owned)?;
         eprintln!("\n{}", qr.render_terminal_unicode());
     }
-    eprintln!("Scan the QR code or run on the new device (valid for {}s, single-use):", opts.ttl_secs);
-    eprintln!("  mote join '{uri}'");
+    eprintln!(
+        "Scan the QR code (contains the ready-to-paste command) or run on the new device (valid for {}s, single-use):",
+        opts.ttl_secs
+    );
+    eprintln!("  {join_cmd}");
     eprintln!("Server fingerprint: {fp}");
     let started = Instant::now();
     let res = serve_pair_once(
@@ -654,6 +667,7 @@ pub fn run_pair_server(opts: PairServerOptions) -> Result<PairSuccess, String> {
             "already authorized"
         }
     );
+    eprintln!("Next: reload/restart moted if running (e.g. `sudo systemctl reload-or-restart moted`).");
     Ok(res)
 }
 
