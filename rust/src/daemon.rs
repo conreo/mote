@@ -1004,6 +1004,17 @@ fn serve_tcp_bulk_cp(
         if let Some(code) = cp_err_to_code(&e) {
             let _ = ch.send_frame(&Mote2Frame::ChanClose { chan_id, code });
             let _ = ch.conn.flush();
+            // Graceful half-close + brief drain prevents TCP RST (especially on Windows)
+            // from discarding the buffered ChanClose error frame while the client is writing.
+            let _ = ch.conn.shutdown(std::net::Shutdown::Write);
+            let _ = ch.conn.set_read_timeout(Some(Duration::from_millis(50)));
+            let mut drain = [0u8; 4096];
+            for _ in 0..8 {
+                match ch.conn.read(&mut drain) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
         }
         return Err(e);
     }

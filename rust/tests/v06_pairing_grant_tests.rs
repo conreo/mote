@@ -88,11 +88,11 @@ fn live_pq_device_pairing_e2e_and_adversarial_security_checks() {
     let client_key_path = tmp.join("termux_id_ed25519");
 
     // 1. Live E2E: prepare pairing invite -> encode URI + QR -> client joins (auto-generates local 0600 key)
-    let pair_bind = free_tcp_addr();
+    let lo_ephemeral = SocketAddr::from(([127, 0, 0, 1], 0));
     let daemon_tcp = free_tcp_addr();
     let (listener, invite) = prepare_pair_session(
-        pair_bind,
-        Some(&pair_bind.to_string()),
+        lo_ephemeral,
+        Some("127.0.0.1"),
         srv_pub,
         60,
     )
@@ -167,9 +167,8 @@ fn live_pq_device_pairing_e2e_and_adversarial_security_checks() {
     let _ = daemon_h.join();
 
     // 3. Adversarial: MITM wrong server_pub pinned in QR must be rejected BEFORE sending token!
-    let mitm_bind = free_tcp_addr();
     let (mitm_listener, mitm_invite) =
-        prepare_pair_session(mitm_bind, Some(&mitm_bind.to_string()), srv_pub, 60).unwrap();
+        prepare_pair_session(lo_ephemeral, Some("127.0.0.1"), srv_pub, 60).unwrap();
     let mitm_uri = mitm_invite.encode_uri().unwrap();
     let rogue_seed = [0x99u8; 32];
     let auth_c2 = auth_path.clone();
@@ -193,9 +192,8 @@ fn live_pq_device_pairing_e2e_and_adversarial_security_checks() {
     drop(mitm_h);
 
     // 4. Adversarial: Wrong pairing token rejected & single-use / max attempts enforced
-    let bad_bind = free_tcp_addr();
     let (bad_listener, bad_invite) =
-        prepare_pair_session(bad_bind, Some(&bad_bind.to_string()), srv_pub, 60).unwrap();
+        prepare_pair_session(lo_ephemeral, Some("127.0.0.1"), srv_pub, 60).unwrap();
     let mut forged = bad_invite.clone();
     forged.token[0] ^= 0xFF;
     let forged_uri = forged.encode_uri().unwrap();
@@ -236,9 +234,8 @@ fn live_pq_device_pairing_e2e_and_adversarial_security_checks() {
         format_openssh_ed25519_pub(&srv_pub, "")
     );
     fs::write(&rev_kh, rev_line).unwrap();
-    let rev_bind = free_tcp_addr();
     let (rev_listener, rev_invite) =
-        prepare_pair_session(rev_bind, Some(&rev_bind.to_string()), srv_pub, 60).unwrap();
+        prepare_pair_session(lo_ephemeral, Some("127.0.0.1"), srv_pub, 60).unwrap();
     let rev_uri = rev_invite.encode_uri().unwrap();
     let auth_c4 = auth_path.clone();
     let rev_h = std::thread::spawn(move || {
