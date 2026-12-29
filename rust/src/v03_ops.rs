@@ -118,7 +118,7 @@ fn drop_privileges_inner(username: &str) -> Result<(), RtErr> {
         if uid == 0 {
             return Err(RtErr::Msg("refusing --run-as root (uid 0)"));
         }
-        if unsafe { libc::initgroups(cname.as_ptr(), gid) } != 0 {
+        if unsafe { libc::initgroups(cname.as_ptr(), gid as _) } != 0 {
             return Err(RtErr::Io("initgroups", io::Error::last_os_error()));
         }
         #[cfg(target_os = "linux")]
@@ -1993,14 +1993,37 @@ pub(crate) fn serve_raw_pty_channel(
 
         if let Some(ex) = proc.try_wait() {
             exit_code = ex.to_exit_code();
-            for _ in 0..64 {
-                match proc.read_nonblocking(&mut pty_buf) {
-                    Ok(n) if n > 0 => {
-                        if !send_raw_pty_chunk(&mut ch, chan_id, &pty_buf[..n]) {
-                            return Ok(());
+            let drain_start = Instant::now();
+            let mut last_rx = drain_start;
+            while drain_start.elapsed() < Duration::from_millis(300) {
+                let mut got_any = false;
+                for _ in 0..32 {
+                    match proc.read_nonblocking(&mut pty_buf) {
+                        Ok(n) if n > 0 => {
+                            got_any = true;
+                            last_rx = Instant::now();
+                            if !send_raw_pty_chunk(&mut ch, chan_id, &pty_buf[..n]) {
+                                return Ok(());
+                            }
                         }
+                        _ => break,
                     }
-                    _ => break,
+                }
+                if proc.is_eof() {
+                    break;
+                }
+                if !got_any {
+                    // On Unix, wait briefly for kernel PTY EOF; on Windows ConPTY, give conhost
+                    // time to flush the final frame after the child exits.
+                    let quiet_limit = if cfg!(windows) {
+                        Duration::from_millis(80)
+                    } else {
+                        Duration::from_millis(15)
+                    };
+                    if last_rx.elapsed() >= quiet_limit {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(4));
                 }
             }
             break;
