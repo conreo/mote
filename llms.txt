@@ -1,6 +1,6 @@
 # Mote (`v0.3.0-beta.1`)
 
-> Ultra-low-bandwidth, unified post-quantum (`ML-KEM-768 + X25519`), OpenSSH-compatible, roaming remote shell with multi-session daemon, TCP fallback, `--raw` PTY, encrypted OpenSSH key decryption, `--tofu`, `-L`/`-R`/`-D` SOCKS5, Unix socket forwarding, `-J` ProxyJump, SHA-256 `mote cp -r`, scoped `MoteCert`, `SIGHUP` hot-reload, and signed JSONL audit logs — formally verified in Lean 4 (4.35.0, 31 theorems) and implemented in Rust (1,036,832 B stripped binary, 43/43 release tests).
+> Ultra-low-bandwidth, unified post-quantum (`ML-KEM-768 + X25519`) roaming remote shell (own wire protocol; reuses existing `~/.ssh` Ed25519 keys, config, and `ssh-agent`) with multi-session daemon, TCP fallback, `--raw` PTY, encrypted OpenSSH key decryption, `--tofu`, `-L`/`-R`/`-D` SOCKS5, Unix socket forwarding, `-J` ProxyJump, SHA-256 `mote cp -r`, scoped `MoteCert`, `SIGHUP` hot-reload, and signed JSONL audit logs — formally verified in Lean 4 (4.35.0, 31 theorems) and implemented in Rust (1,036,832 B stripped binary, 43/43 release tests).
 
 ## LLM & Agent Documentation
 - [LLMS.md](LLMS.md): Full machine-oriented technical reference, 39-row comparison matrix, exact benchmarks, CLI flags, and verification commands.

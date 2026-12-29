@@ -1,5 +1,5 @@
 class Mote < Formula
-  desc "Post-quantum, ultra-low-bandwidth roaming remote shell (OpenSSH-compatible)"
+  desc "Post-quantum, ultra-low-bandwidth roaming remote shell"
   homepage "https://github.com/conreo/mote"
   version "0.3.0-beta.1"
   license any_of: ["MIT", "Apache-2.0"]

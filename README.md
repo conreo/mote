@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/mote-banner.svg" alt="Mote — Post-quantum, OpenSSH-compatible, roaming state-sync shell" width="880" />
+  <img src="assets/mote-banner.svg" alt="Mote — Post-quantum, ultra-low-bandwidth roaming remote shell" width="880" />
 </p>
 
 <p align="center">
@@ -13,7 +13,7 @@
 
 ---
 
-**Mote** is a post-quantum, ultra-low-bandwidth remote shell built for modern networks — mobile tethering, trains, hotel Wi-Fi, high-latency links, and servers shared by humans and AI agents.
+**Mote** is a post-quantum, ultra-low-bandwidth remote shell built for modern networks — mobile tethering, trains, hotel Wi-Fi, high-latency links, and servers shared by humans and AI agents. It uses **its own wire protocol** (requiring `mote` on both client and server — not wire-compatible with `sshd`), while reading your existing `~/.ssh` Ed25519 keys, config, and `ssh-agent`.
 
 > [!WARNING]
 > **Early Beta / Experimental Software:** Mote has **not** undergone an independent third-party cryptographic or security audit. Do **not** rely on it as your sole remote access path on production servers — run it alongside OpenSSH (`sshd` on `TCP/22`) and review [`SECURITY.md`](SECURITY.md) before exposing it to untrusted networks.

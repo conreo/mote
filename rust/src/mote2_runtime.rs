@@ -1723,7 +1723,7 @@ fn run_mote2_benchmark_report_inner() -> Result<(), RtErr> {
     let aead_p95_ns = aead_ns[(AEAD_ITERS * 95) / 100];
 
     println!(
-        "MOTE/2 Post-Quantum + OpenSSH-Compatible Report [Rust Production]\n\
+        "MOTE/2 Post-Quantum + OpenSSH-Key-Reuse Report [Rust Production]\n\
          =================================================================\n\
          \x20 ML-KEM-768 + X25519 PQ handshake: {hs_bytes} bytes ({hs_us} us, <=1200B MTU frags)\n\
          \x20 Stateless cookie retry size:      {} bytes\n\
