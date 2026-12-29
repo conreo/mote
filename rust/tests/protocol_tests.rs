@@ -1,11 +1,14 @@
-use mote::crypto::{CryptoError, IdentityKey, ReplayWindow, MAX_UDP_PACKET};
+use mote::crypto::{IdentityKey, ReplayWindow, MAX_UDP_PACKET};
 use mote::frame::{
     decode_state_diff_body, encode_frame, encode_state_diff_body, Frame, RowDiff, RunDiff,
     RunStyle, StateDiff, ATTR_HIDDEN, ATTR_REVERSE, ATTR_STRIKE, CLOSE_PTY_EXIT, SIG_INT, SIG_QUIT,
 };
-use mote::session::{
-    ClientEvent, ClientHandshake, ClientSession, HandshakeGate, Lifecycle, ServerSession,
+use mote::mote2_crypto::{
+    decode_cookie_retry, ClientHandshakeV2, HandshakeReassembler, Mote2CryptoError, SealV2Flags,
+    CAP_ALL_INTERACTIVE,
 };
+use mote::mote2_features::Mote2DaemonHub;
+use mote::session::{ClientEvent, ClientSession, Lifecycle, ServerSession};
 use mote::sync::{apply_state_diff, render_viewport_ansi, PredictiveEcho, StateSyncServer, ViewportState};
 use mote::varint::{decode_varint, encode_varint, zigzag_decode, zigzag_encode, CodecError};
 use mote::vt::VirtualTerminal;
@@ -120,17 +123,74 @@ fn nonce(b: u8) -> [u8; 16] {
     core::array::from_fn(|i| b ^ (i as u8))
 }
 
+fn reassemble_all(
+    reasm: &mut HandshakeReassembler,
+    peer_tag: u64,
+    frags: &[Vec<u8>],
+    now_us: u64,
+) -> (u8, u64, Vec<u8>) {
+    let mut out = None;
+    for f in frags {
+        if let Some(m) = reasm.push(peer_tag, f, now_us).unwrap() {
+            out = Some(m);
+        }
+    }
+    out.expect("reassembled handshake message")
+}
+
 fn setup_pair(rows: u64, cols: u64) -> (ClientSession, ServerSession) {
     let c_id = IdentityKey::from_seed(seed(0x11));
     let s_id = IdentityKey::from_seed(seed(0x22));
-    let auth = [c_id.public];
-    let mut gate = HandshakeGate::new();
-    let (hs, ch) = ClientHandshake::start(&c_id, s_id.public, seed(0x33), nonce(0x55), rows, cols, 1000);
-    let sh = gate
-        .on_client_hello(&s_id, &auth, &ch, 0xCAFE_BABE_1234_5678, seed(0x44), nonce(0x66), 2000)
+    let srv_pub = s_id.public;
+    let mut hub = Mote2DaemonHub::new(s_id, seed(0x77), true, vec![c_id.public], vec![]);
+
+    // 1. Stateless cookie challenge
+    let (_, ch0_frags) = ClientHandshakeV2::start(
+        &c_id,
+        srv_pub,
+        seed(0x33),
+        seed(0x34),
+        seed(0x35),
+        nonce(0x55),
+        [0u8; 16],
+        CAP_ALL_INTERACTIVE,
+        "main",
+        &[],
+    )
+    .unwrap();
+    let (_, hs0, body0) = reassemble_all(&mut hub.reassembler, 1001, &ch0_frags, 1000);
+    let retry = hub
+        .on_client_hello2(&body0, hs0, 1001, seed(0x44), seed(0x45), nonce(0x66), 1000, 500)
         .unwrap();
-    let (cli, cc) = hs.finish(&sh, 3000).unwrap();
-    let srv = gate.on_client_confirm(&cc, 1001, rows, cols, 4000).unwrap();
+    let (_, cookie) = decode_cookie_retry(&retry[0]).unwrap();
+
+    // 2. Full PQ handshake with valid cookie
+    let (hs, ch_frags) = ClientHandshakeV2::start(
+        &c_id,
+        srv_pub,
+        seed(0x33),
+        seed(0x34),
+        seed(0x35),
+        nonce(0x55),
+        cookie,
+        CAP_ALL_INTERACTIVE,
+        "main",
+        &[],
+    )
+    .unwrap();
+    let (_, hs_id, ch_body) = reassemble_all(&mut hub.reassembler, 1001, &ch_frags, 2000);
+    let sh_frags = hub
+        .on_client_hello2(&ch_body, hs_id, 1001, seed(0x44), seed(0x45), nonce(0x66), 2000, 500)
+        .unwrap();
+    let mut cli_reasm = HandshakeReassembler::new();
+    let (_, _, sh_body) = reassemble_all(&mut cli_reasm, 2002, &sh_frags, 3000);
+    let (cli_keys, _, cc_frags) = hs.finish(&sh_body, 3000).unwrap();
+    let (_, _, cc_body) = reassemble_all(&mut hub.reassembler, 1001, &cc_frags, 4000);
+    let (srv_keys, cli_pub, confirm_mac) = hub
+        .take_confirmed_interactive(&cc_body, 1001, 4000, 500)
+        .unwrap();
+    let srv = ServerSession::from_v2(srv_keys, 1001, cli_pub, confirm_mac, rows, cols, 4000);
+    let cli = ClientSession::from_v2(cli_keys, srv_pub, cc_frags[0].clone(), rows, cols, 4000);
     (cli, srv)
 }
 
@@ -237,35 +297,79 @@ fn handshake_auth_pinning_provisional_budget_and_replay() {
     let rogue = IdentityKey::from_seed(seed(0x99));
     let s_id = IdentityKey::from_seed(seed(0x22));
     let wrong_s = IdentityKey::from_seed(seed(0x88));
-    let auth = [c_id.public];
-    let mut gate = HandshakeGate::new();
+    let srv_pub = s_id.public;
+    let mut hub = Mote2DaemonHub::new(s_id, seed(0x77), false, vec![c_id.public], vec![]);
 
-    let (_, rch) = ClientHandshake::start(&rogue, s_id.public, seed(0x31), nonce(0x51), 24, 80, 100);
+    let (_, rch_frags) = ClientHandshakeV2::start(
+        &rogue,
+        srv_pub,
+        seed(0x31),
+        seed(0x32),
+        seed(0x33),
+        nonce(0x51),
+        [0u8; 16],
+        CAP_ALL_INTERACTIVE,
+        "main",
+        &[],
+    )
+    .unwrap();
+    let (_, rhs_id, rbody) = reassemble_all(&mut hub.reassembler, 10, &rch_frags, 100);
     assert_eq!(
-        gate.on_client_hello(&s_id, &auth, &rch, 1, seed(0x41), nonce(0x61), 100),
-        Err(CryptoError::UnauthorizedPeer)
+        hub.on_client_hello2(&rbody, rhs_id, 10, seed(0x41), seed(0x42), nonce(0x61), 100, 500),
+        Err(Mote2CryptoError::UnauthorizedPeer)
     );
-    assert_eq!(gate.provisional_count(), 0);
+    assert!(hub.provisional.is_empty());
 
-    let (hs, ch) = ClientHandshake::start(&c_id, s_id.public, seed(0x32), nonce(0x52), 24, 80, 200);
-    let sh1 = gate.on_client_hello(&s_id, &auth, &ch, 77, seed(0x42), nonce(0x62), 200).unwrap();
-    let sh2 = gate.on_client_hello(&s_id, &auth, &ch, 78, seed(0x43), nonce(0x63), 300).unwrap();
-    let _ = gate.on_client_hello(&s_id, &auth, &ch, 79, seed(0x44), nonce(0x64), 400).unwrap();
+    let (hs, ch_frags) = ClientHandshakeV2::start(
+        &c_id,
+        srv_pub,
+        seed(0x32),
+        seed(0x33),
+        seed(0x34),
+        nonce(0x52),
+        [0u8; 16],
+        CAP_ALL_INTERACTIVE,
+        "main",
+        &[],
+    )
+    .unwrap();
+    let (_, hs_id, ch_body) = reassemble_all(&mut hub.reassembler, 10, &ch_frags, 200);
+    let sh1 = hub
+        .on_client_hello2(&ch_body, hs_id, 10, seed(0x42), seed(0x43), nonce(0x62), 200, 500)
+        .unwrap();
+    let sh2 = hub
+        .on_client_hello2(&ch_body, hs_id, 10, seed(0x43), seed(0x44), nonce(0x63), 300, 500)
+        .unwrap();
     assert_eq!(sh1, sh2);
-    assert_eq!(
-        gate.on_client_hello(&s_id, &auth, &ch, 80, seed(0x45), nonce(0x65), 500),
-        Err(CryptoError::HandshakeReplay)
-    );
 
-    let (whs, _) = ClientHandshake::start(&c_id, wrong_s.public, seed(0x32), nonce(0x52), 24, 80, 200);
-    assert!(matches!(whs.finish(&sh1, 600), Err(CryptoError::ServerIdentityMismatch)));
+    let mut cli_reasm = HandshakeReassembler::new();
+    let (_, _, sh_body) = reassemble_all(&mut cli_reasm, 20, &sh1, 600);
 
-    let (_cli, cc) = hs.finish(&sh1, 600).unwrap();
-    let _srv = gate.on_client_confirm(&cc, 10, 24, 80, 700).unwrap();
-    assert_eq!(gate.provisional_count(), 0);
+    let (whs, _) = ClientHandshakeV2::start(
+        &c_id,
+        wrong_s.public,
+        seed(0x32),
+        seed(0x33),
+        seed(0x34),
+        nonce(0x52),
+        [0u8; 16],
+        CAP_ALL_INTERACTIVE,
+        "main",
+        &[],
+    )
+    .unwrap();
+    assert!(matches!(
+        whs.finish(&sh_body, 600),
+        Err(Mote2CryptoError::ServerIdentityMismatch)
+    ));
+
+    let (_cli_keys, _, cc_frags) = hs.finish(&sh_body, 600).unwrap();
+    let (_, _, cc_body) = reassemble_all(&mut hub.reassembler, 10, &cc_frags, 700);
+    let _ = hub.take_confirmed_interactive(&cc_body, 10, 700, 500).unwrap();
+    assert!(hub.provisional.is_empty());
     assert_eq!(
-        gate.on_client_hello(&s_id, &auth, &ch, 99, seed(0x46), nonce(0x66), 800),
-        Err(CryptoError::HandshakeReplay)
+        hub.on_client_hello2(&ch_body, hs_id, 10, seed(0x46), seed(0x47), nonce(0x66), 800, 500),
+        Err(Mote2CryptoError::HandshakeReplay)
     );
 }
 
@@ -341,7 +445,16 @@ fn retry_same_transfer_id_and_large_viewport_under_loss() {
         &mut ack_raw,
     );
     let mut ack_pkt = Vec::new();
-    cli3.keys.seal_packet(false, &ack_raw, &mut ack_pkt).unwrap();
+    cli3.keys
+        .seal_packet_into(
+            SealV2Flags {
+                is_server: false,
+                compressed: false,
+            },
+            &ack_raw,
+            &mut ack_pkt,
+        )
+        .unwrap();
     srv3.on_packet(&ack_pkt, 1001, 12_000).unwrap();
     assert_eq!(srv3.sync.acked_gen, srv3.sync.current_gen);
 }

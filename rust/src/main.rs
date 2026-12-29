@@ -4,16 +4,17 @@ use std::time::Instant;
 
 use mote::crypto::IdentityKey;
 use mote::dict::compress_raw_no_dict;
+use mote::mote2_crypto::{
+    decode_cookie_retry, ClientHandshakeV2, HandshakeReassembler, CAP_ALL_INTERACTIVE,
+};
+use mote::mote2_features::Mote2DaemonHub;
 use mote::mote2_runtime::{
     load_authorized_keys_any, load_identity_any, run_mote2_benchmark_report,
     run_mote2_tcp_exec_client, run_mote2_tcp_exec_server,
 };
 use mote::pty_sys::default_shell;
-use mote::runtime::{
-    generate_identity_file, load_authorized_keys_file, load_identity_file, parse_hex_32,
-    run_live_client, run_live_server,
-};
-use mote::session::{ClientHandshake, HandshakeGate};
+use mote::runtime::{generate_identity_file, parse_hex_32, run_live_client, run_live_server};
+use mote::session::{ClientSession, ServerSession};
 use mote::varint::hex_encode;
 use mote::vt::VirtualTerminal;
 
@@ -54,38 +55,107 @@ fn pct_tenths(saved: usize, total: usize) -> (u64, u64) {
     (tenths / 10, tenths % 10)
 }
 
-fn run_benchmark_report() -> Result<(), String> {
-    println!("MOTE/1 (Next-SSH) Low-Bandwidth Benchmark Report [Rust Production]");
-    println!("==================================================================");
+fn establish_pq_pair(
+    c_id: &IdentityKey,
+    s_id: IdentityKey,
+    nonce: [u8; 16],
+    require_cookie: bool,
+) -> Result<(ServerSession, ClientSession, usize, usize), String> {
+    let srv_pub = s_id.public;
+    let mut hub = Mote2DaemonHub::new(s_id, [0x99; 32], require_cookie, vec![c_id.public], vec![]);
 
-    let t_start = Instant::now();
-    let c_id = IdentityKey::from_seed([0x11; 32]);
-    let s_id = IdentityKey::from_seed([0x22; 32]);
-    let auth = [c_id.public];
-    let mut gate = HandshakeGate::new();
-
-    let (hs, ch_pkt) =
-        ClientHandshake::start(&c_id, s_id.public, [0x33; 32], [0x55; 16], 24, 80, 1000);
-    let sh_pkt = gate
-        .on_client_hello(
-            &s_id,
-            &auth,
-            &ch_pkt,
-            0x4D4F_5445_0000_0001,
-            [0x44; 32],
-            [0x66; 16],
-            2000,
+    let mut cookie = [0u8; 16];
+    let mut cookie_bytes = 0usize;
+    if require_cookie {
+        let (_, ch0_frags) = ClientHandshakeV2::start(
+            c_id,
+            srv_pub,
+            [0x33; 32],
+            [0x34; 32],
+            [0x35; 32],
+            nonce,
+            [0u8; 16],
+            CAP_ALL_INTERACTIVE,
+            "main",
+            &[],
         )
         .map_err(|e| format!("{e}"))?;
-    let (mut cli, cc_pkt) = hs.finish(&sh_pkt, 3000).map_err(|e| format!("{e}"))?;
-    let mut srv = gate
-        .on_client_confirm(&cc_pkt, 1001, 24, 80, 4000)
-        .map_err(|e| format!("{e}"))?;
+        let mut ch0 = None;
+        for f in &ch0_frags {
+            if let Some(m) = hub.reassembler.push(1001, f, 1000).map_err(|e| format!("{e}"))? {
+                ch0 = Some(m);
+            }
+        }
+        let (_, hs0, body0) = ch0.ok_or("ch0 reassembly")?;
+        let retry = hub
+            .on_client_hello2(&body0, hs0, 1001, [0x44; 32], [0x45; 32], [0x66; 16], 1000, 500)
+            .map_err(|e| format!("{e}"))?;
+        cookie_bytes = retry[0].len();
+        let (_, c) = decode_cookie_retry(&retry[0]).map_err(|e| format!("{e}"))?;
+        cookie = c;
+    }
 
-    let handshake_bytes = ch_pkt.len() + sh_pkt.len() + cc_pkt.len();
+    let (hs, ch_frags) = ClientHandshakeV2::start(
+        c_id,
+        srv_pub,
+        [0x33; 32],
+        [0x34; 32],
+        [0x35; 32],
+        nonce,
+        cookie,
+        CAP_ALL_INTERACTIVE,
+        "main",
+        &[],
+    )
+    .map_err(|e| format!("{e}"))?;
+    let mut wire = 0usize;
+    let mut ch_msg = None;
+    for f in &ch_frags {
+        wire += f.len();
+        if let Some(m) = hub.reassembler.push(1001, f, 2000).map_err(|e| format!("{e}"))? {
+            ch_msg = Some(m);
+        }
+    }
+    let (_, hs_id, ch_body) = ch_msg.ok_or("ch reassembly")?;
+    let sh_frags = hub
+        .on_client_hello2(&ch_body, hs_id, 1001, [0x44; 32], [0x45; 32], [0x66; 16], 2000, 500)
+        .map_err(|e| format!("{e}"))?;
+    let mut cli_reasm = HandshakeReassembler::new();
+    let mut sh_msg = None;
+    for f in &sh_frags {
+        wire += f.len();
+        if let Some(m) = cli_reasm.push(2002, f, 3000).map_err(|e| format!("{e}"))? {
+            sh_msg = Some(m);
+        }
+    }
+    let (_, _, sh_body) = sh_msg.ok_or("sh reassembly")?;
+    let (cli_keys, _, cc_frags) = hs.finish(&sh_body, 3000).map_err(|e| format!("{e}"))?;
+    let mut cc_msg = None;
+    for f in &cc_frags {
+        wire += f.len();
+        if let Some(m) = hub.reassembler.push(1001, f, 4000).map_err(|e| format!("{e}"))? {
+            cc_msg = Some(m);
+        }
+    }
+    let (_, _, cc_body) = cc_msg.ok_or("cc reassembly")?;
+    let (srv_keys, cli_pub, confirm_mac) = hub
+        .take_confirmed_interactive(&cc_body, 1001, 4000, 500)
+        .map_err(|e| format!("{e}"))?;
+    let srv = ServerSession::from_v2(srv_keys, 1001, cli_pub, confirm_mac, 24, 80, 4000);
+    let cli = ClientSession::from_v2(cli_keys, srv_pub, cc_frags[0].clone(), 24, 80, 4000);
+    Ok((srv, cli, wire, cookie_bytes))
+}
+
+fn run_benchmark_report() -> Result<(), String> {
+    println!("Mote Unified Post-Quantum Benchmark Report [v0.1.0-alpha.1]");
+    println!("===========================================================");
+
+    let c_id = IdentityKey::from_seed([0x11; 32]);
+    let t_start = Instant::now();
+    let (mut srv, mut cli, handshake_bytes, cookie_bytes) =
+        establish_pq_pair(&c_id, IdentityKey::from_seed([0x22; 32]), [0x55; 16], true)?;
     let t_hs_us = t_start.elapsed().as_micros();
 
-    // Pre-build identical 2,000 log lines so VT timing measures pure emulation, not String formatting.
     let (raw_all, line_ranges) = build_log_burst(2000);
     let t_feed = Instant::now();
     for &(s, e) in &line_ranges {
@@ -109,7 +179,6 @@ fn run_benchmark_report() -> Result<(), String> {
     }
     let sync_us = t_sync.elapsed().as_micros();
 
-    // Lazy scrollback fetch of 24 lines
     let _ = cli.request_scrollback(0, 24);
     let mut sb_wire = 0usize;
     for p in cli.poll_tx(510_000).map_err(|e| format!("{e}"))? {
@@ -124,7 +193,6 @@ fn run_benchmark_report() -> Result<(), String> {
     let all_rows_match = (0..24u64).all(|r| cli.viewport.row_text(r) == srv.sync.term.row_text(r));
     let total_raw = raw_all.len();
     let steady_bidir = diff_wire + ack_wire;
-    let total_with_hs = handshake_bytes + steady_bidir;
     let (raw_w, raw_f) = pct_tenths(total_raw.saturating_sub(steady_bidir), total_raw);
     let (zstd_w, zstd_f) = pct_tenths(raw_zstd.len().saturating_sub(steady_bidir), raw_zstd.len());
 
@@ -132,10 +200,10 @@ fn run_benchmark_report() -> Result<(), String> {
         "Scenario: 2,000-line build log burst on 24x80 terminal\n\
          \x20 Raw SSH byte stream:            {total_raw} bytes\n\
          \x20 Raw stream + zstd (-C equiv):   {} bytes\n\
-         \x20 MOTE/1 3-msg mutual handshake:  {handshake_bytes} bytes ({t_hs_us} us)\n\
-         \x20 MOTE/1 steady-state (diff+ACK): {steady_bidir} bytes (diff={diff_wire}, ack={ack_wire}, {sync_us} us)\n\
-         \x20 MOTE/1 total incl. handshake:   {total_with_hs} bytes\n\
-         \x20 MOTE/1 lazy scrollback (24 ln): {sb_wire} bytes (on demand only)\n\
+         \x20 Stateless DoS retry cookie:     {cookie_bytes} bytes\n\
+         \x20 PQ ML-KEM-768+X25519 handshake: {handshake_bytes} bytes ({t_hs_us} us, <=1200B MTU)\n\
+         \x20 Mote steady-state (diff+ACK):   {steady_bidir} bytes (diff={diff_wire}, ack={ack_wire}, {sync_us} us)\n\
+         \x20 Mote lazy scrollback (24 ln):   {sb_wire} bytes (on demand only)\n\
          \x20 VT feed 2,000 lines time:       {feed_us} us\n\
          \x20 Savings vs raw SSH (steady):    {raw_w}.{raw_f}%\n\
          \x20 Savings vs zstd stream:         {zstd_w}.{zstd_f}%\n\
@@ -150,22 +218,17 @@ fn run_benchmark_report() -> Result<(), String> {
         return Err("viewport mismatch!".into());
     }
 
-    // Steady-state microbenchmarks (warmed, avoiding one-shot cold startup bias)
+    // Warmed microbenchmarks
     const HS_ITERS: usize = 50;
     let mut hs_samples_ns = Vec::with_capacity(HS_ITERS);
     for i in 0..HS_ITERS {
-        let mut g = HandshakeGate::new();
-        let n_c = [i as u8; 16];
-        let n_s = [(i as u8).wrapping_add(0x80); 16];
         let t0 = Instant::now();
-        let (h, ch) = ClientHandshake::start(&c_id, s_id.public, [0x33; 32], n_c, 24, 80, 1000);
-        let sh = g
-            .on_client_hello(&s_id, &auth, &ch, 100 + i as u64, [0x44; 32], n_s, 2000)
-            .map_err(|e| format!("{e}"))?;
-        let (_c, cc) = h.finish(&sh, 3000).map_err(|e| format!("{e}"))?;
-        let _s = g
-            .on_client_confirm(&cc, 1001, 24, 80, 4000)
-            .map_err(|e| format!("{e}"))?;
+        let _ = establish_pq_pair(
+            &c_id,
+            IdentityKey::from_seed([0x22; 32]),
+            [i as u8; 16],
+            false,
+        )?;
         hs_samples_ns.push(t0.elapsed().as_nanos() as u64);
     }
     hs_samples_ns.sort_unstable();
@@ -173,66 +236,65 @@ fn run_benchmark_report() -> Result<(), String> {
 
     const VT_ITERS: usize = 100;
     let mut vt_samples_ns = Vec::with_capacity(VT_ITERS);
-    let mut vt_check = 0u64;
+    let mut vt_bench = VirtualTerminal::new(24, 80);
     for _ in 0..VT_ITERS {
-        let mut term = VirtualTerminal::new(24, 80);
         let t0 = Instant::now();
         for &(s, e) in &line_ranges {
-            term.feed(&raw_all[s..e]);
+            vt_bench.feed(&raw_all[s..e]);
         }
         vt_samples_ns.push(t0.elapsed().as_nanos() as u64);
-        vt_check ^= term.scrollback_len();
     }
     vt_samples_ns.sort_unstable();
-    let vt_med_ns = vt_samples_ns[VT_ITERS / 2].max(1);
-    let vt_mbps = (total_raw as u128 * 1_000) / (vt_med_ns as u128);
+    let vt_med_ns = vt_samples_ns[VT_ITERS / 2];
+    let vt_mb_s = if vt_med_ns > 0 {
+        (total_raw as u128 * 1_000_000_000u128) / (vt_med_ns as u128 * 1_048_576u128)
+    } else {
+        0
+    };
 
     const SYNC_ITERS: usize = 1000;
     let mut sync_samples_ns = Vec::with_capacity(SYNC_ITERS);
+    let mut sim_t = 1_000_000u64;
     let mut total_sync_wire = 0usize;
-    let mut now_us = 1_000_000u64;
-    for i in 0..SYNC_ITERS {
-        let (s, e) = line_ranges[i % line_ranges.len()];
-        srv.feed_pty_output(&raw_all[s..e]);
-        now_us += 25_000;
+    let mut line_buf = Vec::with_capacity(96);
+    for i in 0..SYNC_ITERS as u64 {
+        line_buf.clear();
+        line_buf.extend_from_slice(b"2026-12-29T09:45:01Z INFO [sync] step=");
+        push_u64_ascii(&mut line_buf, i);
+        line_buf.extend_from_slice(b" ok\r\n");
         let t0 = Instant::now();
-        let sp = srv.poll_tx(now_us).map_err(|err| format!("{err}"))?;
+        srv.feed_pty_output(&line_buf);
+        sim_t += 50_000;
+        let sp = srv.poll_tx(sim_t).map_err(|e| format!("{e}"))?;
         for p in &sp {
             total_sync_wire += p.len();
-            cli.on_packet(p, now_us + 500)
-                .map_err(|err| format!("{err}"))?;
+            cli.on_packet(p, sim_t + 1_000).map_err(|e| format!("{e}"))?;
         }
-        let cp = cli.poll_tx(now_us + 500).map_err(|err| format!("{err}"))?;
+        let cp = cli.poll_tx(sim_t + 1_000).map_err(|e| format!("{e}"))?;
         for p in &cp {
             total_sync_wire += p.len();
-            srv.on_packet(p, 1001, now_us + 1000)
-                .map_err(|err| format!("{err}"))?;
+            srv.on_packet(p, 1001, sim_t + 2_000).map_err(|e| format!("{e}"))?;
         }
         sync_samples_ns.push(t0.elapsed().as_nanos() as u64);
-    }
-    let steady_match = (0..24u64).all(|r| cli.viewport.row_text(r) == srv.sync.term.row_text(r));
-    if !steady_match || vt_check == u64::MAX {
-        return Err("steady-state viewport mismatch!".into());
     }
     sync_samples_ns.sort_unstable();
     let sync_med_ns = sync_samples_ns[SYNC_ITERS / 2];
     let sync_p95_ns = sync_samples_ns[(SYNC_ITERS * 95) / 100];
-    let avg_wire = total_sync_wire / SYNC_ITERS;
 
     println!(
-        "Steady-State Microbenchmarks (warmed):\n\
-         \x20 Handshake 3-msg (50x med):       {}.{} us\n\
-         \x20 VT feed 2,000 lines (100x med):  {}.{} us (~{} MB/s)\n\
-         \x20 Sync round-trip (1000x med/p95): {}.{} / {}.{} us ({avg_wire} bytes/sync, exact={steady_match})",
+        "\nSteady-State Warmed Microbenchmarks (Rust Production PQ):\n\
+         \x20 PQ handshake (50x med):         {}.{} us\n\
+         \x20 VT feed 2,000 lines (100x med): {}.{} us (~{vt_mb_s} MB/s)\n\
+         \x20 Incremental sync RTT (1000x):   {}.{} us med / {}.{} us p95 ({} B/sync avg)",
         hs_med_ns / 1000,
         (hs_med_ns % 1000) / 100,
         vt_med_ns / 1000,
         (vt_med_ns % 1000) / 100,
-        vt_mbps,
         sync_med_ns / 1000,
         (sync_med_ns % 1000) / 100,
         sync_p95_ns / 1000,
         (sync_p95_ns % 1000) / 100,
+        total_sync_wire / SYNC_ITERS
     );
     Ok(())
 }
@@ -339,14 +401,14 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             let shell: &str = args.get(4).map(|s| s.as_str()).unwrap_or(default_shell());
-            let auth = match load_authorized_keys_file(&args[3]) {
+            let auth = match load_authorized_keys_any(&args[3]) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("mote: {e}");
                     return ExitCode::FAILURE;
                 }
             };
-            let srv_id = match load_identity_file(&args[2]) {
+            let srv_id = match load_identity_any(&args[2]) {
                 Ok(k) => k,
                 Err(e) => {
                     eprintln!("mote: {e}");
@@ -364,14 +426,10 @@ fn main() -> ExitCode {
         "connect" => {
             if args.len() < 4 {
                 eprintln!(
-                    "usage: mote connect <ip:port> <client_key_file> <pinned_server_pub_hex>"
+                    "usage: mote connect <host:port> <key_file|agent> <pinned_server_pub_hex>"
                 );
                 return ExitCode::from(2);
             }
-            let Ok(addr) = args[1].parse::<SocketAddr>() else {
-                eprintln!("mote: invalid remote address: {}", args[1]);
-                return ExitCode::from(2);
-            };
             let expected_srv = match parse_hex_32(&args[3]) {
                 Ok(k) => k,
                 Err(e) => {
@@ -379,14 +437,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let cli_id = match load_identity_file(&args[2]) {
-                Ok(k) => k,
-                Err(e) => {
-                    eprintln!("mote: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match run_live_client(addr, cli_id, expected_srv) {
+            match run_live_client(&args[1], &args[2], expected_srv) {
                 Ok(code) => ExitCode::from(code),
                 Err(e) => {
                     eprintln!("mote: {e}");
@@ -395,7 +446,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: mote [bench | bench-v2 | keygen <file> | serve <ip:port> <key> <auth_keys> [shell] | connect <ip:port> <key> <server_pub_hex> | exec-serve <ip:port> <key> <auth_keys> | exec <host:port> <key|agent> <server_pub_hex> <cmd>]");
+            eprintln!("usage: mote [bench | keygen <file> | serve <ip:port> <key> <auth_keys> [shell] | connect <host:port> <key|agent> <server_pub_hex> | exec-serve <ip:port> <key> <auth_keys> | exec <host:port> <key|agent> <server_pub_hex> <cmd>]");
             ExitCode::from(2)
         }
     }

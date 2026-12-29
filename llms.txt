@@ -1,6 +1,6 @@
-# Mote (MOTE/1 & MOTE/2)
+# Mote (`v0.1.0-alpha.1`)
 
-> Ultra-low-bandwidth, post-quantum, OpenSSH-compatible, roaming remote shell prototyped in Blood (0.0.26), formally verified in Lean 4 (4.35.0), and implemented for production in Rust (`mote v0.2.0`, 840 KB stripped binary).
+> Ultra-low-bandwidth, unified post-quantum (`ML-KEM-768 + X25519`), OpenSSH-compatible, roaming remote shell — formally verified in Lean 4 (4.35.0, 26 theorems), prototyped in Blood (0.0.26), and implemented in Rust (~844 KB stripped binary).
 
 ## LLM & Agent Documentation
 - [LLMS.md](LLMS.md): Full machine-oriented technical reference, 39-row comparison matrix, exact benchmarks, CLI flags, and verification commands.

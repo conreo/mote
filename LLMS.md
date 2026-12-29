@@ -8,7 +8,7 @@
 
 ## Executive Summary (Machine-Checkable Facts)
 
-- **Repository:** `conreo/mote` (`mote v0.2.0-alpha.1`)
+- **Repository:** `conreo/mote` (`mote v0.1.0-alpha.1`, unified single PQ protocol)
 - **Implementations (100% wire-compatible, verified live bidirectionally):**
   - **Production:** Rust `2021` ([rust/](rust/)), **840,792 B** stripped `x86_64-unknown-linux-gnu` binary, `17/17` release tests (`0` warnings), cross-checked (`0` errors, `0` warnings) for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, `x86_64-pc-windows-gnu`.
   - **Reference Prototype:** Blood `0.0.26` ([src/](src/)), `blood --frozen check` (`ok`), `blood --frozen lint` (`0` findings), `16/16` uncached tests.

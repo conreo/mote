@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Head-to-head live wire benchmark: Mote (v0.2.0-alpha.1) vs real OpenSSH (sshd/ssh).
+Head-to-head live wire benchmark: Mote (v0.1.0-alpha.1, Unified PQ) vs real OpenSSH (sshd/ssh).
 
 Runs completely unprivileged on localhost using transparent TCP/UDP byte-counting
 proxies so every reported wire byte and wall-clock duration is E4 measured traffic.
@@ -508,23 +508,23 @@ Measured end-to-end on real loopback sockets through transparent TCP/UDP byte-co
 | :--- | ---: | ---: | ---: | ---: |
 | **OpenSSH (`Compression=no`, LAN)** | `{ssh_raw_wire:,} B` | baseline | `{ssh_raw_ms:.1f} ms` | 0 |
 | **OpenSSH (`-C` zlib, LAN)** | `{ssh_cmp_wire:,} B` | `{100.0*(1-ssh_cmp_wire/ssh_raw_wire):.1f}%` | `{ssh_cmp_ms:.1f} ms` | 0 |
-| **Mote `MOTE/1` UDP (0% loss, LAN)** | **`{m1_lan_wire:,} B`** | **`{vs_ssh_raw:.2f}%`** (`{vs_ssh_cmp:.1f}%` vs `-C`) | `{m1_lan_ms:.1f} ms` | 0 |
-| **Mote `MOTE/1` UDP (5% loss, 150 ms RTT)** | **`{m1_mob_wire:,} B`** | **`{100.0*(1-m1_mob_wire/ssh_raw_wire):.2f}%`** | `{m1_mob_ms:.1f} ms` | `{m1_mob_drop}` |
-| **Mote `MOTE/1` UDP (15% loss, 400 ms RTT)** | **`{m1_sat_wire:,} B`** | **`{100.0*(1-m1_sat_wire/ssh_raw_wire):.2f}%`** | `{m1_sat_ms:.1f} ms` | `{m1_sat_drop}` |
+| **Mote PQ UDP (0% loss, LAN)** | **`{m1_lan_wire:,} B`** | **`{vs_ssh_raw:.2f}%`** (`{vs_ssh_cmp:.1f}%` vs `-C`) | `{m1_lan_ms:.1f} ms` | 0 |
+| **Mote PQ UDP (5% loss, 150 ms RTT)** | **`{m1_mob_wire:,} B`** | **`{100.0*(1-m1_mob_wire/ssh_raw_wire):.2f}%`** | `{m1_mob_ms:.1f} ms` | `{m1_mob_drop}` |
+| **Mote PQ UDP (15% loss, 400 ms RTT)** | **`{m1_sat_wire:,} B`** | **`{100.0*(1-m1_sat_wire/ssh_raw_wire):.2f}%`** | `{m1_sat_ms:.1f} ms` | `{m1_sat_drop}` |
 
 ## 2. Post-Quantum Binary `exec` — 1 MiB Random Binary + `stderr` + Exit `29`
 
 | Transport | Total Live Wire Bytes | Wire Overhead vs 1 MiB Payload | Wall Time | SHA-256 & Exit `29` |
 | :--- | ---: | ---: | ---: | :--- |
 | **OpenSSH 10.2p1 (PQ KEX)** | `{ssh_ex_wire:,} B` | `+{ssh_ex_wire - 1048576:,} B` (`{100.0*(ssh_ex_wire-1048576)/1048576:.2f}%`) | `{ssh_ex_ms:.1f} ms` | Exact |
-| **Mote `MOTE/2` TCP (ML-KEM-768 + X25519)** | **`{m2_ex_wire:,} B`** | `+{m2_ex_wire - 1048576:,} B` (`{100.0*(m2_ex_wire-1048576)/1048576:.2f}%`) | **`{m2_ex_ms:.1f} ms`** | Exact |
+| **Mote PQ TCP `exec` (ML-KEM-768 + X25519)** | **`{m2_ex_wire:,} B`** | `+{m2_ex_wire - 1048576:,} B` (`{100.0*(m2_ex_wire-1048576)/1048576:.2f}%`) | **`{m2_ex_ms:.1f} ms`** | Exact |
 
 ## 3. Short Post-Quantum Command (`printf ok`, 5-Run Median)
 
 | Transport | Median Wire Bytes (Full Session) | Median Wall Time (Spawn + PQ KEX + Exec) |
 | :--- | ---: | ---: |
 | **OpenSSH 10.2p1 (PQ KEX)** | `{int(statistics.median(ssh_short_wires)):,} B` | `{statistics.median(ssh_short_times):.1f} ms` |
-| **Mote `MOTE/2` TCP (ML-KEM-768 + X25519)** | **`{int(statistics.median(m2_short_wires)):,} B`** | **`{statistics.median(m2_short_times):.1f} ms`** |
+| **Mote PQ TCP `exec` (ML-KEM-768 + X25519)** | **`{int(statistics.median(m2_short_wires)):,} B`** | **`{statistics.median(m2_short_times):.1f} ms`** |
 """
     RESULTS_MD.write_text(report)
     print(report)

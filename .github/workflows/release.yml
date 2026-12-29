@@ -89,9 +89,7 @@ jobs:
       - name: Run benchmark sanity check
         if: matrix.run_tests
         working-directory: rust
-        run: |
-          ./target/${{ matrix.target }}/release/${{ matrix.bin }} bench
-          ./target/${{ matrix.target }}/release/${{ matrix.bin }} bench-v2
+        run: ./target/${{ matrix.target }}/release/${{ matrix.bin }} bench
       - name: Stage artifact
         shell: bash
         run: |

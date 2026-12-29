@@ -7,14 +7,16 @@ use std::time::{Duration, Instant};
 
 use mote::crypto::{IdentityKey, MAX_UDP_PACKET};
 use mote::frame::{decode_frames, decode_state_diff_body, CLOSE_PTY_EXIT};
-use mote::mote2_crypto::{HandshakeReassembler, MoteCert};
-use mote::mote2_features::{decode_mote2_frame, TcpFrameBuffer};
+use mote::mote2_crypto::{
+    decode_cookie_retry, ClientHandshakeV2, HandshakeReassembler, MoteCert, CAP_ALL_INTERACTIVE,
+};
+use mote::mote2_features::{decode_mote2_frame, Mote2DaemonHub, TcpFrameBuffer};
 use mote::openssh_compat::{
     format_openssh_ed25519_private_key, format_openssh_ed25519_pub, parse_authorized_keys_mixed,
     parse_openssh_ed25519_private_key, parse_openssh_ed25519_pub, parse_target_spec,
     resolve_ssh_config, verify_known_hosts,
 };
-use mote::session::{ClientEvent, ClientHandshake, HandshakeGate, ServerSession};
+use mote::session::{ClientEvent, ClientSession, ServerSession};
 use mote::vt::VirtualTerminal;
 
 struct SplitMix64(u64);
@@ -53,6 +55,90 @@ impl SplitMix64 {
         }
         s
     }
+}
+
+fn establish_pq_sessions(
+    c_seed: [u8; 32],
+    s_seed: [u8; 32],
+    peer_tag: u64,
+    rows: u64,
+    cols: u64,
+) -> (ClientSession, ServerSession) {
+    let c_id = IdentityKey::from_seed(c_seed);
+    let s_id = IdentityKey::from_seed(s_seed);
+    let srv_pub = s_id.public;
+    let mut hub = Mote2DaemonHub::new(s_id, [0x77; 32], true, vec![c_id.public], vec![]);
+
+    let (_, ch0_frags) = ClientHandshakeV2::start(
+        &c_id,
+        srv_pub,
+        [0x33; 32],
+        [0x34; 32],
+        [0x35; 32],
+        [0x44; 16],
+        [0u8; 16],
+        CAP_ALL_INTERACTIVE,
+        "main",
+        &[],
+    )
+    .unwrap();
+    let mut ch0 = None;
+    for f in &ch0_frags {
+        if let Some(m) = hub.reassembler.push(peer_tag, f, 1_000).unwrap() {
+            ch0 = Some(m);
+        }
+    }
+    let (_, hs0, body0) = ch0.unwrap();
+    let retry = hub
+        .on_client_hello2(&body0, hs0, peer_tag, [0x55; 32], [0x56; 32], [0x66; 16], 1_000, 500)
+        .unwrap();
+    let (_, cookie) = decode_cookie_retry(&retry[0]).unwrap();
+
+    let (hs, ch_frags) = ClientHandshakeV2::start(
+        &c_id,
+        srv_pub,
+        [0x33; 32],
+        [0x34; 32],
+        [0x35; 32],
+        [0x44; 16],
+        cookie,
+        CAP_ALL_INTERACTIVE,
+        "main",
+        &[],
+    )
+    .unwrap();
+    let mut ch = None;
+    for f in &ch_frags {
+        if let Some(m) = hub.reassembler.push(peer_tag, f, 2_000).unwrap() {
+            ch = Some(m);
+        }
+    }
+    let (_, hs_id, ch_body) = ch.unwrap();
+    let sh_frags = hub
+        .on_client_hello2(&ch_body, hs_id, peer_tag, [0x55; 32], [0x56; 32], [0x66; 16], 2_000, 500)
+        .unwrap();
+    let mut cli_reasm = HandshakeReassembler::new();
+    let mut sh = None;
+    for f in &sh_frags {
+        if let Some(m) = cli_reasm.push(9999, f, 3_000).unwrap() {
+            sh = Some(m);
+        }
+    }
+    let (_, _, sh_body) = sh.unwrap();
+    let (cli_keys, _, cc_frags) = hs.finish(&sh_body, 3_000).unwrap();
+    let mut cc = None;
+    for f in &cc_frags {
+        if let Some(m) = hub.reassembler.push(peer_tag, f, 4_000).unwrap() {
+            cc = Some(m);
+        }
+    }
+    let (_, _, cc_body) = cc.unwrap();
+    let (srv_keys, cli_pub, confirm_mac) = hub
+        .take_confirmed_interactive(&cc_body, peer_tag, 4_000, 500)
+        .unwrap();
+    let srv = ServerSession::from_v2(srv_keys, peer_tag, cli_pub, confirm_mac, rows, cols, 4_000);
+    let cli = ClientSession::from_v2(cli_keys, srv_pub, cc_frags[0].clone(), rows, cols, 4_000);
+    (cli, srv)
 }
 
 fn drain_server_inputs(srv: &mut ServerSession, out: &mut Vec<u8>) {
@@ -186,26 +272,13 @@ fn wan_chaos_matrix_loss_latency_and_live_ip_roaming() {
 
     for (prof_idx, &(label, one_way_us, jitter_us, loss_pct)) in profiles.iter().enumerate() {
         let mut rng = SplitMix64::new(0xBEEF_0001 + prof_idx as u64 * 997);
-        let c_id = IdentityKey::from_seed([0x11u8.wrapping_add(prof_idx as u8); 32]);
-        let s_id = IdentityKey::from_seed([0x22u8.wrapping_add(prof_idx as u8); 32]);
-        let auth = [c_id.public];
-        let mut gate = HandshakeGate::new();
-
-        let (hs, ch) =
-            ClientHandshake::start(&c_id, s_id.public, [0x33; 32], [0x44; 16], 24, 80, 1_000);
-        let sh = gate
-            .on_client_hello(
-                &s_id,
-                &auth,
-                &ch,
-                0xA1FA_0000 + prof_idx as u64,
-                [0x55; 32],
-                [0x66; 16],
-                2_000,
-            )
-            .unwrap();
-        let (mut cli, cc) = hs.finish(&sh, 3_000).unwrap();
-        let mut srv = gate.on_client_confirm(&cc, 1001, 24, 80, 4_000).unwrap();
+        let (mut cli, mut srv) = establish_pq_sessions(
+            [0x11u8.wrapping_add(prof_idx as u8); 32],
+            [0x22u8.wrapping_add(prof_idx as u8); 32],
+            1001,
+            24,
+            80,
+        );
 
         let mut in_flight: Vec<ChaosPacket> = Vec::new();
         let mut active_peer_tag = 1001u64;
@@ -394,21 +467,10 @@ fn live_os_udp_socket_roaming_and_packet_loss() {
         }
     });
 
-    let c_id = IdentityKey::from_seed([0x71; 32]);
-    let s_id = IdentityKey::from_seed([0x82; 32]);
-    let auth = [c_id.public];
-    let mut gate = HandshakeGate::new();
-
     let cli_sock1 = UdpSocket::bind("127.0.0.1:0").unwrap();
     cli_sock1.set_nonblocking(true).unwrap();
 
-    let (hs, ch) =
-        ClientHandshake::start(&c_id, s_id.public, [0x12; 32], [0x34; 16], 24, 80, 1_000);
-    let sh = gate
-        .on_client_hello(&s_id, &auth, &ch, 0xCAFE_1234, [0x56; 32], [0x78; 16], 2_000)
-        .unwrap();
-    let (mut cli, cc) = hs.finish(&sh, 3_000).unwrap();
-    let mut srv: ServerSession = gate.on_client_confirm(&cc, 1, 24, 80, 4_000).unwrap();
+    let (mut cli, mut srv) = establish_pq_sessions([0x71; 32], [0x82; 32], 1, 24, 80);
     let mut cli_sock = cli_sock1;
     let mut client_peer = proxy_addr;
 

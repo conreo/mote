@@ -10,7 +10,7 @@ This guide walks you through building `mote`, setting up keys, launching your fi
 
 ## 1. Prerequisites & Building
 
-Mote's production binary is written in Rust (`v0.2.0`) and compiles to a single **~840 KB** executable on Linux, macOS, and Windows with no external runtime dependencies (no OpenSSL, no `libzstd.so` needed).
+Mote's production binary is written in Rust (`v0.1.0-alpha.1`) and compiles to a single **~844 KB** executable on Linux, macOS, and Windows with no external runtime dependencies (no OpenSSL, no `libzstd.so` needed).
 
 ### Linux & macOS
 
@@ -37,11 +37,10 @@ cargo build --release
 
 ### Verify Your Build
 
-Run both built-in benchmarks to confirm everything works locally:
+Run the built-in unified Post-Quantum benchmark to confirm everything works locally:
 
 ```bash
-mote bench      # MOTE/1 low-bandwidth viewport sync + VT throughput
-mote bench-v2   # MOTE/2 post-quantum ML-KEM-768 + X25519 handshake & AEAD
+mote bench   # Unified PQ ML-KEM-768+X25519 handshake + 2,000-line burst + VT throughput
 ```
 
 ---
@@ -68,9 +67,9 @@ mote keygen ~/.mote/client.key
 
 On the server, put the client's 64-character hex public key (one per line) into `~/.mote/authorized_keys`.
 
-### Option B: Reuse Existing OpenSSH Ed25519 Keys (`MOTE/2` `exec-serve` / `exec`)
+### Option B: Reuse Existing OpenSSH Ed25519 Keys (works for BOTH `serve`/`connect` and `exec-serve`/`exec`)
 
-For `exec-serve` and `exec`, Mote directly reads standard OpenSSH files:
+Every Mote command directly reads standard OpenSSH files:
 
 - Private key: `~/.ssh/id_ed25519` (unencrypted OpenSSH Ed25519 PEM) **or** pass `agent` to sign via your running `ssh-agent` (`SSH_AUTH_SOCK`).
 - Authorized keys: any file containing standard `ssh-ed25519 AAAA... comment` lines (or 64-char hex keys).
@@ -85,9 +84,9 @@ For `exec-serve` and `exec`, Mote directly reads standard OpenSSH files:
 
 ---
 
-## 3. Running an Interactive Roaming Shell (`MOTE/1` over UDP)
+## 3. Running an Interactive Roaming Shell (Post-Quantum UDP)
 
-`MOTE/1` gives you an ultra-low-bandwidth interactive terminal over UDP that survives network switches and laptop sleep.
+Mote's interactive shell runs over **Post-Quantum UDP (`ML-KEM-768 + X25519` + 34-byte stateless DoS cookie + epoch rekeying)** and survives network switches and laptop sleep.
 
 **On the server** (open UDP port `4242` in your firewall):
 
@@ -97,10 +96,12 @@ mote serve 0.0.0.0:4242 ~/.mote/server.key ~/.mote/authorized_keys
 
 You can optionally pass a custom shell as a 4th argument (e.g., `/bin/zsh` or `pwsh.exe`).
 
-**On the client:**
+**On the client (with a key file or `agent` via `SSH_AUTH_SOCK`):**
 
 ```bash
-mote connect <server-ip>:4242 ~/.mote/client.key <64-hex-server-pubkey>
+mote connect my-server.example.com:4242 ~/.ssh/id_ed25519 <64-hex-server-pubkey>
+# Or authenticate via your existing ssh-agent:
+mote connect my-server.example.com:4242 agent <64-hex-server-pubkey>
 ```
 
 What happens automatically while you work:
@@ -110,9 +111,9 @@ What happens automatically while you work:
 
 ---
 
-## 4. Running Post-Quantum Remote Commands (`MOTE/2` over TCP)
+## 4. Running Post-Quantum Remote Commands (TCP `exec`)
 
-`MOTE/2` runs over standard TCP (works cleanly through corporate/hotel firewalls on port `443` or `4443`) using hybrid **`ML-KEM-768 + X25519`** key exchange. It keeps `stdout` and `stderr` strictly separated and binary-clean (no PTY corruption).
+Mote's `exec` mode runs over standard TCP (works cleanly through corporate/hotel firewalls on port `443` or `4443`) using the exact same hybrid **`ML-KEM-768 + X25519`** key exchange. It keeps `stdout` and `stderr` strictly separated and binary-clean (no PTY corruption).
 
 **On the server:**
 

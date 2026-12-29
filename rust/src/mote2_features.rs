@@ -846,6 +846,35 @@ impl Mote2DaemonHub {
     }
 
     #[inline(never)]
+    /// Confirm a provisional handshake and extract its PQ `SessionKeysV2` for a live interactive PTY session.
+    pub fn take_confirmed_interactive(
+        &mut self,
+        cc_bytes: &[u8],
+        peer_tag: u64,
+        now_us: u64,
+        now_s: u64,
+    ) -> Result<(SessionKeysV2, [u8; 32], [u8; 32]), Mote2CryptoError> {
+        self.expire_provisional(now_us, now_s);
+        let (cid, mac) = decode_client_confirm2(cc_bytes)?;
+        let pos = self
+            .provisional
+            .iter()
+            .position(|p| {
+                p.cid == cid
+                    && p.peer_tag == peer_tag
+                    && (p.granted_caps & CAP_PTY) != 0
+                    && ct_eq_32(&p.confirm_mac, &mac)
+            })
+            .ok_or(Mote2CryptoError::InvalidConfirmation)?;
+        let p = self.provisional.remove(pos);
+        let confirm_mac = *p.confirm_mac;
+        if self.seen_nonces.len() >= 128 {
+            self.seen_nonces.remove(0);
+        }
+        self.seen_nonces.push(p.client_nonce);
+        Ok((p.keys, p.client_pub, confirm_mac))
+    }
+
     pub fn on_client_confirm2(
         &mut self,
         cc_bytes: &[u8],

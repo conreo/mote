@@ -1,21 +1,21 @@
-//! MOTE/1 Pure Protocol State Machines: HandshakeGate, ServerSession, ClientHandshake, ClientSession.
-//! Zero OS I/O inside this module — 100% deterministic and wire-compatible with Blood MOTE/1.
+//! Unified MOTE Pure Protocol State Machines: `ServerSession` & `ClientSession`.
+//! Runs over Post-Quantum `SessionKeysV2` (`ML-KEM-768 + X25519 + Ed25519 + ChaCha20-Poly1305`)
+//! with automatic epoch rekeying, R6 previous-key retirement, and monotonic UDP roaming.
+//! Zero OS I/O inside this module — 100% deterministic.
 
 use zeroize::Zeroize;
 
-use crate::crypto::{
-    build_client_hello, build_server_hello_with_hash, ct_eq_32, decode_client_confirm,
-    decode_client_hello, decode_server_hello_with_hash, derive_session_keys, encode_client_confirm,
-    encode_client_hello, encode_server_hello, ClientConfirm, ClientHello, CryptoError, IdentityKey,
-    SessionKeys, AEAD_TAG_LEN, CLIENT_CONFIRM_LEN, CLIENT_HELLO_LEN, DATA_HEADER_LEN,
-    MAX_WIRE_PAYLOAD, PKT_CLIENT_CONFIRM, PROTO_VERSION, SERVER_HELLO_LEN,
-};
+use crate::crypto::{ct_eq_32, AEAD_TAG_LEN};
 use crate::dict::{DictCodec, MAX_DECOMPRESSED_FRAME};
 use crate::frame::{
     clamp_term_cols, clamp_term_rows, decode_frames_into, decode_state_diff_body,
     encode_frame_with_scratch, is_valid_signal_code, Frame, StateChunk, StateDiff,
     CLOSE_IDLE_TIMEOUT, FRAME_STATE_DIFF, MAX_BULK_FRAME_BYTES, MAX_INPUT_FRAME_BYTES,
     MAX_SCROLLBACK_BATCH, MAX_STATE_CHUNKS,
+};
+use crate::mote2_crypto::{
+    decode_client_confirm2, Mote2CryptoError, SealV2Flags, SessionKeysV2, HS2_MSG_CLIENT_CONFIRM,
+    PKT_V2_HANDSHAKE_FRAG, V2_DATA_HEADER_LEN, V2_HANDSHAKE_FRAG_HDR, V2_MAX_WIRE_PAYLOAD,
 };
 use crate::sync::{
     apply_state_diff_owned, ChunkAssembler, PredictiveEcho, StateSyncServer, ViewportState,
@@ -72,12 +72,12 @@ pub enum Lifecycle {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
-    Crypto(CryptoError),
+    Crypto(Mote2CryptoError),
     Codec(CodecError),
 }
 
-impl From<CryptoError> for ProtocolError {
-    fn from(e: CryptoError) -> Self {
+impl From<Mote2CryptoError> for ProtocolError {
+    fn from(e: Mote2CryptoError) -> Self {
         Self::Crypto(e)
     }
 }
@@ -228,16 +228,26 @@ fn emit_active_transfer_chunks(tr: &ActiveTransfer, out_frames: &mut Vec<P1Item>
 
 #[inline]
 fn seal_already_prepared(
-    keys: &mut SessionKeys,
+    keys: &mut SessionKeysV2,
+    is_server: bool,
+    now_us: u64,
     stats: &mut SessionStats,
     raw_len: usize,
     wire_payload: &[u8],
     compressed: bool,
-) -> Result<Vec<u8>, CryptoError> {
+) -> Result<Vec<u8>, Mote2CryptoError> {
     stats.payload_bytes_uncompressed += raw_len as u64;
     stats.payload_bytes_compressed += wire_payload.len() as u64;
-    let mut pkt = Vec::with_capacity(DATA_HEADER_LEN + wire_payload.len() + AEAD_TAG_LEN);
-    keys.seal_packet(compressed, wire_payload, &mut pkt)?;
+    let mut pkt = Vec::with_capacity(V2_DATA_HEADER_LEN + wire_payload.len() + AEAD_TAG_LEN);
+    keys.seal_packet_policy_into(
+        SealV2Flags {
+            is_server,
+            compressed,
+        },
+        wire_payload,
+        now_us,
+        &mut pkt,
+    )?;
     stats.packets_tx += 1;
     stats.wire_bytes_tx += pkt.len() as u64;
     Ok(pkt)
@@ -245,22 +255,26 @@ fn seal_already_prepared(
 
 #[inline]
 fn try_seal_wire_packet(
-    keys: &mut SessionKeys,
+    keys: &mut SessionKeysV2,
+    is_server: bool,
+    now_us: u64,
     dict: &mut DictCodec,
     stats: &mut SessionStats,
     raw_payload: &[u8],
     comp_scratch: &mut Vec<u8>,
-) -> Result<Option<Vec<u8>>, CryptoError> {
+) -> Result<Option<Vec<u8>>, Mote2CryptoError> {
     if raw_payload.is_empty() {
         return Ok(None);
     }
     let compressed = dict.compress_into(raw_payload, comp_scratch);
     let wire_payload: &[u8] = if compressed { comp_scratch } else { raw_payload };
-    if wire_payload.len() > MAX_WIRE_PAYLOAD {
+    if wire_payload.len() > V2_MAX_WIRE_PAYLOAD {
         return Ok(None);
     }
     Ok(Some(seal_already_prepared(
         keys,
+        is_server,
+        now_us,
         stats,
         raw_payload.len(),
         wire_payload,
@@ -284,7 +298,9 @@ enum WorkItem {
 
 #[allow(clippy::too_many_arguments)]
 fn pack_mtu_packets(
-    keys: &mut SessionKeys,
+    keys: &mut SessionKeysV2,
+    is_server: bool,
+    now_us: u64,
     dict: &mut DictCodec,
     stats: &mut SessionStats,
     scratch: &mut SessionScratch,
@@ -293,7 +309,7 @@ fn pack_mtu_packets(
     p2: &mut Vec<Frame>,
     p3: &mut Vec<Frame>,
     max_packets: usize,
-) -> Result<Vec<Vec<u8>>, CryptoError> {
+) -> Result<Vec<Vec<u8>>, Mote2CryptoError> {
     let total = p0.len() + p1.len() + p2.len() + p3.len();
     if total == 0 {
         return Ok(Vec::new());
@@ -310,9 +326,15 @@ fn pack_mtu_packets(
                     encode_frame_with_scratch(&f, &mut scratch.tx_batch, &mut scratch.tx_body);
                 }
                 P1Item::PreEncoded(raw) => {
-                    if let Some(pkt) =
-                        try_seal_wire_packet(keys, dict, stats, &raw, &mut scratch.tx_comp)?
-                    {
+                    if let Some(pkt) = try_seal_wire_packet(
+                        keys,
+                        is_server,
+                        now_us,
+                        dict,
+                        stats,
+                        &raw,
+                        &mut scratch.tx_comp,
+                    )? {
                         return Ok(vec![pkt]);
                     }
                     return Ok(Vec::new());
@@ -325,6 +347,8 @@ fn pack_mtu_packets(
         }
         if let Some(pkt) = try_seal_wire_packet(
             keys,
+            is_server,
+            now_us,
             dict,
             stats,
             &scratch.tx_batch,
@@ -378,7 +402,7 @@ fn pack_mtu_packets(
     while idx < work.len() && out.len() < max_packets {
         let (s, e) = scratch.tx_encoded_ranges[idx];
         let fb = &scratch.tx_encoded_slab[s..e];
-        if scratch.tx_batch.len() + fb.len() <= MAX_WIRE_PAYLOAD {
+        if scratch.tx_batch.len() + fb.len() <= V2_MAX_WIRE_PAYLOAD {
             // Guaranteed to fit even without compression — skip intermediate zstd call!
             scratch.tx_batch.extend_from_slice(fb);
             best_comp_valid = false;
@@ -393,7 +417,7 @@ fn pack_mtu_packets(
             } else {
                 scratch.tx_cand.len()
             };
-            if wire_len <= MAX_WIRE_PAYLOAD {
+            if wire_len <= V2_MAX_WIRE_PAYLOAD {
                 scratch.tx_batch.extend_from_slice(fb);
                 if was_comp {
                     core::mem::swap(&mut scratch.tx_best_comp, &mut scratch.tx_comp);
@@ -407,6 +431,8 @@ fn pack_mtu_packets(
                 if best_comp_valid && best_comp_was_compressed {
                     out.push(seal_already_prepared(
                         keys,
+                        is_server,
+                        now_us,
                         stats,
                         scratch.tx_batch.len(),
                         &scratch.tx_best_comp,
@@ -414,6 +440,8 @@ fn pack_mtu_packets(
                     )?);
                 } else if let Some(pkt) = try_seal_wire_packet(
                     keys,
+                    is_server,
+                    now_us,
                     dict,
                     stats,
                     &scratch.tx_batch,
@@ -433,6 +461,8 @@ fn pack_mtu_packets(
         if best_comp_valid && best_comp_was_compressed {
             out.push(seal_already_prepared(
                 keys,
+                is_server,
+                now_us,
                 stats,
                 scratch.tx_batch.len(),
                 &scratch.tx_best_comp,
@@ -440,6 +470,8 @@ fn pack_mtu_packets(
             )?);
         } else if let Some(pkt) = try_seal_wire_packet(
             keys,
+            is_server,
+            now_us,
             dict,
             stats,
             &scratch.tx_batch,
@@ -462,172 +494,15 @@ fn pack_mtu_packets(
 }
 
 // ============================================================================
-// HandshakeGate (Provisional Bounded Gate + Nonce Replay Exclusion)
-// ============================================================================
-
-struct ProvisionalEntry {
-    cid: u64,
-    client_identity: [u8; 32],
-    client_nonce: [u8; 16],
-    created_us: u64,
-    responses_sent: u64,
-    cached_server_hello: Vec<u8>,
-    keys: SessionKeys,
-}
-
-#[derive(Default)]
-pub struct HandshakeGate {
-    provisional: Vec<ProvisionalEntry>,
-    consumed_nonces: Vec<([u8; 32], [u8; 16])>,
-}
-
-impl HandshakeGate {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn provisional_count(&self) -> usize {
-        self.provisional.len()
-    }
-
-    pub fn expire(&mut self, now_us: u64) {
-        self.provisional
-            .retain(|e| now_us < e.created_us.saturating_add(PROVISIONAL_TTL_US));
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn on_client_hello(
-        &mut self,
-        server_id: &IdentityKey,
-        authorized_clients: &[[u8; 32]],
-        pkt: &[u8],
-        cid: u64,
-        mut server_ephem_sk: [u8; 32],
-        server_nonce: [u8; 16],
-        now_us: u64,
-    ) -> Result<Vec<u8>, CryptoError> {
-        self.expire(now_us);
-        let ch = match decode_client_hello(pkt, &server_id.public, authorized_clients) {
-            Ok(v) => v,
-            Err(e) => {
-                server_ephem_sk.zeroize();
-                return Err(e);
-            }
-        };
-
-        if self
-            .consumed_nonces
-            .iter()
-            .any(|(pk, n)| ct_eq_32(pk, &ch.identity_pub) && *n == ch.nonce)
-        {
-            server_ephem_sk.zeroize();
-            return Err(CryptoError::HandshakeReplay);
-        }
-
-        if let Some(existing) = self
-            .provisional
-            .iter_mut()
-            .find(|e| ct_eq_32(&e.client_identity, &ch.identity_pub) && e.client_nonce == ch.nonce)
-        {
-            server_ephem_sk.zeroize();
-            if existing.responses_sent >= MAX_PROVISIONAL_RESPONSES {
-                return Err(CryptoError::HandshakeReplay);
-            }
-            existing.responses_sent += 1;
-            return Ok(existing.cached_server_hello.clone());
-        }
-
-        if self.provisional.len() >= MAX_PROVISIONAL_SESSIONS {
-            server_ephem_sk.zeroize();
-            return Err(CryptoError::HandshakeReplay);
-        }
-
-        let (sh, th) =
-            build_server_hello_with_hash(server_id, cid, &ch, &server_ephem_sk, server_nonce);
-        let keys = derive_session_keys(cid, server_ephem_sk, &ch.ephem_pub, &th, true)?;
-        let mut sh_bytes = Vec::with_capacity(SERVER_HELLO_LEN);
-        encode_server_hello(&sh, &mut sh_bytes);
-
-        self.provisional.push(ProvisionalEntry {
-            cid,
-            client_identity: ch.identity_pub,
-            client_nonce: ch.nonce,
-            created_us: now_us,
-            responses_sent: 1,
-            cached_server_hello: sh_bytes.clone(),
-            keys,
-        });
-        Ok(sh_bytes)
-    }
-
-    pub fn on_client_confirm(
-        &mut self,
-        pkt: &[u8],
-        peer_tag: u64,
-        rows: u64,
-        cols: u64,
-        now_us: u64,
-    ) -> Result<ServerSession, CryptoError> {
-        self.expire(now_us);
-        let cc = decode_client_confirm(pkt)?;
-        let pos = self
-            .provisional
-            .iter()
-            .position(|e| e.cid == cc.cid && e.keys.verify_confirm_tag(&cc.confirm_tag))
-            .ok_or(CryptoError::InvalidConfirmation)?;
-        let entry = self.provisional.swap_remove(pos);
-
-        if self.consumed_nonces.len() >= MAX_REPLAY_CACHE {
-            self.consumed_nonces.remove(0);
-        }
-        self.consumed_nonces
-            .push((entry.client_identity, entry.client_nonce));
-
-        Ok(ServerSession {
-            keys: entry.keys,
-            sync: StateSyncServer::new(rows, cols),
-            peer_tag,
-            peer_identity: entry.client_identity,
-            dict: DictCodec::new(),
-            stats: SessionStats::default(),
-            lifecycle: Lifecycle::Active,
-            committed_input_seq: 0,
-            committed_sig_seq: 0,
-            committed_resize_seq: 0,
-            last_rx_pkt_num: 0,
-            highest_valid_pkt_num: 0,
-            last_peer_activity_us: now_us,
-            last_diff_sent_us: 0,
-            last_close_sent_us: 0,
-            last_sent_gen: 0,
-            next_transfer_id: 0,
-            active_transfer: None,
-            last_sent_pkt_num: 0,
-            last_sent_pkt_us: 0,
-            unacked_streak: 0,
-            need_ack_tx: true,
-            pending_echo_ts: 0,
-            input_reorder: Vec::new(),
-            sig_reorder: Vec::new(),
-            pending_resize: None,
-            pending_p0: Vec::new(),
-            pending_p1: Vec::new(),
-            pending_p2: Vec::new(),
-            pending_p3: Vec::new(),
-            scratch: SessionScratch::default(),
-        })
-    }
-}
-
-// ============================================================================
-// ServerSession
+// ServerSession (Unified Post-Quantum State-Sync Session)
 // ============================================================================
 
 pub struct ServerSession {
-    pub keys: SessionKeys,
+    pub keys: SessionKeysV2,
     pub sync: StateSyncServer,
     pub peer_tag: u64,
     pub peer_identity: [u8; 32],
+    confirm_mac: [u8; 32],
     pub dict: DictCodec,
     pub stats: SessionStats,
     pub lifecycle: Lifecycle,
@@ -635,7 +510,7 @@ pub struct ServerSession {
     pub committed_sig_seq: u64,
     pub committed_resize_seq: u64,
     pub last_rx_pkt_num: u64,
-    pub highest_valid_pkt_num: u64,
+    pub highest_valid_order: u128,
     pub last_peer_activity_us: u64,
     pub last_diff_sent_us: u64,
     pub last_close_sent_us: u64,
@@ -657,7 +532,58 @@ pub struct ServerSession {
     scratch: SessionScratch,
 }
 
+impl Drop for ServerSession {
+    fn drop(&mut self) {
+        self.confirm_mac.zeroize();
+    }
+}
+
 impl ServerSession {
+    pub fn from_v2(
+        keys: SessionKeysV2,
+        peer_tag: u64,
+        peer_identity: [u8; 32],
+        confirm_mac: [u8; 32],
+        rows: u64,
+        cols: u64,
+        now_us: u64,
+    ) -> Self {
+        Self {
+            keys,
+            sync: StateSyncServer::new(rows, cols),
+            peer_tag,
+            peer_identity,
+            confirm_mac,
+            dict: DictCodec::new(),
+            stats: SessionStats::default(),
+            lifecycle: Lifecycle::Active,
+            committed_input_seq: 0,
+            committed_sig_seq: 0,
+            committed_resize_seq: 0,
+            last_rx_pkt_num: 0,
+            highest_valid_order: 0,
+            last_peer_activity_us: now_us,
+            last_diff_sent_us: 0,
+            last_close_sent_us: 0,
+            last_sent_gen: 0,
+            next_transfer_id: 0,
+            active_transfer: None,
+            last_sent_pkt_num: 0,
+            last_sent_pkt_us: 0,
+            unacked_streak: 0,
+            need_ack_tx: true,
+            pending_echo_ts: 0,
+            input_reorder: Vec::new(),
+            sig_reorder: Vec::new(),
+            pending_resize: None,
+            pending_p0: Vec::new(),
+            pending_p1: Vec::new(),
+            pending_p2: Vec::new(),
+            pending_p3: Vec::new(),
+            scratch: SessionScratch::default(),
+        }
+    }
+
     #[inline]
     pub const fn is_closed(&self) -> bool {
         matches!(self.lifecycle, Lifecycle::Closed { .. })
@@ -776,18 +702,25 @@ impl ServerSession {
         peer_tag: u64,
         now_us: u64,
     ) -> Result<Vec<ServerEvent>, ProtocolError> {
-        if pkt.len() == CLIENT_CONFIRM_LEN && pkt[0] == PKT_CLIENT_CONFIRM {
-            let cc = decode_client_confirm(pkt)?;
-            if cc.cid == self.keys.cid && self.keys.verify_confirm_tag(&cc.confirm_tag) {
+        // Handle retransmitted single-fragment ClientConfirm2 cleanly
+        if pkt.len() > V2_HANDSHAKE_FRAG_HDR
+            && pkt[0] == PKT_V2_HANDSHAKE_FRAG
+            && pkt[1] == HS2_MSG_CLIENT_CONFIRM
+            && pkt[10] == 0
+            && pkt[11] == 1
+        {
+            let (cid, mac) = decode_client_confirm2(&pkt[V2_HANDSHAKE_FRAG_HDR..])?;
+            if cid == self.keys.cid && ct_eq_32(&self.confirm_mac, &mac) {
                 self.need_ack_tx = true;
                 self.last_peer_activity_us = now_us;
                 return Ok(Vec::new());
             }
-            return Err(CryptoError::InvalidConfirmation.into());
+            return Err(Mote2CryptoError::InvalidConfirmation.into());
         }
 
-        let (_, pkt_num, compressed) =
-            self.keys.open_packet_into(pkt, &mut self.scratch.rx_plain)?;
+        let (pkt_epoch, pkt_num, compressed) =
+            self.keys
+                .open_packet_into(true, pkt, now_us, &mut self.scratch.rx_plain)?;
         if compressed {
             self.dict
                 .decompress_zstd_into(&self.scratch.rx_plain, &mut self.scratch.rx_decomp)?;
@@ -805,8 +738,9 @@ impl ServerSession {
         self.last_peer_activity_us = now_us;
 
         let mut events = Vec::new();
-        if pkt_num > self.highest_valid_pkt_num {
-            self.highest_valid_pkt_num = pkt_num;
+        let pkt_order = ((pkt_epoch as u128) << 64) | (pkt_num as u128);
+        if pkt_order > self.highest_valid_order {
+            self.highest_valid_order = pkt_order;
             if peer_tag != self.peer_tag {
                 let old = self.peer_tag;
                 self.peer_tag = peer_tag;
@@ -969,7 +903,7 @@ impl ServerSession {
         Ok(events)
     }
 
-    pub fn poll_tx(&mut self, now_us: u64) -> Result<Vec<Vec<u8>>, CryptoError> {
+    pub fn poll_tx(&mut self, now_us: u64) -> Result<Vec<Vec<u8>>, Mote2CryptoError> {
         let mut is_closing = matches!(self.lifecycle, Lifecycle::Closing { .. });
         match self.lifecycle {
             Lifecycle::Active => {
@@ -1063,7 +997,7 @@ impl ServerSession {
                     let mut chunks = 0u64;
                     let mut cached_tr: Option<ActiveTransfer> = None;
 
-                    if self.scratch.tx_body.len() + 32 <= MAX_WIRE_PAYLOAD {
+                    if self.scratch.tx_body.len() + 32 <= V2_MAX_WIRE_PAYLOAD {
                         // Guaranteed to fit in one packet — zero intermediate compression!
                         if !is_closing && self.pending_p2.is_empty() && self.pending_p3.is_empty() {
                             self.scratch.tx_batch.clear();
@@ -1084,6 +1018,8 @@ impl ServerSession {
                                 .extend_from_slice(&self.scratch.tx_body);
                             if let Some(pkt) = try_seal_wire_packet(
                                 &mut self.keys,
+                                true,
+                                now_us,
                                 &mut self.dict,
                                 &mut self.stats,
                                 &self.scratch.tx_batch,
@@ -1100,7 +1036,7 @@ impl ServerSession {
                             emitted = true;
                         }
                     } else {
-                        // Body > MAX_WIRE_PAYLOAD - 32: try single-pass combined compression first!
+                        // Body > V2_MAX_WIRE_PAYLOAD - 32: try single-pass combined compression first!
                         let can_fast_seal =
                             !is_closing && self.pending_p2.is_empty() && self.pending_p3.is_empty();
                         if can_fast_seal {
@@ -1123,10 +1059,12 @@ impl ServerSession {
                             let was_comp = self
                                 .dict
                                 .compress_into(&self.scratch.tx_batch, &mut self.scratch.tx_comp);
-                            if was_comp && self.scratch.tx_comp.len() + 32 <= MAX_WIRE_PAYLOAD {
+                            if was_comp && self.scratch.tx_comp.len() + 32 <= V2_MAX_WIRE_PAYLOAD {
                                 self.pending_p0.clear();
                                 fast_sealed_pkt = Some(seal_already_prepared(
                                     &mut self.keys,
+                                    true,
+                                    now_us,
                                     &mut self.stats,
                                     self.scratch.tx_batch.len(),
                                     &self.scratch.tx_comp,
@@ -1145,7 +1083,7 @@ impl ServerSession {
                             } else {
                                 &self.scratch.tx_body
                             };
-                            if comp_slice.len() + 32 <= MAX_WIRE_PAYLOAD {
+                            if comp_slice.len() + 32 <= V2_MAX_WIRE_PAYLOAD {
                                 let mut framed =
                                     Vec::with_capacity(self.scratch.tx_body.len() + 6);
                                 wrap_state_diff_frame(&self.scratch.tx_body, &mut framed);
@@ -1187,7 +1125,7 @@ impl ServerSession {
         }
 
         if let Some(pkt) = fast_sealed_pkt {
-            self.last_sent_pkt_num = self.keys.last_send_pkt_num();
+            self.last_sent_pkt_num = self.keys.tx_pkt_num;
             self.last_sent_pkt_us = now_us;
             return Ok(vec![pkt]);
         }
@@ -1219,6 +1157,8 @@ impl ServerSession {
 
         let pkts = pack_mtu_packets(
             &mut self.keys,
+            true,
+            now_us,
             &mut self.dict,
             &mut self.stats,
             &mut self.scratch,
@@ -1229,7 +1169,7 @@ impl ServerSession {
             64,
         )?;
         if !pkts.is_empty() {
-            self.last_sent_pkt_num = self.keys.last_send_pkt_num();
+            self.last_sent_pkt_num = self.keys.tx_pkt_num;
             self.last_sent_pkt_us = now_us;
         }
         Ok(pkts)
@@ -1237,130 +1177,11 @@ impl ServerSession {
 }
 
 // ============================================================================
-// ClientHandshake & ClientSession
+// ClientSession (Unified Post-Quantum State-Sync Client)
 // ============================================================================
 
-pub struct ClientHandshake {
-    pub client_hello: ClientHello,
-    ephem_sk: [u8; 32],
-    pub expected_server_pub: [u8; 32],
-    pub rows: u64,
-    pub cols: u64,
-    pub cached_ch_pkt: Vec<u8>,
-    pub retries: u64,
-    pub last_sent_us: u64,
-}
-
-impl Drop for ClientHandshake {
-    fn drop(&mut self) {
-        self.ephem_sk.zeroize();
-    }
-}
-
-impl ClientHandshake {
-    pub fn start(
-        client_id: &IdentityKey,
-        expected_server_pub: [u8; 32],
-        ephem_sk: [u8; 32],
-        nonce: [u8; 16],
-        rows: u64,
-        cols: u64,
-        now_us: u64,
-    ) -> (Self, Vec<u8>) {
-        let ch = build_client_hello(client_id, expected_server_pub, &ephem_sk, nonce);
-        let mut ch_pkt = Vec::with_capacity(CLIENT_HELLO_LEN);
-        encode_client_hello(&ch, &mut ch_pkt);
-        let hs = Self {
-            client_hello: ch,
-            ephem_sk,
-            expected_server_pub,
-            rows: clamp_term_rows(rows),
-            cols: clamp_term_cols(cols),
-            cached_ch_pkt: ch_pkt.clone(),
-            retries: 0,
-            last_sent_us: now_us,
-        };
-        (hs, ch_pkt)
-    }
-
-    pub fn poll_retry(&mut self, now_us: u64) -> Option<Vec<u8>> {
-        if self.retries >= 8 {
-            return None;
-        }
-        let shift = self.retries.min(4);
-        if now_us >= self.last_sent_us + (MIN_RETRANSMIT_US << shift) {
-            self.retries += 1;
-            self.last_sent_us = now_us;
-            return Some(self.cached_ch_pkt.clone());
-        }
-        None
-    }
-
-    pub fn finish(
-        mut self,
-        server_hello_pkt: &[u8],
-        now_us: u64,
-    ) -> Result<(ClientSession, Vec<u8>), CryptoError> {
-        let (sh, th) = decode_server_hello_with_hash(
-            server_hello_pkt,
-            &self.client_hello,
-            &self.expected_server_pub,
-        )?;
-        let mut sk = [0u8; 32];
-        sk.copy_from_slice(&self.ephem_sk);
-        self.ephem_sk.zeroize();
-        let keys = derive_session_keys(sh.cid, sk, &sh.ephem_pub, &th, false)?;
-        let cc = ClientConfirm {
-            version: PROTO_VERSION,
-            cid: sh.cid,
-            confirm_tag: keys.confirm_tag_bytes(),
-        };
-        let mut cc_pkt = Vec::with_capacity(CLIENT_CONFIRM_LEN);
-        encode_client_confirm(&cc, &mut cc_pkt);
-
-        let cli = ClientSession {
-            keys,
-            viewport: ViewportState::empty(self.rows, self.cols),
-            predict: PredictiveEcho::new(),
-            assembler: ChunkAssembler::new(),
-            server_identity: sh.identity_pub,
-            dict: DictCodec::new(),
-            stats: SessionStats::default(),
-            lifecycle: Lifecycle::Active,
-            pending_close: None,
-            confirmed_by_server: false,
-            confirm_started_us: now_us,
-            cached_confirm_pkt: cc_pkt.clone(),
-            last_confirm_sent_us: now_us,
-            confirm_retries: 0,
-            next_input_seq: 0,
-            next_sig_seq: 0,
-            next_resize_seq: 0,
-            next_sb_req_id: 0,
-            max_tx_input_seq: 0,
-            max_tx_sig_seq: 0,
-            max_tx_resize_seq: 0,
-            acked_input_seq: 0,
-            acked_sig_seq: 0,
-            acked_resize_seq: 0,
-            last_rx_pkt_num: 0,
-            last_peer_activity_us: now_us,
-            last_ping_us: 0,
-            last_tx_us: now_us,
-            pending_input_bytes: 0,
-            unacked_inputs: Vec::new(),
-            unacked_signals: Vec::new(),
-            pending_resize: None,
-            pending_p0: Vec::new(),
-            pending_p2: Vec::new(),
-            scratch: SessionScratch::default(),
-        };
-        Ok((cli, cc_pkt))
-    }
-}
-
 pub struct ClientSession {
-    pub keys: SessionKeys,
+    pub keys: SessionKeysV2,
     pub viewport: ViewportState,
     pub predict: PredictiveEcho,
     pub assembler: ChunkAssembler,
@@ -1398,6 +1219,52 @@ pub struct ClientSession {
 }
 
 impl ClientSession {
+    pub fn from_v2(
+        keys: SessionKeysV2,
+        server_identity: [u8; 32],
+        cached_confirm_pkt: Vec<u8>,
+        rows: u64,
+        cols: u64,
+        now_us: u64,
+    ) -> Self {
+        Self {
+            keys,
+            viewport: ViewportState::empty(clamp_term_rows(rows), clamp_term_cols(cols)),
+            predict: PredictiveEcho::new(),
+            assembler: ChunkAssembler::new(),
+            server_identity,
+            dict: DictCodec::new(),
+            stats: SessionStats::default(),
+            lifecycle: Lifecycle::Active,
+            pending_close: None,
+            confirmed_by_server: false,
+            confirm_started_us: now_us,
+            cached_confirm_pkt,
+            last_confirm_sent_us: now_us,
+            confirm_retries: 0,
+            next_input_seq: 0,
+            next_sig_seq: 0,
+            next_resize_seq: 0,
+            next_sb_req_id: 0,
+            max_tx_input_seq: 0,
+            max_tx_sig_seq: 0,
+            max_tx_resize_seq: 0,
+            acked_input_seq: 0,
+            acked_sig_seq: 0,
+            acked_resize_seq: 0,
+            last_rx_pkt_num: 0,
+            last_peer_activity_us: now_us,
+            last_ping_us: 0,
+            last_tx_us: now_us,
+            pending_input_bytes: 0,
+            unacked_inputs: Vec::new(),
+            unacked_signals: Vec::new(),
+            pending_resize: None,
+            pending_p0: Vec::new(),
+            pending_p2: Vec::new(),
+            scratch: SessionScratch::default(),
+        }
+    }
     #[inline]
     pub const fn is_closed(&self) -> bool {
         matches!(self.lifecycle, Lifecycle::Closed { .. })
@@ -1527,7 +1394,8 @@ impl ClientSession {
         now_us: u64,
     ) -> Result<Vec<ClientEvent>, ProtocolError> {
         let (_, pkt_num, compressed) =
-            self.keys.open_packet_into(pkt, &mut self.scratch.rx_plain)?;
+            self.keys
+                .open_packet_into(false, pkt, now_us, &mut self.scratch.rx_plain)?;
         if compressed {
             self.dict
                 .decompress_zstd_into(&self.scratch.rx_plain, &mut self.scratch.rx_decomp)?;
@@ -1688,7 +1556,7 @@ impl ClientSession {
         Ok(events)
     }
 
-    pub fn poll_tx(&mut self, now_us: u64) -> Result<Vec<Vec<u8>>, CryptoError> {
+    pub fn poll_tx(&mut self, now_us: u64) -> Result<Vec<Vec<u8>>, Mote2CryptoError> {
         let mut out = Vec::new();
         if !self.confirmed_by_server {
             if now_us >= self.confirm_started_us + PROVISIONAL_TTL_US {
@@ -1802,6 +1670,8 @@ impl ClientSession {
         let mut empty_p3 = Vec::new();
         let pkts = pack_mtu_packets(
             &mut self.keys,
+            false,
+            now_us,
             &mut self.dict,
             &mut self.stats,
             &mut self.scratch,
