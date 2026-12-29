@@ -90,13 +90,18 @@ sudo dnf install https://github.com/conreo/mote/releases/download/v0.5.0-beta.1/
 cd packaging/arch && makepkg -si
 ```
 
-**Linux / macOS (checksum-verified installer, auto-detects `x86_64` / `arm64`):**
+**Android (Termux — native bionic ARM64 with Android DNS, `$PREFIX/bin/sh`, & `seccomp-bpf`):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/conreo/mote/main/packaging/install.sh | bash
+```
+
+**Linux / macOS (checksum-verified installer, auto-detects `x86_64` / `arm64` / Termux):**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/conreo/mote/main/packaging/install.sh | bash
 ```
 
 **Homebrew / Windows / Build from source (Rust 1.85+, zero C dependencies):**
-Download prebuilt binaries (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `macos-x86_64`, `windows-x86_64.exe`, `.deb`, `.rpm`, `SHA256SUMS.txt`) from **[Releases](https://github.com/conreo/mote/releases)**, use [`packaging/mote.rb`](packaging/mote.rb), or build from source:
+Download prebuilt binaries (`linux-x86_64`, `linux-aarch64`, `android-aarch64`, `macos-arm64`, `macos-x86_64`, `windows-x86_64.exe`, `.deb`, `.rpm`, `SHA256SUMS.txt`) from **[Releases](https://github.com/conreo/mote/releases)**, use [`packaging/mote.rb`](packaging/mote.rb), or build from source:
 
 ```bash
 git clone https://github.com/conreo/mote.git

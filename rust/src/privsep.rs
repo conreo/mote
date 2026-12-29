@@ -33,7 +33,10 @@ use crate::mote2_runtime::{
 // 1. Cross-Platform Kernel Syscall Sandboxing (Linux seccomp-bpf / macOS / Windows)
 // ============================================================================
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod linux_seccomp {
     use super::*;
 
@@ -311,11 +314,17 @@ mod linux_seccomp {
 #[cold]
 #[inline(never)]
 pub fn apply_daemon_seccomp() -> Result<(), String> {
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     {
         linux_seccomp::install_daemon_filter().map_err(fmt_rt_err)
     }
-    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     {
         Ok(())
     }
@@ -330,7 +339,10 @@ pub fn apply_daemon_seccomp() -> Result<(), String> {
 #[cold]
 #[inline(never)]
 pub fn apply_strict_worker_sandbox() -> Result<(), String> {
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     {
         linux_seccomp::install_worker_filter().map_err(fmt_rt_err)
     }
@@ -402,7 +414,10 @@ pub fn apply_strict_worker_sandbox() -> Result<(), String> {
         Ok(())
     }
     #[cfg(not(any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
         target_os = "macos",
         windows
     )))]

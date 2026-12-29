@@ -1,4 +1,4 @@
-[target.'cfg(target_os = "linux")']
+[target.'cfg(any(target_os = "linux", target_os = "android"))']
 rustflags = [
     "-C", "force-unwind-tables=no",
     "-C", "link-arg=-Wl,--gc-sections",

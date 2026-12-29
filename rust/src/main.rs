@@ -27,7 +27,7 @@ use mote::openssh_compat::{
     verify_known_hosts, OpenSshError,
 };
 use mote::privsep::{read_privsep_bootstrap_from_stdin, spawn_exec_broker, spawn_privsep_worker};
-use mote::pty_sys::default_shell;
+use mote::pty_sys::resolve_default_shell;
 use mote::runtime::{
     generate_identity_file, parse_hex_32, run_live_client_with_cert, run_live_server,
 };
@@ -739,7 +739,7 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
     let mut run_as_user: Option<String> = None;
     let mut sandbox = false;
     let mut privsep = false;
-    let mut shell = default_shell().to_owned();
+    let mut shell = resolve_default_shell();
 
     let usage = "usage: mote daemon --key <f> --auth <f> [--ca <f>]";
     let mut i = 0;
@@ -1328,7 +1328,8 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
             let addr = parse_sock_addr(&args[1])?;
             let srv_id = load_identity_any(&args[2])?;
             let auth = load_authorized_keys_any(&args[3])?;
-            let shell = args.get(4).map(String::as_str).unwrap_or(default_shell());
+            let default_sh = resolve_default_shell();
+            let shell = args.get(4).map(String::as_str).unwrap_or(&default_sh);
             run_live_server(addr, shell, srv_id, &auth)?;
             Ok(ExitCode::SUCCESS)
         }

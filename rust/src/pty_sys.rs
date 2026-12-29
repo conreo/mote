@@ -40,30 +40,65 @@ mod imp {
         reaped: Option<PtyExit>,
     }
 
+    #[cfg(not(target_os = "android"))]
+    fn open_pty_pair(ws: &mut libc::winsize) -> io::Result<(RawFd, RawFd)> {
+        let mut master: RawFd = -1;
+        let mut slave: RawFd = -1;
+        // SAFETY: valid pointers to stack variables
+        if unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                ws,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((master, slave))
+    }
+
+    #[cfg(target_os = "android")]
+    fn open_pty_pair(ws: &mut libc::winsize) -> io::Result<(RawFd, RawFd)> {
+        unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            if master < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::grantpt(master) != 0 || libc::unlockpt(master) != 0 {
+                let err = io::Error::last_os_error();
+                libc::close(master);
+                return Err(err);
+            }
+            let name = libc::ptsname(master);
+            if name.is_null() {
+                let err = io::Error::last_os_error();
+                libc::close(master);
+                return Err(err);
+            }
+            let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY);
+            if slave < 0 {
+                let err = io::Error::last_os_error();
+                libc::close(master);
+                return Err(err);
+            }
+            let _ = libc::ioctl(master, libc::TIOCSWINSZ as _, ws);
+            Ok((master, slave))
+        }
+    }
+
     impl PtyProcess {
         #[inline(never)]
         pub fn spawn(shell: &str, args: &[&str], rows: u16, cols: u16) -> io::Result<Self> {
-            let mut master: RawFd = -1;
-            let mut slave: RawFd = -1;
             let mut ws = libc::winsize {
                 ws_row: rows,
                 ws_col: cols,
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             };
-            // SAFETY: valid pointers to stack variables
-            if unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    &mut ws,
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
+            let (master, slave) = open_pty_pair(&mut ws)?;
             unsafe {
                 let mf = libc::fcntl(master, libc::F_GETFD);
                 if mf >= 0 {
@@ -843,13 +878,50 @@ pub use imp::poll_two;
 pub use imp::sleep_brief;
 
 pub fn default_shell() -> &'static str {
-    #[cfg(unix)]
+    #[cfg(target_os = "android")]
+    {
+        "/data/data/com.termux/files/usr/bin/sh"
+    }
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         "/bin/sh"
     }
     #[cfg(windows)]
     {
         "cmd.exe"
+    }
+}
+
+/// Resolve the default interactive/exec shell at runtime, supporting standard Unix (`/bin/sh`),
+/// Android Termux (`$PREFIX/bin/sh` / `/data/data/com.termux/files/usr/bin/sh` / `/system/bin/sh`),
+/// and Windows (`cmd.exe`).
+pub fn resolve_default_shell() -> String {
+    #[cfg(windows)]
+    {
+        "cmd.exe".to_owned()
+    }
+    #[cfg(unix)]
+    {
+        use std::path::Path;
+        if Path::new("/bin/sh").exists() {
+            return "/bin/sh".to_owned();
+        }
+        if let Ok(prefix) = std::env::var("PREFIX") {
+            if prefix.starts_with('/') && !prefix.contains('\0') {
+                let cand = format!("{prefix}/bin/sh");
+                if Path::new(&cand).exists() {
+                    return cand;
+                }
+            }
+        }
+        const TERMUX_SH: &str = "/data/data/com.termux/files/usr/bin/sh";
+        if Path::new(TERMUX_SH).exists() {
+            return TERMUX_SH.to_owned();
+        }
+        if Path::new("/system/bin/sh").exists() {
+            return "/system/bin/sh".to_owned();
+        }
+        default_shell().to_owned()
     }
 }
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Mote checksum-verified installer for Linux (x86_64 / aarch64) and macOS (arm64 / x86_64).
-# Always verifies SHA-256 against the release SHA256SUMS.txt before installing.
+# Mote checksum-verified installer for Linux (x86_64 / aarch64), Android Termux (aarch64),
+# and macOS (arm64 / x86_64). Always verifies SHA-256 against SHA256SUMS.txt before installing.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/conreo/mote/main/packaging/install.sh | bash
@@ -40,23 +40,44 @@ done
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
+IS_TERMUX=0
+if [ -n "${TERMUX_VERSION:-}" ] || [ -d "/data/data/com.termux/files/usr" ]; then
+  IS_TERMUX=1
+fi
 
 case "$OS" in
   Linux)
-    case "$ARCH" in
-      x86_64|amd64)
-        ASSET="mote-linux-x86_64"
-        [ "$USE_STATIC" -eq 1 ] && ASSET="mote-linux-x86_64-static"
-        ;;
-      aarch64|arm64)
-        ASSET="mote-linux-aarch64"
-        [ "$USE_STATIC" -eq 1 ] && ASSET="mote-linux-aarch64-static"
-        ;;
-      *)
-        echo "error: unsupported Linux architecture: $ARCH" >&2
-        exit 1
-        ;;
-    esac
+    if [ "$IS_TERMUX" -eq 1 ]; then
+      case "$ARCH" in
+        aarch64|arm64)
+          # Native Android bionic binary (native Android DNS + Termux $PREFIX/bin/sh + seccomp-bpf)
+          ASSET="mote-android-aarch64"
+          [ "$USE_STATIC" -eq 1 ] && ASSET="mote-linux-aarch64-static"
+          ;;
+        x86_64|amd64)
+          ASSET="mote-linux-x86_64-static"
+          ;;
+        *)
+          echo "error: unsupported Termux architecture: $ARCH" >&2
+          exit 1
+          ;;
+      esac
+    else
+      case "$ARCH" in
+        x86_64|amd64)
+          ASSET="mote-linux-x86_64"
+          [ "$USE_STATIC" -eq 1 ] && ASSET="mote-linux-x86_64-static"
+          ;;
+        aarch64|arm64)
+          ASSET="mote-linux-aarch64"
+          [ "$USE_STATIC" -eq 1 ] && ASSET="mote-linux-aarch64-static"
+          ;;
+        *)
+          echo "error: unsupported Linux architecture: $ARCH" >&2
+          exit 1
+          ;;
+      esac
+    fi
     ;;
   Darwin)
     case "$ARCH" in
@@ -75,7 +96,9 @@ case "$OS" in
 esac
 
 if [ -z "$INSTALL_DIR" ]; then
-  if [ -w "/usr/local/bin" ]; then
+  if [ "$IS_TERMUX" -eq 1 ]; then
+    INSTALL_DIR="${PREFIX:-/data/data/com.termux/files/usr}/bin"
+  elif [ -w "/usr/local/bin" ]; then
     INSTALL_DIR="/usr/local/bin"
   else
     INSTALL_DIR="${HOME}/.local/bin"

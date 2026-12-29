@@ -333,10 +333,12 @@ mod exec_sys {
                 ptrs.push(a.as_ptr());
             }
         } else {
+            let sh = crate::pty_sys::resolve_default_shell();
+            cargs.push(CString::new(sh).map_err(|_| RtErr::Msg("invalid NUL in shell"))?);
             cargs.push(CString::new(command).map_err(|_| RtErr::Msg("invalid NUL in command"))?);
-            ptrs.push(b"/bin/sh\0".as_ptr().cast());
-            ptrs.push(b"-c\0".as_ptr().cast());
             ptrs.push(cargs[0].as_ptr());
+            ptrs.push(b"-c\0".as_ptr().cast());
+            ptrs.push(cargs[1].as_ptr());
         }
         ptrs.push(core::ptr::null());
 

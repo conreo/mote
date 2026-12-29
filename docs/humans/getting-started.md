@@ -29,7 +29,7 @@ This guide walks you through installing `mote`, configuring keys, running the mu
 
 ### Checksum-Verified Script / Homebrew / Windows / Source
 
-- **Linux & macOS (`x86_64` / `arm64`):** `curl -fsSL https://raw.githubusercontent.com/conreo/mote/main/packaging/install.sh | bash` (verifies `SHA256SUMS.txt` fail-closed before installing)
+- **Linux, macOS & Android Termux (`x86_64` / `arm64` / Termux bionic `aarch64`):** `curl -fsSL https://raw.githubusercontent.com/conreo/mote/main/packaging/install.sh | bash` (auto-detects Termux, verifies `SHA256SUMS.txt` fail-closed, and installs into `$PREFIX/bin/mote` on Termux or `/usr/local/bin/mote` on Linux/macOS)
 - **Homebrew:** [`packaging/mote.rb`](../../packaging/mote.rb)
 - **Windows:** Download `mote-windows-x86_64.exe` from **[GitHub Releases](https://github.com/conreo/mote/releases)**
 - **From source (Rust 1.85+, zero C dependencies):**
