@@ -49,7 +49,7 @@ mote bench   # Unified PQ ML-KEM-768+X25519 handshake + 2,000-line burst + VT th
 
 Mote uses **Ed25519** for all host and client identities — no passwords, no RSA-SHA1, no TOFU surprises.
 
-### Option A: Generate Fresh Mote Keys (works for both `MOTE/1` and `MOTE/2`)
+### Option A: Generate Fresh Mote Keys (works for all commands)
 
 ```bash
 mkdir -p ~/.mote && chmod 700 ~/.mote
@@ -168,7 +168,7 @@ You can run OpenSSH (`sshd`) and Mote on the same server indefinitely:
 | `mote: key file already exists` | `mote keygen` refuses to overwrite existing keys for safety. Choose a new filename or remove the old key intentionally. |
 | `mote: host key revoked in known_hosts` | Your `MOTE_KNOWN_HOSTS` file contains a matching `@revoked` entry for this host/key. Do not connect until verified. |
 | `mote: unsupported key type` on `authorized_keys` | The file contains a legacy non-Ed25519 key (e.g., `ssh-rsa`). Filter to `ssh-ed25519` lines only. |
-| `exec` command truncated / failed over 16 MiB | `MOTE/2` bounds single-shot `exec` capture to 16 MiB per stream (`stdout`/`stderr`) to prevent server OOM. Stream larger artifacts or wait for `v0.3.0` chunked `mote cp`. |
+| `exec` command truncated / failed over 16 MiB | Single-shot `exec` caps capture at 16 MiB per stream (`stdout`/`stderr`) to prevent server OOM. Stream larger files separately or wait for `v0.2` chunked `mote cp`. |
 
 ---
 

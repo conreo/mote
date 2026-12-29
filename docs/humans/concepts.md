@@ -13,11 +13,11 @@ SSH was invented in 1995 for wired university networks where a terminal was trea
 Imagine running `cargo build` or `tail -f app.log` on a remote server over airplane Wi-Fi or a congested cellular tether.
 
 - **Traditional SSH** faithfully sends **every single byte** of those 2,000 log lines (`160,660 bytes`) in strict TCP order. If packet #4 drops, TCP stalls everything behind it (head-of-line blocking), and your Ctrl+C sits in a queue behind megabytes of stale logs you will never read.
-- **Mote (`MOTE/1`)** runs a tiny, ultra-fast Virtual Terminal (VT) right on the server (~1.4 GB/s). While your build prints 2,000 lines, Mote's server VT absorbs them locally, coalesces intermediate frames, and sends **only the diff to reach the current 24×80 visible screen**, compressed with a shared terminal Zstandard dictionary.
+- **Mote** runs a tiny, ultra-fast Virtual Terminal (VT) right on the server (~1.33 GB/s). While your build prints 2,000 lines, Mote's server VT absorbs them locally, coalesces intermediate frames, and sends **only the diff to reach the current 24×80 visible screen**, compressed with a shared terminal Zstandard dictionary.
 
 ```text
 Traditional SSH:  [2,000 log lines = 160,660 B] ═══ TCP stream (stalls on drop) ═══▶ Client
-Mote (MOTE/1):    [Server VT absorbs burst] ── 313 B screen diff (UDP + zstd) ────▶ Client
+Mote:             [Server VT absorbs burst] ── 321 B screen diff (PQ UDP + zstd) ─▶ Client
                   (Scrollback stays on server; fetched lazily only if you scroll up)
 ```
 
@@ -37,11 +37,11 @@ Mote separates **identity** from **network address**:
 
 ---
 
-## 3. Post-Quantum Security (`MOTE/2`)
+## 3. Post-Quantum Security Everywhere
 
 Attackers today can record encrypted network traffic and store it until a future quantum computer can break classical Diffie-Hellman (`X25519`) — known as **"Harvest Now, Decrypt Later."**
 
-`MOTE/2` protects against both classical and quantum adversaries using a **hybrid handshake**:
+Every Mote session (both interactive UDP shells and TCP `exec`) protects against classical and quantum adversaries using a **hybrid handshake**:
 
 - **Classical:** `X25519` (elliptic-curve Diffie-Hellman)
 - **Post-Quantum:** `ML-KEM-768` (NIST FIPS 203 lattice-based KEM)
@@ -50,7 +50,7 @@ Attackers today can record encrypted network traffic and store it until a future
 
 Even if a flaw were ever discovered in one of the two key-exchange algorithms, the other still protects your session confidentiality.
 
-To prevent UDP reflection / CPU-exhaustion DoS attacks against the larger ML-KEM handshake, `MOTE/2` also supports a **34-byte stateless retry cookie**: unverified clients must echo back an HMAC-authenticated cookie before the server allocates any session state or runs ML-KEM decapsulation.
+To prevent UDP reflection / CPU-exhaustion DoS attacks against the larger ML-KEM handshake, Mote also enforces a **34-byte stateless retry cookie**: unverified clients must echo back an HMAC-authenticated cookie before the server allocates any session state or runs ML-KEM decapsulation.
 
 ---
 
@@ -67,7 +67,7 @@ Every dropped feature removes an entire class of historical CVEs and shrinks the
 
 ## 5. Built for Human ↔ AI Agent Workflows
 
-Modern servers are increasingly operated by both humans and coding/ops agents. `MOTE/2`'s core protocol introduces primitives built specifically for that world (verified in the protocol engine and test suite; full multi-session daemon CLI coming in `v0.3.0`):
+Modern servers are increasingly operated by both humans and coding/ops agents. Mote's core protocol includes primitives built specifically for that world (verified in the protocol engine and test suite; full multi-session daemon CLI coming in `v0.2`):
 
 - **Short-lived Capability Certificates (`MoteCert`):** Instead of handing an agent a permanent root SSH key, a CA issues a time-bounded certificate granting exact capabilities (e.g., read-only inspection, or structured executable + argument allowlists — never brittle shell string prefixes).
 - **Human ↔ AI Handoff (`AgentSync` / `AgentHandoff`):** Attach to the same live session, watch an agent run diagnostics, pause or take over keyboard control, and hand back with full context.
