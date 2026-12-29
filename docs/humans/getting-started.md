@@ -14,12 +14,12 @@ This guide walks you through installing `mote`, configuring keys, running the mu
 
 - **Debian / Ubuntu (`amd64` / `arm64`):**
   ```bash
-  curl -fsSLO https://github.com/conreo/mote/releases/download/v0.5.0-beta.1/mote_0.5.0-beta.1_amd64.deb
-  sudo apt install ./mote_0.5.0-beta.1_amd64.deb
+  curl -fsSLO https://github.com/conreo/mote/releases/download/v0.6.0-beta.1/mote_0.6.0-beta.1_amd64.deb
+  sudo apt install ./mote_0.6.0-beta.1_amd64.deb
   ```
 - **RHEL / Fedora / Rocky / Alma (`x86_64` / `aarch64`):**
   ```bash
-  sudo dnf install https://github.com/conreo/mote/releases/download/v0.5.0-beta.1/mote-0.5.0-beta.1-1.x86_64.rpm
+  sudo dnf install https://github.com/conreo/mote/releases/download/v0.6.0-beta.1/mote-0.6.0-beta.1-1.x86_64.rpm
   ```
 - **Arch Linux:**
   ```bash
@@ -132,10 +132,20 @@ mote blob fetch <64-hex-sha256> --offset 0 --len 4096 prod
 
 ---
 
-## 6. Scoped Certificates & Tamper-Evident Audit Logs
+## 6. QR Device Pairing (`pair`/`join`), Ephemeral LLM Grants (`grant`), & Audit Logs
 
 ```bash
-# Issue a 15-minute certificate allowing ONLY `git status` (executed directly without a shell)
+# Pair a Termux phone or new laptop in 3 seconds (prints Unicode QR; private key stays on device)
+sudo mote pair --key /etc/mote/host_ed25519 --auth /etc/mote/authorized_keys
+# On the phone / laptop:
+mote join 'mote://pair?h=...&p=...&c=...&e=...' --name termux-phone
+
+# Delegate temporary least-privilege access to an LLM agent (RAM-only key, auto-expires in 15m)
+export MOTE_GRANT=$(mote grant --ca ~/.mote/ca.key --ttl 900 --caps exec --cmd-prefix "git status")
+mote grant inspect
+mote prod -- "git status -sb"
+
+# Issue a 15-minute certificate file for an existing Ed25519 or FIDO2 key
 mote cert issue \
   --ca ~/.mote/ca.key \
   --subject ~/.mote/agent.pub \

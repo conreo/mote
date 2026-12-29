@@ -623,6 +623,48 @@ theorem sk_ed25519_no_cross_suite_confusion
   unfold skAuthAccept softAuthAccept
   simp
 
+/-- Theorem 27 (Single-Use Pairing Ceremony Safety):
+    A pairing request is accepted ONLY when the token has not been used (`used = false`),
+    `nowS < expiresS`, `attempts < maxAttempts`, token matches, and Proof-of-Possession holds.
+    Once accepted, the state transitions to `used = true` so any replay is rejected. -/
+structure PairState where
+  used : Bool
+  attempts : Nat
+  maxAttempts : Nat
+  expiresS : Nat
+
+def pairAttempt (st : PairState) (nowS : Nat) (tokOk popOk : Bool) : (Bool × PairState) :=
+  if !st.used && nowS < st.expiresS && st.attempts < st.maxAttempts && tokOk && popOk then
+    (true, { st with used := true, attempts := st.attempts + 1 })
+  else
+    (false, { st with attempts := st.attempts + 1 })
+
+theorem pairing_token_single_use_and_ttl (st : PairState) (nowS nowS2 : Nat)
+    (tokOk popOk tokOk2 popOk2 : Bool)
+    (h1 : (pairAttempt st nowS tokOk popOk).1 = true) :
+    st.used = false ∧ nowS < st.expiresS ∧ st.attempts < st.maxAttempts ∧
+    tokOk = true ∧ popOk = true ∧
+    (pairAttempt (pairAttempt st nowS tokOk popOk).2 nowS2 tokOk2 popOk2).1 = false := by
+  unfold pairAttempt at h1
+  split at h1
+  · rename_i hcond
+    have h1' : ((((!st.used && decide (nowS < st.expiresS)) && decide (st.attempts < st.maxAttempts)) && tokOk) && popOk) = true := hcond
+    cases hu : st.used <;> cases tokOk <;> cases popOk <;> simp_all [pairAttempt]
+  · cases h1
+
+/-- Theorem 28 (Ephemeral LLM Grant Expiry & Scope Confinement):
+    An ephemeral `MOTE_GRANT` is valid ONLY within `[validAfter, validBefore)` and can never
+    authorize a capability bit outside its granted `capsMask`. -/
+def grantAllows (nowS validAfter validBefore capsMask reqCap : Nat) : Bool :=
+  (validAfter ≤ nowS) && (nowS < validBefore) && ((capsMask &&& reqCap) == reqCap) && (reqCap > 0)
+
+theorem grant_ephemeral_cert_bounded_and_scoped
+    (nowS validAfter validBefore capsMask reqCap : Nat)
+    (h : grantAllows nowS validAfter validBefore capsMask reqCap = true) :
+    validAfter ≤ nowS ∧ nowS < validBefore ∧ (capsMask &&& reqCap) = reqCap ∧ reqCap > 0 := by
+  unfold grantAllows at h
+  simp_all
+
 -- ============================================================================
 -- Axiom Audit (must list ONLY standard Lean kernel axioms, ZERO sorryAx!)
 -- ============================================================================
@@ -662,5 +704,7 @@ theorem sk_ed25519_no_cross_suite_confusion
 #print axioms decompression_respects_hard_limit
 #print axioms sk_ed25519_requires_user_presence_and_app_binding
 #print axioms sk_ed25519_no_cross_suite_confusion
+#print axioms pairing_token_single_use_and_ttl
+#print axioms grant_ephemeral_cert_bounded_and_scoped
 
 end MoteProtocol

@@ -27,10 +27,11 @@ Traditional SSH pushes every raw terminal byte over a single fragile TCP connect
 - **Tiny wire footprint:** A 2,000-line build log (`160 KB` raw) settles in **354 bytes** steady-state (**-99.8%** vs raw SSH, **-96.2%** vs DEFLATE `-C`). Scrollback stays on the server and loads lazily only when you scroll up.
 - **Zero-drop roaming + automatic TCP fallback:** Interactive sessions run over authenticated UDP with Connection IDs (`cid`) and persistent owner-isolated named sessions (`-s work`). If a corporate/hotel firewall blocks UDP, Mote automatically falls back to encrypted TCP.
 - **Zero C dependencies + OS-level sandboxing:** 100% pure Rust (pure-Rust `miniz_oxide` DEFLATE with a hard 1 MiB zip-bomb ceiling — no OpenSSL, no C `libzstd`), TCP-only `--tofu` probing (0× UDP amplification), and multi-process `--privsep` isolating the network worker under Linux `seccomp-bpf`, macOS Seatbelt (`sandbox_init`), or Windows Job Objects (`ActiveProcessLimit=1`).
+- **Modern QR device pairing & ephemeral LLM delegation:** Pair a Termux phone, laptop, or server in 3 seconds with **`mote pair`** (pure-Rust terminal Unicode QR code carrying a 60s single-use token + pinned server public key over `ML-KEM-768 + X25519` — private keys never leave the device) and delegate temporary least-privilege access to AI agents with **`mote grant`** (RAM-only ephemeral key + short-lived `MoteCert`, `MOTE_GRANT=...`).
 - **Live Human ↔ AI Agent Co-Pilot:** Let an AI agent or teammate observe a live terminal as clean structured JSONL (`mote attach -s work --read-only --json`), explicitly hand off or reclaim write control with cryptographic owner enforcement (`mote handoff -s work --to agent|human|shared`), and fetch large command outputs lazily by SHA-256 range (`mote blob fetch`) instead of blowing up context windows.
 - **Cohabits with OpenSSH + FIDO2 / YubiKey hardware keys:** Runs side-by-side with `sshd` (`UDP/4242` + `TCP/4443`) and reads your existing `~/.ssh/config`, plaintext or **passphrase-encrypted `id_ed25519` (`aes256-ctr` + `bcrypt`)**, **FIDO2 / YubiKey hardware keys (`sk-ssh-ed25519@openssh.com` via `ssh-agent` or `id_ed25519_sk` key handles, enforcing physical touch `UP`, optional PIN/biometric `verify-required`, and strict hardware/software key separation)**, `authorized_keys`, and `known_hosts` (with optional TCP-only `--tofu` fingerprint pinning) — while permanently dropping legacy weak algorithms (RSA-SHA1, DSA, ECDSA, `sk-ecdsa-*`, CBC, RC4, SHA-1 MACs, password auth).
 - **Scoped access & tamper-evident audit trails:** Issue short-lived Ed25519 capability certificates (`mote cert issue`, including for FIDO2 hardware subject keys) restricting humans or AI agents to specific commands (`--cmd-prefix`, executed directly without `/bin/sh -c`), reload `authorized_keys` live on `SIGHUP`, drop privileges with `--run-as` / `--sandbox` / `--privsep`, and verify signed hash-chained JSONL audit logs offline (`mote audit verify`).
-- **Verified core:** Core state-machine, archive-path, auth-reload, handoff-isolation, decompression-cap, and FIDO2 `UP`/`UV`/cross-suite-isolation invariants are formally checked by **35 Lean 4 theorems** (zero `sorry`) and validated by **51 Rust release tests** plus `cargo-fuzz` parser targets.
+- **Verified core:** Core state-machine, archive-path, auth-reload, handoff-isolation, decompression-cap, FIDO2 `UP`/`UV`/cross-suite-isolation, single-use QR pairing, and ephemeral grant scope invariants are formally checked by **37 Lean 4 theorems** (zero `sorry`) and validated by **54 Rust release tests** plus `cargo-fuzz` parser targets.
 
 ---
 
@@ -52,10 +53,11 @@ Measured live over loopback sockets through transparent byte-counting proxies ag
 
 ## Comparison
 
-| Feature | **Mote (`v0.5.0-beta.1`)** | **OpenSSH (10.x)** | **Mosh** | **Eternal Terminal** | **Tailscale SSH** |
+| Feature | **Mote (`v0.6.0-beta.1`)** | **OpenSSH (10.x)** | **Mosh** | **Eternal Terminal** | **Tailscale SSH** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Post-quantum KEX everywhere** | **Yes** (`ML-KEM-768 + X25519`) | Yes (`mlkem768x25519`) | No | No | No |
 | **FIDO2 / YubiKey hardware keys** | **Yes** (`sk-ssh-ed25519`, `UP`/`verify-required`) | Yes | Via `ssh` | Via `ssh` | Via IdP |
+| **QR device pairing & ephemeral LLM grants** | **Yes** (`mote pair`/`join`, `mote grant`) | No | No | No | Via web IdP |
 | **Bandwidth on 2,000-line burst** | **`354 B` steady / `4.7 KB` cold** | `172 KB` raw / `17.8 KB` `-C` | Viewport diff | Raw stream | Raw stream |
 | **Survives IP / Wi-Fi roaming** | **Yes** (UDP `cid` + persistent `-s`) | No | Yes (UDP) | Yes (TCP) | Partial |
 | **Automatic TCP/443 fallback** | **Yes** | Yes (TCP) | No | Yes (TCP) | Yes (DERP) |
@@ -65,8 +67,8 @@ Measured live over loopback sockets through transparent byte-counting proxies ag
 | **Privilege separation & syscall sandbox** | **Yes** (`--privsep`, `seccomp-bpf`/Seatbelt/JobObj) | Yes (`privsep`) | No | No | OS dependent |
 | **Zero C dependencies** | **Yes** (100% pure Rust) | No (C + OpenSSL) | No (C++) | No (C++) | Go + cgo |
 | **Scoped certs & signed JSONL audit log** | **Yes** (`mote cert`, `mote audit`) | Partial (`ssh-keygen -s`) | No | No | Via control plane |
-| **Formal machine-checked proofs** | **35 Lean 4 theorems** | None | None | None | None |
-| **Single binary size** | **~975 KB** (`801 KB` macOS / `839 KB` Win) | ~1.5–4 MB + OpenSSL | ~500 KB + deps | ~2–5 MB + deps | ~25–40 MB |
+| **Formal machine-checked proofs** | **37 Lean 4 theorems** | None | None | None | None |
+| **Single binary size** | **~1.0 MB** (`840 KB` Android / `817 KB` macOS) | ~1.5–4 MB + OpenSSL | ~500 KB + deps | ~2–5 MB + deps | ~25–40 MB |
 
 ---
 
@@ -76,13 +78,13 @@ Measured live over loopback sockets through transparent byte-counting proxies ag
 
 **Debian / Ubuntu (`amd64` & `arm64`, universal static binary + systemd service + man page):**
 ```bash
-curl -fsSLO https://github.com/conreo/mote/releases/download/v0.5.0-beta.1/mote_0.5.0-beta.1_amd64.deb
-sudo apt install ./mote_0.5.0-beta.1_amd64.deb
+curl -fsSLO https://github.com/conreo/mote/releases/download/v0.6.0-beta.1/mote_0.6.0-beta.1_amd64.deb
+sudo apt install ./mote_0.6.0-beta.1_amd64.deb
 ```
 
 **RHEL / Fedora / Rocky / Alma (`x86_64` & `aarch64`):**
 ```bash
-sudo dnf install https://github.com/conreo/mote/releases/download/v0.5.0-beta.1/mote-0.5.0-beta.1-1.x86_64.rpm
+sudo dnf install https://github.com/conreo/mote/releases/download/v0.6.0-beta.1/mote-0.6.0-beta.1-1.x86_64.rpm
 ```
 
 **Arch Linux (AUR-ready `PKGBUILD`):**
@@ -153,6 +155,15 @@ mote -D 1080 myserver                          # RFC 1928 SOCKS5 proxy
 mote cp ./archive.tar.zst myserver:/tmp/archive.tar.zst
 mote cp -r ./deploy-dir myserver:/srv/app
 
+# Pair a new laptop or Termux phone via terminal QR code (60s single-use token, private key stays on device)
+mote pair --key /etc/mote/host_ed25519 --auth /etc/mote/authorized_keys
+# On the new device / phone:
+mote join 'mote://pair?h=...&p=...&c=...&e=...' --name pixel-termux
+
+# Delegate 15-minute least-privilege access to an LLM / AI Agent (RAM-only ephemeral key, zero disk files)
+export MOTE_GRANT=$(mote grant --ca ~/.mote/ca.key --ttl 900 --caps exec --cmd-prefix "git status")
+mote myserver -- "git status -sb"
+
 # Short-lived capability-scoped certificates & offline audit verification
 mote cert issue --ca ~/.mote/ca.key --subject ~/.mote/agent.pub --ttl 900 \
   --caps exec --cmd-prefix "git status" -o /tmp/agent.cert
@@ -173,7 +184,7 @@ See **[Getting Started](docs/humans/getting-started.md)** for Windows/macOS usag
 
 ## Beta Status & Roadmap
 
-- **Shipped (`v0.5.0-beta.1`):** FIDO2 / YubiKey hardware keys (`sk-ssh-ed25519@openssh.com` via `ssh-agent` & `id_ed25519_sk` key handles with `UP`/`verify-required` enforcement & strict hardware/software separation), native Linux distro packages (`.deb` for Debian/Ubuntu `amd64`/`arm64`, `.rpm` for RHEL/Fedora/Rocky `x86_64`/`aarch64`, Arch `PKGBUILD`, `man 1 mote`, `sysusers.d`/`tmpfiles.d`, checksum-verified `install.sh`), native Linux ARM64 (`aarch64`) builds & tests, 100% pure-Rust build (zero C dependencies, `miniz_oxide` DEFLATE with hard 1 MiB zip-bomb cap), TCP-only `--tofu` (zero UDP amplification), multi-process `--privsep` with Linux `seccomp-bpf` / macOS Seatbelt / Windows Job Object sandboxing, live Human ↔ AI Agent co-pilot (`mote attach --read-only --json`, owner-gated `mote handoff`, SHA-256 `mote blob fetch`), multi-session `mote daemon` (UDP + TCP), persistent owner-isolated named sessions (`-s`), automatic UDP → TCP fallback, `--raw` passthrough PTY, passphrase-encrypted OpenSSH `id_ed25519` (`aes256-ctr` + `bcrypt`), `-L`/`-R`/`-D` (SOCKS5)/Unix socket forwarding, end-to-end encrypted `ProxyJump` (`-J`), SHA-256 verified `mote cp` & recursive `mote cp -r`, `mote cert issue`/`inspect`, `mote audit verify`, `--run-as`/`--sandbox`/`SIGHUP` live auth reload, 35 Lean 4 theorems, 51 Rust release tests.
+- **Shipped (`v0.6.0-beta.1`):** Pure-Rust ISO/IEC 18004 Unicode QR device pairing (`mote pair` / `mote join` over `ML-KEM-768 + X25519` with 60s single-use token, Proof-of-Possession & human approval), 1-command ephemeral LLM delegation (`mote grant` / `MOTE_GRANT`, RAM-only key + short-lived `MoteCert`), native Android/Termux ARM64 (`mote-android-aarch64`), FIDO2 / YubiKey hardware keys (`sk-ssh-ed25519@openssh.com` via `ssh-agent` & `id_ed25519_sk` key handles with `UP`/`verify-required` enforcement & strict hardware/software separation), native Linux distro packages (`.deb` for Debian/Ubuntu `amd64`/`arm64`, `.rpm` for RHEL/Fedora/Rocky `x86_64`/`aarch64`, Arch `PKGBUILD`, `man 1 mote`, `sysusers.d`/`tmpfiles.d`, checksum-verified `install.sh`), native Linux ARM64 (`aarch64`) builds & tests, 100% pure-Rust build (zero C dependencies, `miniz_oxide` DEFLATE with hard 1 MiB zip-bomb cap), TCP-only `--tofu` (zero UDP amplification), multi-process `--privsep` with Linux/Android `seccomp-bpf` / macOS Seatbelt / Windows Job Object sandboxing, live Human ↔ AI Agent co-pilot (`mote attach --read-only --json`, owner-gated `mote handoff`, SHA-256 `mote blob fetch`), multi-session `mote daemon` (UDP + TCP), persistent owner-isolated named sessions (`-s`), automatic UDP → TCP fallback, `--raw` passthrough PTY, passphrase-encrypted OpenSSH `id_ed25519` (`aes256-ctr` + `bcrypt`), `-L`/`-R`/`-D` (SOCKS5)/Unix socket forwarding, end-to-end encrypted `ProxyJump` (`-J`), SHA-256 verified `mote cp` & recursive `mote cp -r`, `mote cert issue`/`inspect`, `mote audit verify`, `--run-as`/`--sandbox`/`SIGHUP` live auth reload, 37 Lean 4 theorems, 54 Rust release tests.
 - **Path to `v1.0`:** Signed APT/RPM/AUR repositories, continuous OSS-Fuzz, and an independent third-party cryptographic audit.
 
 ---

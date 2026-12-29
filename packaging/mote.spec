@@ -79,5 +79,5 @@ fi
 %license %{_datadir}/licenses/mote/LICENSE
 
 %changelog
-* Wed Dec 30 2026 Mote Contributors <https://github.com/conreo/mote> - 0.5.0~beta.1-1
-- FIDO2 / YubiKey (sk-ssh-ed25519@openssh.com) hardware key support via ssh-agent and id_ed25519_sk key handles, 35 Lean 4 proofs, native Linux .deb/.rpm/Arch packages & ARM64.
+* Wed Dec 30 2026 Mote Contributors <https://github.com/conreo/mote> - 0.6.0~beta.1-1
+- Modern QR device pairing (mote pair / mote join over ML-KEM-768+X25519 with single-use 60s token & Proof-of-Possession), ephemeral LLM delegation (mote grant / MOTE_GRANT), and 37 Lean 4 proofs.

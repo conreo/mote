@@ -15,7 +15,11 @@ use mote::daemon::{
     run_remote_port_forward_with_cert, DaemonConfig, DaemonOptions,
 };
 use mote::dict::compress_raw_no_dict;
-use mote::mote2_crypto::{Mote2CryptoError, MoteCert};
+use mote::mote2_crypto::{Mote2CryptoError, MoteCert, CAP_READ_ONLY};
+use mote::pairing::{
+    decode_ephemeral_grant, mint_ephemeral_grant, run_pair_join, run_pair_server,
+    PairServerOptions, GRANT_DEFAULT_TTL_SECS, PAIR_DEFAULT_TTL_SECS,
+};
 use mote::mote2_runtime::{
     bench_pq_handshake_pair, load_authorized_keys_any, load_authorized_keys_full,
     load_identity_any, read_text_file_bounded, run_mote2_benchmark_report,
@@ -256,29 +260,44 @@ fn resolve_ssh_style_target(
         default_port
     };
 
-    let key_or_agent = if let Some(k) = opts.key {
-        expand_tilde(k)
-    } else if let Some(c) = cfg.as_ref().filter(|c| !c.identity_file.is_empty()) {
-        expand_tilde(&c.identity_file)
-    } else if std::env::var("SSH_AUTH_SOCK")
-        .ok()
-        .and_then(|s| ssh_agent_list_identities(&s).ok())
-        .is_some_and(|k| !k.is_empty())
+    let (key_or_agent, cert_bytes) = if opts.key.is_none()
+        && opts.cert.is_none()
+        && std::env::var("MOTE_GRANT")
+            .ok()
+            .is_some_and(|g| !g.trim().is_empty())
     {
-        "agent".to_owned()
+        let tok = std::env::var("MOTE_GRANT").unwrap_or_default();
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let decoded = decode_ephemeral_grant(&tok, now_s)?;
+        ("grant".to_owned(), decoded.cert_bytes)
     } else {
-        let ed = expand_tilde("~/.ssh/id_ed25519");
-        let sk = expand_tilde("~/.ssh/id_ed25519_sk");
-        if !Path::new(&ed).exists() && Path::new(&sk).exists() {
-            sk
+        let ka = if let Some(k) = opts.key {
+            expand_tilde(k)
+        } else if let Some(c) = cfg.as_ref().filter(|c| !c.identity_file.is_empty()) {
+            expand_tilde(&c.identity_file)
+        } else if std::env::var("SSH_AUTH_SOCK")
+            .ok()
+            .and_then(|s| ssh_agent_list_identities(&s).ok())
+            .is_some_and(|k| !k.is_empty())
+        {
+            "agent".to_owned()
         } else {
-            ed
-        }
-    };
-
-    let cert_bytes = match opts.cert {
-        Some(p) => load_cert_file(&expand_tilde(p))?,
-        None => Vec::new(),
+            let ed = expand_tilde("~/.ssh/id_ed25519");
+            let sk = expand_tilde("~/.ssh/id_ed25519_sk");
+            if !Path::new(&ed).exists() && Path::new(&sk).exists() {
+                sk
+            } else {
+                ed
+            }
+        };
+        let cb = match opts.cert {
+            Some(p) => load_cert_file(&expand_tilde(p))?,
+            None => Vec::new(),
+        };
+        (ka, cb)
     };
 
     let server_pub = if let Some(hex) = opts.server_pub {
@@ -656,6 +675,9 @@ fn print_usage() {
          \x20 mote cp [-r] [opts] <src> <dst>\n\
          \x20 mote forward -L|-R|-D <spec> <host[:port]>\n\
          \x20 mote cert issue|inspect ...\n\
+         \x20 mote pair --key <f> --auth <f> [--bind ip:p] [--host ip:p] [--ttl 60] [--yes]\n\
+         \x20 mote join <mote://pair?...> [--key <f>] [--name <label>]\n\
+         \x20 mote grant --ca <key> [--ttl 900] [--caps csv] [--cmd-prefix s] | mote grant inspect\n\
          \x20 mote audit verify <jsonl> --server-pub <hex>\n\
          \x20 mote keygen <file> | mote bench"
         )
@@ -1290,6 +1312,259 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
 
 #[cold]
 #[inline(never)]
+fn cmd_pair(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut key_path: Option<&str> = None;
+    let mut auth_path: Option<&str> = None;
+    let mut bind_str = "0.0.0.0:0";
+    let mut advertise_host: Option<String> = None;
+    let mut ttl_secs = PAIR_DEFAULT_TTL_SECS;
+    let mut daemon_udp_port: u16 = 4242;
+    let mut daemon_tcp_port: u16 = 4443;
+    let mut auto_approve = false;
+    let mut print_qr = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--key" => {
+                key_path = Some(args.get(i + 1).ok_or("--key requires a path")?);
+                i += 2;
+            }
+            "--auth" => {
+                auth_path = Some(args.get(i + 1).ok_or("--auth requires a path")?);
+                i += 2;
+            }
+            "--bind" => {
+                bind_str = args.get(i + 1).ok_or("--bind requires ip:port")?;
+                i += 2;
+            }
+            "--host" => {
+                advertise_host = Some(args.get(i + 1).ok_or("--host requires host[:port]")?.clone());
+                i += 2;
+            }
+            "--ttl" => {
+                ttl_secs = args
+                    .get(i + 1)
+                    .ok_or("--ttl requires seconds")?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --ttl")?;
+                i += 2;
+            }
+            "--udp-port" => {
+                daemon_udp_port = args
+                    .get(i + 1)
+                    .ok_or("--udp-port requires port")?
+                    .parse::<u16>()
+                    .map_err(|_| "invalid --udp-port")?;
+                i += 2;
+            }
+            "--tcp-port" => {
+                daemon_tcp_port = args
+                    .get(i + 1)
+                    .ok_or("--tcp-port requires port")?
+                    .parse::<u16>()
+                    .map_err(|_| "invalid --tcp-port")?;
+                i += 2;
+            }
+            "--yes" => {
+                auto_approve = true;
+                i += 1;
+            }
+            "--no-qr" => {
+                print_qr = false;
+                i += 1;
+            }
+            _ => {
+                return Err(CliErr::Msg(
+                    "usage: mote pair --key <host_key> --auth <authorized_keys> [--bind ip:p] [--host ip:p] [--ttl 60] [--yes]",
+                ));
+            }
+        }
+    }
+    let kp = key_path.ok_or("mote pair requires --key <host_key>")?;
+    let ap = auth_path.ok_or("mote pair requires --auth <authorized_keys>")?;
+    let bind_addr = parse_sock_addr(bind_str)?;
+    let server_id = load_identity_any(&expand_tilde(kp))?;
+    run_pair_server(PairServerOptions {
+        bind_addr,
+        advertise_host,
+        server_id,
+        auth_path: PathBuf::from(expand_tilde(ap)),
+        ttl_secs,
+        daemon_udp_port,
+        daemon_tcp_port,
+        auto_approve,
+        print_qr,
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cold]
+#[inline(never)]
+fn cmd_join(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut uri: Option<&str> = None;
+    let mut key_path: Option<String> = None;
+    let mut kh_path: Option<String> = None;
+    let mut label = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "device".to_owned());
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-i" | "--key" => {
+                key_path = Some(expand_tilde(
+                    args.get(i + 1).ok_or("--key requires a path")?,
+                ));
+                i += 2;
+            }
+            "--known-hosts" => {
+                kh_path = Some(expand_tilde(
+                    args.get(i + 1).ok_or("--known-hosts requires a path")?,
+                ));
+                i += 2;
+            }
+            "--name" | "--label" => {
+                label = args.get(i + 1).ok_or("--name requires a label")?.clone();
+                i += 2;
+            }
+            s if !s.starts_with('-') && uri.is_none() => {
+                uri = Some(s);
+                i += 1;
+            }
+            _ => {
+                return Err(CliErr::Msg(
+                    "usage: mote join <mote://pair?...> [--key <file>] [--known-hosts <file>] [--name <label>]",
+                ));
+            }
+        }
+    }
+    let uri = uri.ok_or("usage: mote join <mote://pair?...> [--key <file>] [--name <label>]")?;
+    let kp = key_path.unwrap_or_else(|| {
+        let ssh_ed = expand_tilde("~/.ssh/id_ed25519");
+        if Path::new(&ssh_ed).exists() {
+            ssh_ed
+        } else {
+            expand_tilde("~/.mote/id_ed25519")
+        }
+    });
+    let kh = kh_path
+        .or_else(|| {
+            std::env::var("MOTE_KNOWN_HOSTS")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| expand_tilde("~/.ssh/known_hosts"));
+    let res = run_pair_join(uri, Path::new(&kp), Some(Path::new(&kh)), &label)?;
+    println!("Paired with {}!", res.host);
+    println!("  client_key: {kp}");
+    println!("  known_hosts: {kh}");
+    println!(
+        "  connect: mote -i {kp} {}:{}",
+        res.host, res.daemon_udp_port
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cold]
+#[inline(never)]
+fn cmd_grant(args: &[String]) -> Result<ExitCode, CliErr> {
+    if args.first().map(String::as_str) == Some("inspect") {
+        let tok = match args.get(1) {
+            Some(s) => s.clone(),
+            None => std::env::var("MOTE_GRANT")
+                .map_err(|_| "pass grant string or set MOTE_GRANT")?,
+        };
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let d = decode_ephemeral_grant(&tok, now_s)?;
+        println!("Mote Ephemeral LLM Grant (v1)");
+        println!("  serial:      {}", d.cert.serial);
+        println!("  issuer_pub:  {}", hex_encode(&d.cert.issuer_pub));
+        println!("  subject_pub: {}", hex_encode(&d.cert.subject_pub));
+        println!(
+            "  expires_in:  {}s (unix {})",
+            d.cert.valid_before_s.saturating_sub(now_s),
+            d.cert.valid_before_s
+        );
+        println!("  caps:        {}", format_caps_mask(d.cert.caps_mask));
+        println!(
+            "  cmd_prefix:  {}",
+            if d.cert.allowed_cmd_prefix.is_empty() {
+                "(unrestricted)"
+            } else {
+                &d.cert.allowed_cmd_prefix
+            }
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut ca_path: Option<&str> = None;
+    let mut ttl_secs = GRANT_DEFAULT_TTL_SECS;
+    let mut caps_mask = CAP_READ_ONLY;
+    let mut cmd_prefix = "";
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ca" => {
+                ca_path = Some(args.get(i + 1).ok_or("--ca requires a key path")?);
+                i += 2;
+            }
+            "--ttl" => {
+                ttl_secs = args
+                    .get(i + 1)
+                    .ok_or("--ttl requires seconds")?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --ttl")?;
+                i += 2;
+            }
+            "--caps" => {
+                let s = args.get(i + 1).ok_or("--caps requires comma list")?;
+                caps_mask = parse_caps_csv(s)?;
+                i += 2;
+            }
+            "--cmd-prefix" => {
+                cmd_prefix = args.get(i + 1).ok_or("--cmd-prefix requires value")?;
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            _ => {
+                return Err(CliErr::Msg(
+                    "usage: mote grant --ca <ca_key> [--ttl 900] [--caps read-only|exec,...] [--cmd-prefix <cmd>] [--json]",
+                ));
+            }
+        }
+    }
+    let ca_key = load_identity_any(&expand_tilde(
+        ca_path.ok_or("mote grant requires --ca <ca_key>")?,
+    ))?;
+    let (grant_str, cert) = mint_ephemeral_grant(&ca_key, ttl_secs, caps_mask, cmd_prefix)?;
+    if json_out {
+        println!(
+            "{{\"grant\":\"{}\",\"serial\":{},\"valid_before\":{},\"caps\":\"{}\",\"cmd_prefix\":\"{}\"}}",
+            &*grant_str,
+            cert.serial,
+            cert.valid_before_s,
+            format_caps_mask(cert.caps_mask),
+            cert.allowed_cmd_prefix
+        );
+    } else {
+        println!("{}", &*grant_str);
+        eprintln!(
+            "Issued ephemeral grant (serial={}, ttl={}s, caps={}). Use via: MOTE_GRANT='...' mote <host>",
+            cert.serial,
+            ttl_secs,
+            format_caps_mask(cert.caps_mask)
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cold]
+#[inline(never)]
 fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
     if args.is_empty() || args[0] == "bench" {
         run_benchmark_report()?;
@@ -1301,6 +1576,9 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
         "attach" => cmd_collab_ctl(&args[1..], false),
         "handoff" => cmd_collab_ctl(&args[1..], true),
         "blob" => cmd_blob(&args[1..]),
+        "pair" => cmd_pair(&args[1..]),
+        "join" => cmd_join(&args[1..]),
+        "grant" => cmd_grant(&args[1..]),
         "cp" => cmd_cp(&args[1..]),
         "forward" => cmd_forward(&args[1..]),
         "cert" => cmd_cert(&args[1..]),

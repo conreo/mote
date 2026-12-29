@@ -1,7 +1,7 @@
 # Maintainer: Mote Contributors <https://github.com/conreo/mote>
 pkgname=mote
-pkgver=0.5.0beta1
-_tagver=0.5.0-beta.1
+pkgver=0.6.0beta1
+_tagver=0.6.0-beta.1
 pkgrel=1
 pkgdesc='Post-quantum, ultra-low-bandwidth roaming remote shell (pure Rust, zero C dependencies)'
 arch=('x86_64' 'aarch64')

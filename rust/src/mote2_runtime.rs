@@ -776,6 +776,14 @@ pub(crate) enum ClientAuthSource {
 #[cold]
 #[inline(never)]
 pub(crate) fn resolve_client_auth(key_or_agent: &str) -> Result<ClientAuthSource, RtErr> {
+    if key_or_agent == "grant" {
+        let tok = Zeroizing::new(
+            std::env::var("MOTE_GRANT").map_err(|_| "MOTE_GRANT environment variable not set")?,
+        );
+        let decoded = crate::pairing::decode_ephemeral_grant(&tok, wall_unix_seconds())
+            .map_err(RtErr::Owned)?;
+        return Ok(ClientAuthSource::Local(decoded.ephemeral_id));
+    }
     if key_or_agent == "agent" {
         let sock = std::env::var("SSH_AUTH_SOCK").map_err(|_| "SSH_AUTH_SOCK not set")?;
         let ids = ssh_agent_list_identities(&sock)?;

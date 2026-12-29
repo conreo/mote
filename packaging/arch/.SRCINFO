@@ -1,6 +1,6 @@
 pkgbase = mote
 	pkgdesc = Post-quantum, ultra-low-bandwidth roaming remote shell (pure Rust, zero C dependencies)
-	pkgver = 0.5.0beta1
+	pkgver = 0.6.0beta1
 	pkgrel = 1
 	url = https://github.com/conreo/mote
 	arch = x86_64
@@ -9,7 +9,7 @@ pkgbase = mote
 	license = Apache-2.0
 	makedepends = cargo
 	backup = etc/mote/authorized_keys
-	source = mote-0.5.0-beta.1.tar.gz::https://github.com/conreo/mote/archive/refs/tags/v0.5.0-beta.1.tar.gz
+	source = mote-0.6.0-beta.1.tar.gz::https://github.com/conreo/mote/archive/refs/tags/v0.6.0-beta.1.tar.gz
 	sha256sums = SKIP
 
 pkgname = mote
