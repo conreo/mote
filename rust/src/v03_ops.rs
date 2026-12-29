@@ -93,7 +93,7 @@ pub fn fmt_ipv6_into(ip: Ipv6Addr, out: &mut String) {
 /// `std::fs::DirBuilder::_create`).
 #[cold]
 #[inline(never)]
-pub(crate) fn create_dir_all_mode(path: &Path, mode: u32) -> io::Result<()> {
+pub fn create_dir_all_mode(path: &Path, mode: u32) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::ffi::CString;
@@ -1013,11 +1013,26 @@ pub fn tofu_confirm_and_save(
     }
 
     let fp = format_openssh_fingerprint_sha256(pub_key);
+    let t = crate::cli_ui::Theme::stderr();
     if !auto_accept {
+        eprintln!(
+            "{y}!{r} {b}Verify new host '{host}' (port {port}){r}",
+            y = t.yellow(),
+            b = t.bold(),
+            r = t.reset(),
+        );
+        eprintln!("{}", crate::cli_ui::render_key_identicon(pub_key, t));
+        eprintln!(
+            "  {d}Suite:{r}       ML-KEM-768 + X25519 / Ed25519\n  \
+             {d}Fingerprint:{r} {c}{fp}{r}",
+            d = t.dim(),
+            c = t.cyan(),
+            r = t.reset(),
+        );
         eprint!(
-            "The authenticity of host '{host}' (port {port}) can't be established.\n\
-             ED25519 key fingerprint is {fp}.\n\
-             Are you sure you want to continue connecting (yes/no)? "
+            "  {b}Trust this host and save to known_hosts? [y/N]:{r} ",
+            b = t.bold(),
+            r = t.reset(),
         );
         let _ = io::stderr().flush();
         let ans = {
@@ -1036,13 +1051,17 @@ pub fn tofu_confirm_and_save(
                 read_small_confirm_line(&mut stdin)
             }
         };
-        let t = ans.trim().to_ascii_lowercase();
-        if t != "yes" && t != "y" {
+        let t_ans = ans.trim().to_ascii_lowercase();
+        if t_ans != "yes" && t_ans != "y" {
             return Err("host key verification rejected by user".into());
         }
     }
     append_known_host_ed25519(kh_path, host, port, pub_key)?;
-    eprintln!("Warning: Permanently added '{host}' (ED25519) to known_hosts.");
+    eprintln!(
+        "{g}✓{r} Permanently pinned '{host}' (ED25519 {fp}) to known_hosts.",
+        g = t.green(),
+        r = t.reset(),
+    );
     Ok(())
 }
 

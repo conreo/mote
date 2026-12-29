@@ -456,6 +456,65 @@ fn send_cp_from_file(
     send_cp_reader(ch, &mut file, chan_id, send_sha_in_eof)
 }
 
+const CP_ERR_IO: u32 = 5;
+const CP_ERR_NOT_FOUND: u32 = 2;
+const CP_ERR_PERMISSION: u32 = 13;
+const CP_ERR_IS_DIR: u32 = 21;
+const CP_ERR_INVALID_PATH: u32 = 22;
+const CP_ERR_TOO_LARGE: u32 = 27;
+
+#[cold]
+#[inline(never)]
+fn cp_err_to_code(e: &RtErr) -> Option<u32> {
+    match e {
+        RtErr::Io(_, ioe) => Some(match ioe.kind() {
+            std::io::ErrorKind::NotFound => CP_ERR_NOT_FOUND,
+            std::io::ErrorKind::PermissionDenied => CP_ERR_PERMISSION,
+            _ => CP_ERR_IO,
+        }),
+        RtErr::Msg(m) => {
+            if m.contains("is a directory") {
+                Some(CP_ERR_IS_DIR)
+            } else if m.contains("256 MiB") {
+                Some(CP_ERR_TOO_LARGE)
+            } else if m.contains("invalid file path") || m.contains("regular file") {
+                Some(CP_ERR_INVALID_PATH)
+            } else {
+                None
+            }
+        }
+        RtErr::Owned(s) => {
+            if s.contains("No such file") || s.contains("not found") {
+                Some(CP_ERR_NOT_FOUND)
+            } else if s.contains("Permission denied") {
+                Some(CP_ERR_PERMISSION)
+            } else if s.contains("directory") {
+                Some(CP_ERR_IS_DIR)
+            } else if s.contains("256 MiB") {
+                Some(CP_ERR_TOO_LARGE)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn cp_code_to_err(code: u32) -> RtErr {
+    match code {
+        CP_ERR_NOT_FOUND => {
+            RtErr::Msg("remote path or parent directory not found (note: systemd moted uses PrivateTmp=yes)")
+        }
+        CP_ERR_PERMISSION => RtErr::Msg("remote permission denied"),
+        CP_ERR_IS_DIR => RtErr::Msg("remote path is a directory (use `mote cp -r`)"),
+        CP_ERR_TOO_LARGE => RtErr::Msg("file exceeds 256 MiB cp limit"),
+        CP_ERR_INVALID_PATH => RtErr::Msg("invalid remote path or not a regular file"),
+        _ => RtErr::Msg("remote cp I/O error"),
+    }
+}
+
 #[inline(never)]
 fn recv_cp_writer(
     ch: &mut TcpV2Channel,
@@ -470,6 +529,9 @@ fn recv_cp_writer(
             return Err(RtErr::Msg("unexpected EOF during cp transfer"));
         };
         match frame {
+            Mote2Frame::ChanClose { chan_id: cid, code } if cid == chan_id && code != 0 => {
+                return Err(cp_code_to_err(code));
+            }
             Mote2Frame::ChanData {
                 chan_id: cid,
                 offset,
@@ -905,38 +967,47 @@ fn serve_tcp_bulk_cp(
     path: &Path,
     mode: u16,
 ) -> Result<(), RtErr> {
-    if mode == CP_MODE_UPLOAD {
-        let (total, digest) = recv_cp_to_file(&mut ch, path, chan_id, false)?;
-        ch.send_frame(&Mote2Frame::ChanData {
-            chan_id,
-            offset: total,
-            eof: true,
-            data: digest.to_vec(),
-        })?;
-        let _ = ch.conn.flush();
-        Ok(())
+    let res: Result<(), RtErr> = if mode == CP_MODE_UPLOAD {
+        recv_cp_to_file(&mut ch, path, chan_id, false).and_then(|(total, digest)| {
+            ch.send_frame(&Mote2Frame::ChanData {
+                chan_id,
+                offset: total,
+                eof: true,
+                data: digest.to_vec(),
+            })?;
+            let _ = ch.conn.flush();
+            Ok(())
+        })
     } else if mode == CP_MODE_DOWNLOAD {
-        let _ = send_cp_from_file(&mut ch, path, chan_id, true)?;
-        Ok(())
+        send_cp_from_file(&mut ch, path, chan_id, true).map(|_| ())
     } else if mode == CP_MODE_UPLOAD_DIR {
-        check_unpack_dst_dir(path)?;
-        let (archive, digest) = recv_cp_to_bytes(&mut ch, chan_id, false)?;
-        unpack_dir_archive(&archive, path).map_err(RtErr::Owned)?;
-        ch.send_frame(&Mote2Frame::ChanData {
-            chan_id,
-            offset: archive.len() as u64,
-            eof: true,
-            data: digest.to_vec(),
-        })?;
-        let _ = ch.conn.flush();
-        Ok(())
+        check_unpack_dst_dir(path).and_then(|()| {
+            let (archive, digest) = recv_cp_to_bytes(&mut ch, chan_id, false)?;
+            unpack_dir_archive(&archive, path).map_err(RtErr::Owned)?;
+            ch.send_frame(&Mote2Frame::ChanData {
+                chan_id,
+                offset: archive.len() as u64,
+                eof: true,
+                data: digest.to_vec(),
+            })?;
+            let _ = ch.conn.flush();
+            Ok(())
+        })
     } else if mode == CP_MODE_DOWNLOAD_DIR {
-        let archive = pack_dir_archive(path).map_err(RtErr::Owned)?;
-        let _ = send_cp_from_bytes(&mut ch, &archive, chan_id, true)?;
-        Ok(())
+        pack_dir_archive(path)
+            .map_err(RtErr::Owned)
+            .and_then(|archive| send_cp_from_bytes(&mut ch, &archive, chan_id, true).map(|_| ()))
     } else {
         Err(RtErr::Msg("invalid cp mode"))
+    };
+    if let Err(e) = res {
+        if let Some(code) = cp_err_to_code(&e) {
+            let _ = ch.send_frame(&Mote2Frame::ChanClose { chan_id, code });
+            let _ = ch.conn.flush();
+        }
+        return Err(e);
     }
+    Ok(())
 }
 
 #[cold]
@@ -1617,7 +1688,22 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
     }
     let server_pub = IdentityKey::from_seed(*cfg.server_id_seed).public;
     let host_pub = hex_encode(&server_pub);
+    let host_fp = crate::openssh_compat::format_openssh_fingerprint_sha256(&server_pub);
     let detached: SharedDetached = Arc::new(Mutex::new(Vec::new()));
+    let mode_label = if opts.strict_worker_sandbox {
+        "privsep-worker"
+    } else if opts.sandbox {
+        "sandbox"
+    } else {
+        "standard"
+    };
+    eprintln!(
+        "mote-daemon v{} starting (mode={mode_label}, keys={}, sk={}, cas={}, fp={host_fp})",
+        env!("CARGO_PKG_VERSION"),
+        cfg.authorized_clients.len(),
+        opts.authorized_sk_clients.len(),
+        cfg.trusted_cas.len(),
+    );
 
     // Bind sockets BEFORE dropping privileges so privileged ports (e.g., 443) succeed.
     let udp_sock = if let Some(udp_addr) = cfg.udp_bind {
@@ -2110,6 +2196,7 @@ fn verify_cp_upload_receipt(
 ) -> Result<(u64, [u8; 32]), RtErr> {
     match ch.recv_frame()? {
         None => Err(RtErr::Msg("unexpected EOF waiting for SHA-256 receipt")),
+        Some(Mote2Frame::ChanClose { chan_id: 1, code }) if code != 0 => Err(cp_code_to_err(code)),
         Some(Mote2Frame::ChanData {
             chan_id: 1,
             offset,
@@ -2187,7 +2274,17 @@ fn run_cp_upload_inner(
         remote_path,
         CP_MODE_UPLOAD,
     )?;
-    let (total, local_sha) = send_cp_from_file(&mut ch, src_path, 1, false)?;
+    let (total, local_sha) = match send_cp_from_file(&mut ch, src_path, 1, false) {
+        Ok(ok) => ok,
+        Err(send_err) => {
+            if let Ok(Some(Mote2Frame::ChanClose { chan_id: 1, code })) = ch.recv_frame() {
+                if code != 0 {
+                    return Err(cp_code_to_err(code));
+                }
+            }
+            return Err(send_err);
+        }
+    };
     verify_cp_upload_receipt(&mut ch, total, local_sha)
 }
 

@@ -78,13 +78,13 @@ Measured live over loopback sockets through transparent byte-counting proxies ag
 
 **Debian / Ubuntu (`amd64` & `arm64`, universal static binary + systemd service + man page):**
 ```bash
-curl -fsSLO https://github.com/conreo/mote/releases/download/v0.6.1-beta.1/mote_0.6.1-beta.1_amd64.deb
-sudo apt install ./mote_0.6.1-beta.1_amd64.deb
+curl -fsSLO https://github.com/conreo/mote/releases/download/v0.6.2-beta.1/mote_0.6.2-beta.1_amd64.deb
+sudo apt install ./mote_0.6.2-beta.1_amd64.deb
 ```
 
 **RHEL / Fedora / Rocky / Alma (`x86_64` & `aarch64`):**
 ```bash
-sudo dnf install https://github.com/conreo/mote/releases/download/v0.6.1-beta.1/mote-0.6.1-beta.1-1.x86_64.rpm
+sudo dnf install https://github.com/conreo/mote/releases/download/v0.6.2-beta.1/mote-0.6.2-beta.1-1.x86_64.rpm
 ```
 
 **Arch Linux (AUR-ready `PKGBUILD`):**

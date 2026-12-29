@@ -370,3 +370,223 @@ fn live_ephemeral_llm_grant_delegation_scoped_and_fail_closed() {
     stop.store(true, Ordering::Relaxed);
     let _ = daemon_h.join();
 }
+
+#[test]
+fn cp_remote_errors_return_readable_messages_not_eof() {
+    use mote::daemon::{run_cp_download, run_cp_upload};
+
+    let tmp = std::env::temp_dir().join(format!("mote_cp_err_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let srv_seed = [0xC1u8; 32];
+    let srv_pub = IdentityKey::from_seed(srv_seed).public;
+    let cli_key_path = tmp.join("cli.key");
+    let cli_pub = mote::runtime::generate_identity_file(cli_key_path.to_str().unwrap()).unwrap();
+
+    let local_file = tmp.join("hello.txt");
+    fs::write(&local_file, b"hello remote error test").unwrap();
+
+    let daemon_tcp = free_tcp_addr();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = stop.clone();
+    let daemon_h = std::thread::spawn(move || {
+        let _ = run_daemon(DaemonConfig {
+            udp_bind: None,
+            tcp_bind: Some(daemon_tcp),
+            server_id_seed: Zeroizing::new(srv_seed),
+            authorized_clients: vec![cli_pub],
+            trusted_cas: Vec::new(),
+            shell: mote::pty_sys::resolve_default_shell(),
+            stop: stop_c,
+        });
+    });
+    let dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl {
+        if std::net::TcpStream::connect(daemon_tcp).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // 1. Upload to non-existent remote parent dir -> readable ENOENT error (not unexpected EOF)
+    let missing_remote = tmp
+        .join("no_such_parent_dir_xyz")
+        .join("out.txt")
+        .to_string_lossy()
+        .into_owned();
+    let err = run_cp_upload(
+        local_file.to_str().unwrap(),
+        &daemon_tcp.to_string(),
+        &missing_remote,
+        cli_key_path.to_str().unwrap(),
+        srv_pub,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("not found"),
+        "expected readable ENOENT error, got: {err}"
+    );
+    assert!(
+        !err.contains("unexpected EOF"),
+        "must not leak raw unexpected EOF, got: {err}"
+    );
+
+    // 2. Upload where destination is an existing directory -> readable is-directory error
+    let existing_dir = tmp.join("target_dir");
+    fs::create_dir_all(&existing_dir).unwrap();
+    let err_dir = run_cp_upload(
+        local_file.to_str().unwrap(),
+        &daemon_tcp.to_string(),
+        existing_dir.to_str().unwrap(),
+        cli_key_path.to_str().unwrap(),
+        srv_pub,
+    )
+    .unwrap_err();
+    assert!(
+        err_dir.contains("directory"),
+        "expected readable directory error, got: {err_dir}"
+    );
+
+    // 3. Download non-existent remote file -> readable ENOENT error
+    let dl_out = tmp.join("dl.txt");
+    let err_dl = run_cp_download(
+        &daemon_tcp.to_string(),
+        tmp.join("does_not_exist.bin").to_str().unwrap(),
+        dl_out.to_str().unwrap(),
+        cli_key_path.to_str().unwrap(),
+        srv_pub,
+    )
+    .unwrap_err();
+    assert!(
+        err_dl.contains("not found"),
+        "expected readable download ENOENT error, got: {err_dl}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = daemon_h.join();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_modern_ux_help_version_id_and_default_key_beats_agent() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_mote");
+    let tmp = std::env::temp_dir().join(format!("mote_cli_ux_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join(".mote")).unwrap();
+    fs::create_dir_all(tmp.join(".ssh")).unwrap();
+
+    // 1. Bare `mote` shows modern help (not benchmark dump)
+    let out_help = Command::new(bin)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run mote");
+    assert!(out_help.status.success());
+    let help_err = String::from_utf8_lossy(&out_help.stderr);
+    assert!(help_err.contains("PAIR & IDENTITY"));
+    assert!(help_err.contains("EXAMPLES"));
+
+    // 2. `mote --version` and `mote pair --help`
+    let out_ver = Command::new(bin).arg("--version").output().unwrap();
+    assert!(out_ver.status.success());
+    let ver_s = String::from_utf8_lossy(&out_ver.stdout);
+    assert!(ver_s.contains("ML-KEM-768"));
+
+    let out_pair_h = Command::new(bin)
+        .args(["pair", "--help"])
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(out_pair_h.status.success());
+    assert!(String::from_utf8_lossy(&out_pair_h.stderr).contains("mote pair"));
+
+    // 3. `mote keygen` (non-TTY) creates ~/.mote/id_ed25519 by default & prints public=<hex>
+    let out_kg = Command::new(bin)
+        .arg("keygen")
+        .env("HOME", &tmp)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(out_kg.status.success(), "{:?}", out_kg);
+    let kg_s = String::from_utf8_lossy(&out_kg.stdout);
+    assert!(kg_s.trim().starts_with("public="));
+    let cli_pub_hex = kg_s.trim().strip_prefix("public=").unwrap();
+    let cli_pub = mote::runtime::parse_hex_32(cli_pub_hex).unwrap();
+
+    // 4. `mote id` selects ~/.mote/id_ed25519 even if SSH_AUTH_SOCK is set in env
+    let out_id = Command::new(bin)
+        .arg("id")
+        .env("HOME", &tmp)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(out_id.status.success());
+    let id_s = String::from_utf8_lossy(&out_id.stdout);
+    assert!(id_s.contains("id_ed25519"));
+    assert!(id_s.contains("SHA256:"));
+
+    // 5. End-to-end zero-flag `mote <host> -- "echo ok"` uses ~/.mote/id_ed25519
+    let srv_seed = [0xD1u8; 32];
+    let srv_pub = IdentityKey::from_seed(srv_seed).public;
+    let daemon_tcp = free_tcp_addr();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = stop.clone();
+    let daemon_h = std::thread::spawn(move || {
+        let _ = run_daemon(DaemonConfig {
+            udp_bind: None,
+            tcp_bind: Some(daemon_tcp),
+            server_id_seed: Zeroizing::new(srv_seed),
+            authorized_clients: vec![cli_pub],
+            trusted_cas: Vec::new(),
+            shell: mote::pty_sys::resolve_default_shell(),
+            stop: stop_c,
+        });
+    });
+    let dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl {
+        if std::net::TcpStream::connect(daemon_tcp).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    append_known_host_ed25519(
+        &tmp.join(".ssh").join("known_hosts"),
+        "127.0.0.1",
+        daemon_tcp.port(),
+        &srv_pub,
+    )
+    .unwrap();
+
+    let out_exec = Command::new(bin)
+        .args([&daemon_tcp.to_string(), "--", "echo zero-flag-ok"])
+        .env("HOME", &tmp)
+        .env("NO_COLOR", "1")
+        .env_remove("MOTE_GRANT")
+        .output()
+        .unwrap();
+    assert!(
+        out_exec.status.success(),
+        "zero-flag exec failed: stderr={}",
+        String::from_utf8_lossy(&out_exec.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out_exec.stdout).trim(),
+        "zero-flag-ok"
+    );
+
+    // 6. Deterministic visual identicon & human byte formatting
+    let art1 = mote::cli_ui::render_key_identicon(&cli_pub, mote::cli_ui::Theme::plain());
+    let art2 = mote::cli_ui::render_key_identicon(&cli_pub, mote::cli_ui::Theme::plain());
+    assert_eq!(art1, art2);
+    assert!(art1.contains('◆'));
+    assert_eq!(mote::cli_ui::format_bytes_human(512), "512 B");
+    assert_eq!(mote::cli_ui::format_bytes_human(2048), "2.0 KiB");
+    assert_eq!(mote::cli_ui::format_bytes_human(5 * 1024 * 1024), "5.0 MiB");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = daemon_h.join();
+    let _ = fs::remove_dir_all(&tmp);
+}

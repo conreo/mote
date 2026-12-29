@@ -635,16 +635,31 @@ pub fn run_pair_server(opts: PairServerOptions) -> Result<PairSuccess, String> {
     let uri = invite.encode_uri()?;
     let join_cmd = format!("mote join '{uri}'");
     let fp = format_openssh_fingerprint_sha256(&server_pub);
+    let t = crate::cli_ui::Theme::stderr();
+    eprintln!(
+        "\n{a}mote pair{r} {d}— single-use PQ invite ({ttl}s, ML-KEM-768 + X25519){r}",
+        a = t.accent(),
+        d = t.dim(),
+        r = t.reset(),
+        ttl = opts.ttl_secs,
+    );
     if opts.print_qr {
         let qr = QrCode::encode_bytes(join_cmd.as_bytes()).map_err(str::to_owned)?;
         eprintln!("\n{}", qr.render_terminal_unicode());
     }
     eprintln!(
-        "Scan the QR code (contains the ready-to-paste command) or run on the new device (valid for {}s, single-use):",
-        opts.ttl_secs
+        "{b}Scan the QR code{r} or run on the new device {d}(valid for {}s, single-use):{r}",
+        opts.ttl_secs,
+        b = t.bold(),
+        d = t.dim(),
+        r = t.reset(),
     );
-    eprintln!("  {join_cmd}");
-    eprintln!("Server fingerprint: {fp}");
+    eprintln!("  {c}{join_cmd}{r}", c = t.cyan(), r = t.reset());
+    eprintln!(
+        "  {d}Server fingerprint:{r} {fp}",
+        d = t.dim(),
+        r = t.reset()
+    );
     let started = Instant::now();
     let res = serve_pair_once(
         listener,
@@ -657,17 +672,25 @@ pub fn run_pair_server(opts: PairServerOptions) -> Result<PairSuccess, String> {
         None,
     )?;
     eprintln!(
-        "Paired device '{}' ({}) in {:.1}s ({}).",
-        res.label,
-        format_openssh_fingerprint_sha256(&res.client_pub),
+        "{g}✓{r} {b}Paired device '{lbl}'{r} {d}({cfp}, {:.1}s · {}){r}",
         started.elapsed().as_secs_f64(),
         if res.added_new {
             "added to authorized_keys"
         } else {
             "already authorized"
-        }
+        },
+        g = t.green(),
+        b = t.bold(),
+        d = t.dim(),
+        r = t.reset(),
+        lbl = res.label,
+        cfp = format_openssh_fingerprint_sha256(&res.client_pub),
     );
-    eprintln!("Next: reload/restart moted if running (e.g. `sudo systemctl reload-or-restart moted`).");
+    eprintln!(
+        "  {d}Next:{r} reload/restart moted if running {d}(sudo systemctl reload-or-restart moted){r}",
+        d = t.dim(),
+        r = t.reset()
+    );
     Ok(res)
 }
 
@@ -717,6 +740,7 @@ fn run_pair_join_inner(
                     .map_err(|e| RtErr::Io("create key dir", e))?;
             }
         }
+        crate::cli_ui::animate_os_csprng_keygen();
         let _ = generate_identity_file(key_str).map_err(RtErr::Owned)?;
     }
     let client_id = load_identity_any(key_str).map_err(RtErr::Owned)?;

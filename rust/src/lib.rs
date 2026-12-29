@@ -1,3 +1,4 @@
+pub mod cli_ui;
 pub mod collab;
 pub mod crypto;
 pub mod daemon;

@@ -79,5 +79,7 @@ fi
 %license %{_datadir}/licenses/mote/LICENSE
 
 %changelog
+* Wed Dec 30 2026 Mote Contributors <https://github.com/conreo/mote> - 0.6.2~beta.1-1
+- Modern TTY-aware CLI UI (grouped help, per-command --help, --version, mote id, visual key identicons, OS CSPRNG keygen feedback animation, actionable error hints), zero-flag default key precedence (~/.mote/id_ed25519 before ssh-agent), and readable remote mote cp error frames.
 * Wed Dec 30 2026 Mote Contributors <https://github.com/conreo/mote> - 0.6.1~beta.1-1
 - Switch default moted.service to --sandbox for interactive roaming PTYs, encode ready-to-paste mote join command directly in QR code, auto-detect ~/.mote/id_ed25519 & propose interactive first-run keygen.

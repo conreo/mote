@@ -5,6 +5,10 @@ use std::process::ExitCode;
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Instant;
 
+use mote::cli_ui::{
+    animate_os_csprng_keygen, format_bytes_human, print_error_with_hints, print_keygen_card,
+    print_main_help, print_subcommand_help, render_key_identicon, Theme,
+};
 use mote::collab::{
     owner_name, parse_control_owner, run_attach_client, run_blob_fetch_client, run_handoff_client,
 };
@@ -27,8 +31,9 @@ use mote::mote2_runtime::{
     MAX_EXEC_CAPTURE_BYTES,
 };
 use mote::openssh_compat::{
-    lookup_known_host_ed25519, parse_target_spec, resolve_ssh_config, ssh_agent_list_identities,
-    verify_known_hosts, OpenSshError,
+    format_openssh_ed25519_pub, format_openssh_fingerprint_sha256, lookup_known_host_ed25519,
+    parse_target_spec, resolve_ssh_config, ssh_agent_list_identities, verify_known_hosts,
+    AgentIdentity, OpenSshError,
 };
 use mote::privsep::{read_privsep_bootstrap_from_stdin, spawn_exec_broker, spawn_privsep_worker};
 use mote::pty_sys::resolve_default_shell;
@@ -95,9 +100,69 @@ impl From<String> for CliErr {
 #[inline(never)]
 fn print_cli_err(e: CliErr) {
     match e {
-        CliErr::Msg(s) => eprintln!("mote: {s}"),
-        CliErr::Owned(s) => eprintln!("mote: {s}"),
+        CliErr::Msg(s) => print_error_with_hints(s),
+        CliErr::Owned(s) => print_error_with_hints(&s),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn select_default_identity(allow_interactive_keygen: bool) -> Result<String, CliErr> {
+    // 1. Mote's own default identity (~/.mote/id_ed25519) takes precedence so `mote join`
+    //    always works zero-flag even when desktop `ssh-agent` has unrelated SSH keys loaded.
+    let mote_ed = expand_tilde("~/.mote/id_ed25519");
+    if Path::new(&mote_ed).exists() {
+        return Ok(mote_ed);
+    }
+    // 2. Existing OpenSSH Ed25519 / FIDO2 hardware keys
+    let ed = expand_tilde("~/.ssh/id_ed25519");
+    if Path::new(&ed).exists() {
+        return Ok(ed);
+    }
+    let sk = expand_tilde("~/.ssh/id_ed25519_sk");
+    if Path::new(&sk).exists() {
+        return Ok(sk);
+    }
+    // 3. Running ssh-agent (RFC 9987 SSH_AUTH_SOCK)
+    if std::env::var("SSH_AUTH_SOCK")
+        .ok()
+        .and_then(|s| ssh_agent_list_identities(&s).ok())
+        .is_some_and(|k| !k.is_empty())
+    {
+        return Ok("agent".to_owned());
+    }
+    // 4. First-run interactive TTY keygen
+    if allow_interactive_keygen && io::stdin().is_terminal() {
+        use std::io::Write;
+        let t = Theme::stderr();
+        eprint!(
+            "{y}!{r} No client identity found. Generate {c}{mote_ed}{r} (0600)? {b}[Y/n]:{r} ",
+            y = t.yellow(),
+            c = t.cyan(),
+            b = t.bold(),
+            r = t.reset(),
+        );
+        let _ = io::stderr().flush();
+        let mut ans = String::new();
+        if io::stdin().read_line(&mut ans).is_ok() {
+            let trimmed = ans.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("y")
+                || trimmed.eq_ignore_ascii_case("yes")
+            {
+                if let Some(p) = Path::new(&mote_ed).parent() {
+                    let _ = mote::v03_ops::create_dir_all_mode(p, 0o700);
+                }
+                animate_os_csprng_keygen();
+                let pk = generate_identity_file(&mote_ed)?;
+                print_keygen_card(&mote_ed, &pk, "mote");
+                return Ok(mote_ed);
+            }
+        }
+    }
+    Err(CliErr::Msg(
+        "no client Ed25519 key found (run: mote keygen, mote join <uri>, or set MOTE_GRANT)",
+    ))
 }
 
 fn home_dir() -> Option<String> {
@@ -278,55 +343,8 @@ fn resolve_ssh_style_target(
             expand_tilde(k)
         } else if let Some(c) = cfg.as_ref().filter(|c| !c.identity_file.is_empty()) {
             expand_tilde(&c.identity_file)
-        } else if std::env::var("SSH_AUTH_SOCK")
-            .ok()
-            .and_then(|s| ssh_agent_list_identities(&s).ok())
-            .is_some_and(|k| !k.is_empty())
-        {
-            "agent".to_owned()
         } else {
-            let ed = expand_tilde("~/.ssh/id_ed25519");
-            let sk = expand_tilde("~/.ssh/id_ed25519_sk");
-            let mote_ed = expand_tilde("~/.mote/id_ed25519");
-            if Path::new(&ed).exists() {
-                ed
-            } else if Path::new(&sk).exists() {
-                sk
-            } else if Path::new(&mote_ed).exists() {
-                mote_ed
-            } else if io::stdin().is_terminal() {
-                use std::io::Write;
-                eprint!("No client key found. Generate {mote_ed} (0600)? [Y/n]: ");
-                let _ = io::stderr().flush();
-                let mut ans = String::new();
-                if io::stdin().read_line(&mut ans).is_ok() {
-                    let t = ans.trim();
-                    if t.is_empty() || t.eq_ignore_ascii_case("y") || t.eq_ignore_ascii_case("yes")
-                    {
-                        if let Some(p) = Path::new(&mote_ed).parent() {
-                            let _ = std::fs::create_dir_all(p);
-                        }
-                        let pk = generate_identity_file(&mote_ed)?;
-                        eprintln!(
-                            "Generated {mote_ed}\nPublic key: {}",
-                            mote::openssh_compat::format_openssh_ed25519_pub(&pk, "mote")
-                        );
-                        mote_ed
-                    } else {
-                        return Err(CliErr::Msg(
-                            "no client Ed25519 key found (run: mote keygen ~/.mote/id_ed25519 or mote join <uri>)",
-                        ));
-                    }
-                } else {
-                    return Err(CliErr::Msg(
-                        "no client Ed25519 key found (run: mote keygen ~/.mote/id_ed25519 or mote join <uri>)",
-                    ));
-                }
-            } else {
-                return Err(CliErr::Msg(
-                    "no client Ed25519 key found (run: mote keygen ~/.mote/id_ed25519, mote join <uri>, or set MOTE_GRANT)",
-                ));
-            }
+            select_default_identity(true)?
         };
         let cb = match opts.cert {
             Some(p) => load_cert_file(&expand_tilde(p))?,
@@ -696,27 +714,7 @@ fn run_benchmark_report() -> Result<(), CliErr> {
 #[cold]
 #[inline(never)]
 fn print_usage() {
-    eprintln!(
-        concat!(
-            "mote v",
-            env!("CARGO_PKG_VERSION"),
-            " — Pure-Rust post-quantum remote shell\n\
-         Usage:\n\
-         \x20 mote [opts] [user@]<host[:port]> [-- <cmd>]\n\
-         \x20 mote daemon --key <f> --auth <f> [--ca <f>] [--audit-log <f>] [--run-as u] [--sandbox] [--privsep] [--udp ip:p] [--tcp ip:p]\n\
-         \x20 mote attach -s <name> [--read-only] [--json] [opts] <host[:port]>\n\
-         \x20 mote handoff -s <name> --to human|agent|shared [opts] <host[:port]>\n\
-         \x20 mote blob fetch <sha256> [--offset N] [--len M] [opts] <host[:port]>\n\
-         \x20 mote cp [-r] [opts] <src> <dst>\n\
-         \x20 mote forward -L|-R|-D <spec> <host[:port]>\n\
-         \x20 mote cert issue|inspect ...\n\
-         \x20 mote pair --key <f> --auth <f> [--bind ip:p] [--host ip:p] [--ttl 60] [--yes]\n\
-         \x20 mote join <mote://pair?...> [--key <f>] [--name <label>]\n\
-         \x20 mote grant --ca <key> [--ttl 900] [--caps csv] [--cmd-prefix s] | mote grant inspect\n\
-         \x20 mote audit verify <jsonl> --server-pub <hex>\n\
-         \x20 mote keygen <file> | mote bench"
-        )
-    );
+    print_main_help();
 }
 
 #[cold]
@@ -1038,6 +1036,7 @@ fn cmd_cp(args: &[String]) -> Result<ExitCode, CliErr> {
             _ => return Err(CliErr::Msg("specify exactly one remote side (host:path)")),
         };
     let (r, target, _jump) = resolve_with_jump(&host_spec, 4443, &opts)?;
+    let started = Instant::now();
     let (label, (bytes, sha)) = if is_upload {
         let r_op = if recursive {
             run_cp_dir_upload(
@@ -1081,7 +1080,25 @@ fn cmd_cp(args: &[String]) -> Result<ExitCode, CliErr> {
         };
         ("downloaded", r_op?)
     };
-    eprintln!("mote cp: {label} {bytes} bytes sha256={}", hex_encode(&sha));
+    let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+    if io::stderr().is_terminal() {
+        let t = Theme::stderr();
+        let verb = if is_upload { "Uploaded" } else { "Downloaded" };
+        let rate_bps = (bytes as u128 * 1000) / (elapsed_ms as u128);
+        let sha_hex = hex_encode(&sha);
+        eprintln!(
+            "{g}✓{r} {b}{verb}{r} {sz} {d}in {elapsed_ms} ms ({rate}/s) · sha256:{short}…{r}",
+            g = t.green(),
+            b = t.bold(),
+            d = t.dim(),
+            r = t.reset(),
+            sz = format_bytes_human(bytes),
+            rate = format_bytes_human(rate_bps as u64),
+            short = &sha_hex[..16],
+        );
+    } else {
+        eprintln!("mote cp: {label} {bytes} bytes sha256={}", hex_encode(&sha));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1473,12 +1490,16 @@ fn cmd_join(args: &[String]) -> Result<ExitCode, CliErr> {
         }
     }
     let uri = uri.ok_or("usage: mote join <mote://pair?...> [--key <file>] [--name <label>]")?;
+    let custom_key = key_path.is_some();
     let kp = key_path.unwrap_or_else(|| {
+        let mote_ed = expand_tilde("~/.mote/id_ed25519");
         let ssh_ed = expand_tilde("~/.ssh/id_ed25519");
-        if Path::new(&ssh_ed).exists() {
+        if Path::new(&mote_ed).exists() {
+            mote_ed
+        } else if Path::new(&ssh_ed).exists() {
             ssh_ed
         } else {
-            expand_tilde("~/.mote/id_ed25519")
+            mote_ed
         }
     });
     let kh = kh_path
@@ -1489,13 +1510,158 @@ fn cmd_join(args: &[String]) -> Result<ExitCode, CliErr> {
         })
         .unwrap_or_else(|| expand_tilde("~/.ssh/known_hosts"));
     let res = run_pair_join(uri, Path::new(&kp), Some(Path::new(&kh)), &label)?;
-    println!("Paired with {}!", res.host);
-    println!("  client_key: {kp}");
-    println!("  known_hosts: {kh}");
+    let t = Theme::stdout();
+    let host_connect = if res.daemon_udp_port == 4242 {
+        res.host.clone()
+    } else {
+        format_host_port(&res.host, res.daemon_udp_port)
+    };
+    let connect_cmd = if custom_key {
+        format!("mote -i {kp} {host_connect}")
+    } else {
+        format!("mote {host_connect}")
+    };
     println!(
-        "  connect: mote -i {kp} {}:{}",
-        res.host, res.daemon_udp_port
+        "{g}✓{r} {b}Paired with {host}!{r}",
+        g = t.green(),
+        b = t.bold(),
+        r = t.reset(),
+        host = res.host,
     );
+    if io::stdout().is_terminal() {
+        println!("{}", render_key_identicon(&res.server_pub, t));
+    }
+    println!(
+        "  {d}Server:{r}      {}",
+        format_openssh_fingerprint_sha256(&res.server_pub),
+        d = t.dim(),
+        r = t.reset(),
+    );
+    println!("  {d}client_key:{r}  {kp}", d = t.dim(), r = t.reset());
+    println!("  {d}known_hosts:{r} {kh}", d = t.dim(), r = t.reset());
+    println!(
+        "  {d}connect:{r}     {c}{connect_cmd}{r}",
+        d = t.dim(),
+        c = t.cyan(),
+        r = t.reset(),
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cold]
+#[inline(never)]
+fn cmd_keygen(args: &[String]) -> Result<ExitCode, CliErr> {
+    let default_path = expand_tilde("~/.mote/id_ed25519");
+    let path = match args.first().map(String::as_str) {
+        Some(p) if !p.starts_with('-') => expand_tilde(p),
+        None => default_path,
+        _ => {
+            print_subcommand_help("keygen");
+            return Ok(ExitCode::from(2));
+        }
+    };
+    if let Some(parent) = Path::new(&path).parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            mote::v03_ops::create_dir_all_mode(parent, 0o700)
+                .map_err(|e| format!("create key dir: {e}"))?;
+        }
+    }
+    if io::stdout().is_terminal() {
+        animate_os_csprng_keygen();
+        let pk = generate_identity_file(&path)?;
+        print_keygen_card(&path, &pk, "mote");
+    } else {
+        let pk = generate_identity_file(&path)?;
+        println!("public={}", hex_encode(&pk));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cold]
+#[inline(never)]
+fn cmd_id(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut explicit: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-i" | "--key" => explicit = Some(expand_tilde(next_opt(args, &mut i)?)),
+            _ => {
+                print_subcommand_help("id");
+                return Ok(ExitCode::from(2));
+            }
+        }
+    }
+    let t = Theme::stdout();
+    if explicit.is_none()
+        && std::env::var("MOTE_GRANT")
+            .ok()
+            .is_some_and(|g| !g.trim().is_empty())
+    {
+        let tok = std::env::var("MOTE_GRANT").unwrap_or_default();
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let d = decode_ephemeral_grant(&tok, now_s)?;
+        let fp = format_openssh_fingerprint_sha256(&d.cert.subject_pub);
+        println!(
+            "{a}Active identity{r} {d}(MOTE_GRANT ephemeral RAM-only cert){r}",
+            a = t.accent(),
+            d = t.dim(),
+            r = t.reset(),
+        );
+        println!("{}", render_key_identicon(&d.cert.subject_pub, t));
+        println!("  {d}Fingerprint:{r} {c}{fp}{r}", d = t.dim(), c = t.cyan(), r = t.reset());
+        println!(
+            "  {d}Caps:{r}        {} (expires in {}s)",
+            format_caps_mask(d.cert.caps_mask),
+            d.cert.valid_before_s.saturating_sub(now_s),
+            d = t.dim(),
+            r = t.reset(),
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let source = match explicit {
+        Some(k) => k,
+        None => select_default_identity(false)?,
+    };
+    if source == "agent" {
+        let sock = std::env::var("SSH_AUTH_SOCK").map_err(|_| "SSH_AUTH_SOCK not set")?;
+        let ids = ssh_agent_list_identities(&sock)?;
+        let first = ids
+            .into_iter()
+            .next()
+            .ok_or("no Ed25519 or SK key in ssh-agent")?;
+        let (kind, pub_k) = match first {
+            AgentIdentity::Ed25519(pk) => ("ssh-agent (Ed25519)", pk),
+            AgentIdentity::SkEd25519(sk) => ("ssh-agent (FIDO2 SK-Ed25519)", sk.pub_key),
+        };
+        let fp = format_openssh_fingerprint_sha256(&pub_k);
+        println!("{a}Active identity{r} {d}({kind}){r}", a = t.accent(), d = t.dim(), r = t.reset());
+        println!("{}", render_key_identicon(&pub_k, t));
+        println!("  {d}Source:{r}      {sock}", d = t.dim(), r = t.reset());
+        println!("  {d}Fingerprint:{r} {c}{fp}{r}", d = t.dim(), c = t.cyan(), r = t.reset());
+        println!(
+            "  {d}Public key:{r}  {}",
+            format_openssh_ed25519_pub(&pub_k, "mote"),
+            d = t.dim(),
+            r = t.reset(),
+        );
+    } else {
+        let id = load_identity_any(&source)?;
+        let fp = format_openssh_fingerprint_sha256(&id.public);
+        println!("{a}Active identity{r}", a = t.accent(), r = t.reset());
+        println!("{}", render_key_identicon(&id.public, t));
+        println!("  {d}Path:{r}        {source}", d = t.dim(), r = t.reset());
+        println!("  {d}Fingerprint:{r} {c}{fp}{r}", d = t.dim(), c = t.cyan(), r = t.reset());
+        println!(
+            "  {d}Public key:{r}  {}",
+            format_openssh_ed25519_pub(&id.public, "mote"),
+            d = t.dim(),
+            r = t.reset(),
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1601,9 +1767,42 @@ fn cmd_grant(args: &[String]) -> Result<ExitCode, CliErr> {
 #[cold]
 #[inline(never)]
 fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
-    if args.is_empty() || args[0] == "bench" {
-        run_benchmark_report()?;
+    if args.is_empty() {
+        print_main_help();
         return Ok(ExitCode::SUCCESS);
+    }
+    match args[0].as_str() {
+        "-h" | "--help" => {
+            print_main_help();
+            return Ok(ExitCode::SUCCESS);
+        }
+        "help" => {
+            if let Some(sub) = args.get(1) {
+                if !print_subcommand_help(sub) {
+                    print_main_help();
+                }
+            } else {
+                print_main_help();
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        "-V" | "--version" | "version" => {
+            println!(
+                "mote {} (ML-KEM-768 + X25519 + Ed25519 + ChaCha20-Poly1305)",
+                env!("CARGO_PKG_VERSION")
+            );
+            return Ok(ExitCode::SUCCESS);
+        }
+        "bench" => {
+            run_benchmark_report()?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        sub if args.get(1).is_some_and(|a| a == "-h" || a == "--help") => {
+            if print_subcommand_help(sub) {
+                return Ok(ExitCode::SUCCESS);
+            }
+        }
+        _ => {}
     }
     match args[0].as_str() {
         "daemon" => cmd_daemon(&args[1..], false),
@@ -1618,6 +1817,8 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
         "forward" => cmd_forward(&args[1..]),
         "cert" => cmd_cert(&args[1..]),
         "audit" => cmd_audit(&args[1..]),
+        "id" | "whoami" => cmd_id(&args[1..]),
+        "keygen" => cmd_keygen(&args[1..]),
         "bench-v2" => {
             run_mote2_benchmark_report()?;
             Ok(ExitCode::SUCCESS)
@@ -1661,12 +1862,6 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
                 &[],
             )?;
             Ok(ExitCode::from(code))
-        }
-        "keygen" => {
-            let path = args.get(1).ok_or("usage: mote keygen <key_file>")?;
-            let pk = generate_identity_file(path)?;
-            println!("public={}", hex_encode(&pk));
-            Ok(ExitCode::SUCCESS)
         }
         "connect" => {
             if args.len() < 4 {
