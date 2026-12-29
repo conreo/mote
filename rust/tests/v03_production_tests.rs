@@ -51,12 +51,32 @@ fn unique_tmp_dir(tag: &str) -> PathBuf {
     p
 }
 
+fn next_test_port() -> u16 {
+    use std::sync::atomic::AtomicU16;
+    static CURSOR: AtomicU16 = AtomicU16::new(0);
+    let base = 24_000u16 + ((std::process::id() as u16) % 10_000);
+    let off = CURSOR.fetch_add(1, Ordering::Relaxed) % 20_000;
+    base.wrapping_add(off)
+}
+
 fn free_tcp_addr() -> SocketAddr {
+    for _ in 0..512 {
+        let port = next_test_port();
+        if let Ok(l) = TcpListener::bind(("127.0.0.1", port)) {
+            return l.local_addr().unwrap();
+        }
+    }
     let l = TcpListener::bind("127.0.0.1:0").expect("bind tcp 0");
     l.local_addr().unwrap()
 }
 
 fn free_udp_addr() -> SocketAddr {
+    for _ in 0..512 {
+        let port = next_test_port();
+        if let Ok(s) = UdpSocket::bind(("127.0.0.1", port)) {
+            return s.local_addr().unwrap();
+        }
+    }
     let s = UdpSocket::bind("127.0.0.1:0").expect("bind udp 0");
     s.local_addr().unwrap()
 }
