@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 use zeroize::Zeroizing;
 
-use crate::crypto::{IdentityKey, MAX_UDP_PACKET};
+use crate::crypto::IdentityKey;
 use crate::dict::DictCodec;
 use crate::mote2_crypto::{
     authorize_capability, ct_eq_16, ct_eq_32, decode_and_verify_client_hello2,
@@ -14,7 +14,7 @@ use crate::mote2_crypto::{
     fragment_handshake_msg, mlkem768_encaps_deterministic, AuditLog, CookieAuthority,
     HandshakeReassembler, Mote2CryptoError, MoteCert, SealV2Flags, SessionKeysV2,
     CAP_AGENT_STREAM, CAP_ALL_INTERACTIVE, CAP_BULK_CP, CAP_COLLAB_WRITE, CAP_EXEC, CAP_PORT_FWD,
-    CAP_PTY, CAP_READ_ONLY, HS2_MSG_SERVER_HELLO, PKT_V2_DATA, V2_DATA_HEADER_LEN,
+    CAP_PTY, CAP_READ_ONLY, HS2_MSG_SERVER_HELLO, MAX_TCP_PACKET, PKT_V2_DATA, V2_DATA_HEADER_LEN,
 };
 use crate::sync::StateSyncServer;
 use crate::varint::{decode_varint, encode_varint, CodecError};
@@ -38,12 +38,14 @@ pub const STREAM_STDERR: u8 = 2;
 
 pub const CHAN_KIND_TCP_FWD: u8 = 1;
 pub const CHAN_KIND_BULK_CP: u8 = 2;
+pub const CHAN_KIND_REV_FWD: u8 = 3;
 
 pub const OWNER_HUMAN: u8 = 0;
 pub const OWNER_AGENT: u8 = 1;
 pub const OWNER_SHARED: u8 = 2;
 
 pub const MAX_V2_EXT_DATA: usize = 1024;
+pub const MAX_TCP_EXT_DATA: usize = 16_000;
 pub const MAX_BLOB_STORE_ITEMS: usize = 64;
 pub const MAX_BLOB_SIZE: usize = 4_194_304;
 pub const MAX_BLOB_STORE_BYTES: usize = 16_777_216;
@@ -304,7 +306,7 @@ pub fn decode_mote2_frame(buf: &[u8]) -> Result<Mote2Frame, CodecError> {
             if stream > STREAM_STDERR {
                 return Err(CodecError::InvalidTag(tag));
             }
-            let data = read_len_bytes(buf, &mut pos, MAX_V2_EXT_DATA)?.to_vec();
+            let data = read_len_bytes(buf, &mut pos, MAX_TCP_EXT_DATA)?.to_vec();
             Mote2Frame::ExecData {
                 req_id,
                 stream,
@@ -319,7 +321,7 @@ pub fn decode_mote2_frame(buf: &[u8]) -> Result<Mote2Frame, CodecError> {
         V2_FRAME_CHAN_OPEN => {
             let chan_id = decode_varint(buf, &mut pos)?;
             let kind = read_u8(buf, &mut pos)?;
-            if kind != CHAN_KIND_TCP_FWD && kind != CHAN_KIND_BULK_CP {
+            if kind != CHAN_KIND_TCP_FWD && kind != CHAN_KIND_BULK_CP && kind != CHAN_KIND_REV_FWD {
                 return Err(CodecError::InvalidTag(kind));
             }
             let target_host = read_len_str(buf, &mut pos, 256)?;
@@ -339,7 +341,7 @@ pub fn decode_mote2_frame(buf: &[u8]) -> Result<Mote2Frame, CodecError> {
             let chan_id = decode_varint(buf, &mut pos)?;
             let offset = decode_varint(buf, &mut pos)?;
             let eof = read_bool_flag(buf, &mut pos, tag)?;
-            let data = read_len_bytes(buf, &mut pos, MAX_V2_EXT_DATA)?.to_vec();
+            let data = read_len_bytes(buf, &mut pos, MAX_TCP_EXT_DATA)?.to_vec();
             Mote2Frame::ChanData {
                 chan_id,
                 offset,
@@ -373,7 +375,7 @@ pub fn decode_mote2_frame(buf: &[u8]) -> Result<Mote2Frame, CodecError> {
             let hash = read_hash32(buf, &mut pos)?;
             let offset = decode_varint(buf, &mut pos)?;
             let eof = read_bool_flag(buf, &mut pos, tag)?;
-            let data = read_len_bytes(buf, &mut pos, MAX_V2_EXT_DATA)?.to_vec();
+            let data = read_len_bytes(buf, &mut pos, MAX_TCP_EXT_DATA)?.to_vec();
             Mote2Frame::BlobChunk {
                 hash,
                 offset,
@@ -482,7 +484,7 @@ impl BlobStore {
 // ============================================================================
 
 pub fn encode_tcp_frame(pkt: &[u8]) -> Result<Vec<u8>, Mote2CryptoError> {
-    if pkt.is_empty() || pkt.len() > MAX_UDP_PACKET {
+    if pkt.is_empty() || pkt.len() > MAX_TCP_PACKET {
         return Err(Mote2CryptoError::PacketTooLarge);
     }
     let mut out = Vec::with_capacity(2 + pkt.len());
@@ -512,7 +514,7 @@ impl TcpFrameBuffer {
         let mut pos = 0usize;
         while pos + 2 <= self.pending.len() {
             let flen = u16::from_be_bytes([self.pending[pos], self.pending[pos + 1]]) as usize;
-            if flen == 0 || flen > MAX_UDP_PACKET {
+            if flen == 0 || flen > MAX_TCP_PACKET {
                 self.pending.clear();
                 return Err(Mote2CryptoError::BadPacket);
             }
@@ -846,14 +848,14 @@ impl Mote2DaemonHub {
     }
 
     #[inline(never)]
-    /// Confirm a provisional handshake and extract its PQ `SessionKeysV2` for a live interactive PTY session.
-    pub fn take_confirmed_interactive(
+    /// Confirm a provisional handshake and extract PQ `SessionKeysV2` + requested session name.
+    pub fn take_confirmed_interactive_named(
         &mut self,
         cc_bytes: &[u8],
         peer_tag: u64,
         now_us: u64,
         now_s: u64,
-    ) -> Result<(SessionKeysV2, [u8; 32], [u8; 32]), Mote2CryptoError> {
+    ) -> Result<(SessionKeysV2, [u8; 32], [u8; 32], String), Mote2CryptoError> {
         self.expire_provisional(now_us, now_s);
         let (cid, mac) = decode_client_confirm2(cc_bytes)?;
         let pos = self
@@ -872,7 +874,20 @@ impl Mote2DaemonHub {
             self.seen_nonces.remove(0);
         }
         self.seen_nonces.push(p.client_nonce);
-        Ok((p.keys, p.client_pub, confirm_mac))
+        Ok((p.keys, p.client_pub, confirm_mac, p.session_name))
+    }
+
+    /// Confirm a provisional handshake and extract its PQ `SessionKeysV2` for a live interactive PTY session.
+    pub fn take_confirmed_interactive(
+        &mut self,
+        cc_bytes: &[u8],
+        peer_tag: u64,
+        now_us: u64,
+        now_s: u64,
+    ) -> Result<(SessionKeysV2, [u8; 32], [u8; 32]), Mote2CryptoError> {
+        let (k, pk, mac, _) =
+            self.take_confirmed_interactive_named(cc_bytes, peer_tag, now_us, now_s)?;
+        Ok((k, pk, mac))
     }
 
     pub fn on_client_confirm2(
@@ -955,6 +970,25 @@ impl Mote2DaemonHub {
         peer_tag: u64,
         now_us: u64,
     ) -> Result<(u64, Mote2Frame), Mote2CryptoError> {
+        self.on_data_packet_inner(pkt, peer_tag, now_us, false)
+    }
+
+    pub fn on_tcp_data_packet(
+        &mut self,
+        pkt: &[u8],
+        peer_tag: u64,
+        now_us: u64,
+    ) -> Result<(u64, Mote2Frame), Mote2CryptoError> {
+        self.on_data_packet_inner(pkt, peer_tag, now_us, true)
+    }
+
+    fn on_data_packet_inner(
+        &mut self,
+        pkt: &[u8],
+        peer_tag: u64,
+        now_us: u64,
+        is_tcp: bool,
+    ) -> Result<(u64, Mote2Frame), Mote2CryptoError> {
         if pkt.len() < V2_DATA_HEADER_LEN + 16 || pkt[0] != PKT_V2_DATA {
             return Err(Mote2CryptoError::BadPacket);
         }
@@ -964,12 +998,21 @@ impl Mote2DaemonHub {
             .iter()
             .position(|c| c.cid == cid)
             .ok_or(Mote2CryptoError::CidMismatch)?;
-        let (opened_epoch, opened_pkt_num, compressed) = self.clients[idx].keys.open_packet_into(
-            true,
-            pkt,
-            now_us,
-            &mut self.scratch_wire,
-        )?;
+        let (opened_epoch, opened_pkt_num, compressed) = if is_tcp {
+            self.clients[idx].keys.open_tcp_packet_into(
+                true,
+                pkt,
+                now_us,
+                &mut self.scratch_wire,
+            )?
+        } else {
+            self.clients[idx].keys.open_packet_into(
+                true,
+                pkt,
+                now_us,
+                &mut self.scratch_wire,
+            )?
+        };
         let is_newer = opened_epoch > self.clients[idx].highest_valid_epoch
             || (opened_epoch == self.clients[idx].highest_valid_epoch
                 && opened_pkt_num > self.clients[idx].highest_valid_pkt);
@@ -1046,10 +1089,12 @@ impl Mote2DaemonHub {
                 target_host,
                 target_port,
             } => {
-                let req_cap = if *kind == CHAN_KIND_TCP_FWD {
+                let req_cap = if *kind == CHAN_KIND_TCP_FWD || *kind == CHAN_KIND_REV_FWD {
                     CAP_PORT_FWD
-                } else {
+                } else if *kind == CHAN_KIND_BULK_CP {
                     CAP_BULK_CP
+                } else {
+                    return Err(Mote2CryptoError::BadPacket);
                 };
                 if let Err(e) = authorize_capability(caps, req_cap, "", "") {
                     self.audit.append(
@@ -1099,11 +1144,12 @@ impl Mote2DaemonHub {
                     );
                     return Err(Mote2CryptoError::CapabilityDenied);
                 };
-                let req_cap = if rec.kind == CHAN_KIND_TCP_FWD {
-                    CAP_PORT_FWD
-                } else {
-                    CAP_BULK_CP
-                };
+                let req_cap =
+                    if rec.kind == CHAN_KIND_TCP_FWD || rec.kind == CHAN_KIND_REV_FWD {
+                        CAP_PORT_FWD
+                    } else {
+                        CAP_BULK_CP
+                    };
                 if (caps & req_cap) == 0 {
                     return Err(Mote2CryptoError::CapabilityDenied);
                 }
@@ -1173,11 +1219,32 @@ impl Mote2DaemonHub {
         Ok((cid, frame))
     }
 
+    pub fn seal_tcp_to_client_into(
+        &mut self,
+        cid: u64,
+        frame: &Mote2Frame,
+        now_us: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Mote2CryptoError> {
+        self.seal_to_client_inner(cid, frame, now_us, true, out)
+    }
+
     pub fn seal_to_client_into(
         &mut self,
         cid: u64,
         frame: &Mote2Frame,
         now_us: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Mote2CryptoError> {
+        self.seal_to_client_inner(cid, frame, now_us, false, out)
+    }
+
+    fn seal_to_client_inner(
+        &mut self,
+        cid: u64,
+        frame: &Mote2Frame,
+        now_us: u64,
+        is_tcp: bool,
         out: &mut Vec<u8>,
     ) -> Result<(), Mote2CryptoError> {
         let idx = self
@@ -1198,15 +1265,19 @@ impl Mote2DaemonHub {
         } else {
             &self.scratch_raw
         };
-        self.clients[idx].keys.seal_packet_policy_into(
-            SealV2Flags {
-                is_server: true,
-                compressed,
-            },
-            wire,
-            now_us,
-            out,
-        )?;
+        let sf = SealV2Flags {
+            is_server: true,
+            compressed,
+        };
+        if is_tcp {
+            self.clients[idx]
+                .keys
+                .seal_tcp_packet_policy_into(sf, wire, now_us, out)?;
+        } else {
+            self.clients[idx]
+                .keys
+                .seal_packet_policy_into(sf, wire, now_us, out)?;
+        }
         Ok(())
     }
 

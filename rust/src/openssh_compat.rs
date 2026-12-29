@@ -159,6 +159,7 @@ fn b64_val(c: u8) -> Result<u32, OpenSshError> {
     }
 }
 
+#[inline(never)]
 pub fn base64_encode(src: &[u8]) -> String {
     let mut out = Vec::with_capacity(src.len().div_ceil(3) * 4);
     for chunk in src.chunks(3) {
@@ -183,6 +184,7 @@ pub fn base64_encode(src: &[u8]) -> String {
 }
 
 /// R22: Strict RFC 4648 Base64 decoder (rejects all whitespace & non-canonical padding; accepts `""`).
+#[inline(never)]
 pub fn base64_decode(text: &str) -> Result<Vec<u8>, OpenSshError> {
     let s = text.as_bytes();
     if s.is_empty() {
@@ -218,6 +220,7 @@ pub fn base64_decode(text: &str) -> Result<Vec<u8>, OpenSshError> {
     Ok(out)
 }
 
+#[inline(never)]
 fn read_ssh_string<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8], OpenSshError> {
     if *pos + 4 > buf.len() {
         return Err(OpenSshError::MalformedKey);
@@ -232,6 +235,7 @@ fn read_ssh_string<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8], OpenS
     Ok(slice)
 }
 
+#[inline(never)]
 fn push_ssh_string(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(data);
@@ -254,6 +258,7 @@ fn is_known_key_type(tok: &str) -> bool {
         || tok.starts_with("sk-ecdsa-")
 }
 
+#[inline(never)]
 fn split_horiz_quote_aware(line: &str) -> Result<Vec<&str>, OpenSshError> {
     let raw = line.as_bytes();
     let mut out = Vec::new();
@@ -719,12 +724,28 @@ fn known_host_field_matches(hosts_field: &str, candidate_lc: &str) -> bool {
     )
 }
 
-pub fn verify_known_hosts(
-    known_hosts_text: &str,
-    host: &str,
-    port: u16,
-    server_pub: &[u8; 32],
-) -> Result<(), OpenSshError> {
+fn parse_known_host_line(line: &str) -> Option<(bool, &str, [u8; 32])> {
+    let t = line.trim();
+    if t.is_empty() || t.starts_with('#') {
+        return None;
+    }
+    let toks = split_horiz_quote_aware(t).ok()?;
+    if toks.len() < 3 {
+        return None;
+    }
+    let (is_revoked, idx) = match toks[0] {
+        "@revoked" => (true, 1),
+        "@cert-authority" => return None,
+        _ => (false, 0),
+    };
+    if idx + 2 >= toks.len() {
+        return None;
+    }
+    let pinned = parse_openssh_ed25519_algo_b64(toks[idx + 1], toks[idx + 2]).ok()?;
+    Some((is_revoked, toks[idx], pinned))
+}
+
+fn known_host_targets(host: &str, port: u16) -> Result<(String, String), OpenSshError> {
     if host.is_empty() || port == 0 || host.bytes().any(|b| b <= 0x20 || b == 0x7F) {
         return Err(OpenSshError::BadTargetSpec);
     }
@@ -734,33 +755,25 @@ pub fn verify_known_hosts(
     } else {
         format!("[{host_lc}]:{port}")
     };
+    Ok((host_lc, port_target))
+}
+
+pub fn verify_known_hosts(
+    known_hosts_text: &str,
+    host: &str,
+    port: u16,
+    server_pub: &[u8; 32],
+) -> Result<(), OpenSshError> {
+    let (host_lc, port_target) = known_host_targets(host, port)?;
     let (mut port_revoked, mut port_matched, mut port_had_any) = (false, false, false);
     let (mut bare_revoked, mut bare_matched, mut bare_had_any) = (false, false, false);
 
     for line in known_hosts_text.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        let Ok(toks) = split_horiz_quote_aware(t) else {
-            continue;
-        };
-        if toks.len() < 3 {
-            continue;
-        }
-        let (is_revoked, idx) = match toks[0] {
-            "@revoked" => (true, 1),
-            "@cert-authority" => continue,
-            _ => (false, 0),
-        };
-        if idx + 2 >= toks.len() {
-            continue;
-        }
-        let Ok(pinned) = parse_openssh_ed25519_algo_b64(toks[idx + 1], toks[idx + 2]) else {
+        let Some((is_revoked, hosts_field, pinned)) = parse_known_host_line(line) else {
             continue;
         };
         let same = ct_eq_32(&pinned, server_pub);
-        if known_host_field_matches(toks[idx], &port_target) {
+        if known_host_field_matches(hosts_field, &port_target) {
             if is_revoked {
                 if same {
                     port_revoked = true;
@@ -772,7 +785,7 @@ pub fn verify_known_hosts(
                 }
             }
         }
-        if port != 22 && known_host_field_matches(toks[idx], &host_lc) {
+        if port != 22 && known_host_field_matches(hosts_field, &host_lc) {
             if is_revoked {
                 if same {
                     bare_revoked = true;
@@ -804,6 +817,55 @@ pub fn verify_known_hosts(
         };
     }
     Err(OpenSshError::UnknownHostKey)
+}
+
+/// Look up a unique non-revoked Ed25519 host key for `host:port` in `known_hosts`.
+/// Respects `[host]:port` precedence over bare `host`, rejects revoked keys, and fails
+/// closed if multiple distinct non-revoked keys are pinned for the same host.
+pub fn lookup_known_host_ed25519(
+    known_hosts_text: &str,
+    host: &str,
+    port: u16,
+) -> Result<Option<[u8; 32]>, OpenSshError> {
+    let (host_lc, port_target) = known_host_targets(host, port)?;
+    let mut port_keys: Vec<[u8; 32]> = Vec::new();
+    let mut bare_keys: Vec<[u8; 32]> = Vec::new();
+    let mut revoked: Vec<[u8; 32]> = Vec::new();
+
+    for line in known_hosts_text.lines() {
+        let Some((is_revoked, hosts_field, pinned)) = parse_known_host_line(line) else {
+            continue;
+        };
+        let m_port = known_host_field_matches(hosts_field, &port_target);
+        let m_bare = port != 22 && known_host_field_matches(hosts_field, &host_lc);
+        if is_revoked && (m_port || m_bare) {
+            revoked.push(pinned);
+        } else if m_port {
+            port_keys.push(pinned);
+        } else if m_bare {
+            bare_keys.push(pinned);
+        }
+    }
+
+    let cands = if !port_keys.is_empty() {
+        port_keys
+    } else {
+        bare_keys
+    };
+    let mut chosen: Option<[u8; 32]> = None;
+    for k in cands {
+        if revoked.iter().any(|r| ct_eq_32(r, &k)) {
+            return Err(OpenSshError::HostKeyRevoked);
+        }
+        if let Some(prev) = chosen {
+            if !ct_eq_32(&prev, &k) {
+                return Err(OpenSshError::HostKeyMismatch);
+            }
+        } else {
+            chosen = Some(k);
+        }
+    }
+    Ok(chosen)
 }
 
 // ============================================================================

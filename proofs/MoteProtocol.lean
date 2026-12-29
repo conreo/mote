@@ -494,6 +494,41 @@ theorem known_hosts_revocation_overrides_positive
   | inl h => simp [h]
   | inr h => simp [h]
 
+/-- Theorem 18 (Multi-Session Daemon CID Isolation):
+    Mutating session state routed to `cidA` NEVER alters any distinct session `cidB ≠ cidA`. -/
+def routeUpdate {α : Type} (table : Nat → α) (cidA : Nat) (next : α) : Nat → α :=
+  fun cid => if cid = cidA then next else table cid
+
+theorem daemon_cid_isolation {α : Type} (table : Nat → α) (cidA cidB : Nat) (next : α)
+    (hne : cidB ≠ cidA) :
+    routeUpdate table cidA next cidB = table cidB := by
+  unfold routeUpdate
+  simp [hne]
+
+/-- Theorem 19 (`mote cp` Digest Integrity):
+    Receipt verification succeeds if and only if local and remote SHA-256 digests are equal. -/
+def verifyCpReceipt (localDigest remoteDigest : Nat) : Bool :=
+  localDigest == remoteDigest
+
+theorem cp_digest_integrity (localDigest remoteDigest : Nat) :
+    verifyCpReceipt localDigest remoteDigest = true ↔ localDigest = remoteDigest := by
+  unfold verifyCpReceipt
+  exact beq_iff_eq
+
+/-- Theorem 20 (Per-IP Handshake Rate Limiter Bound):
+    Admitting a handshake attempt never exceeds `cap` and rejects all attempts at `count ≥ cap`. -/
+def rateStep (count cap : Nat) : (Bool × Nat) :=
+  if count < cap then (true, count + 1) else (false, count)
+
+theorem rate_limiter_never_exceeds_cap (count cap : Nat) (hle : count ≤ cap) :
+    (rateStep count cap).2 ≤ cap ∧ (count ≥ cap → (rateStep count cap).1 = false) := by
+  unfold rateStep
+  by_cases h : count < cap
+  · simp [h]
+    omega
+  · simp [h]
+    omega
+
 -- ============================================================================
 -- Axiom Audit (must list ONLY standard Lean kernel axioms, ZERO sorryAx!)
 -- ============================================================================
@@ -524,5 +559,8 @@ theorem known_hosts_revocation_overrides_positive
 #print axioms ch2_rejects_mismatched_server
 #print axioms channel_data_requires_open_and_cap
 #print axioms known_hosts_revocation_overrides_positive
+#print axioms daemon_cid_isolation
+#print axioms cp_digest_integrity
+#print axioms rate_limiter_never_exceeds_cap
 
 end MoteProtocol

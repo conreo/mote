@@ -38,6 +38,8 @@ pub const HS2_MSG_CLIENT_CONFIRM: u8 = 3;
 
 pub const V2_DATA_HEADER_LEN: usize = 22;
 pub const V2_MAX_WIRE_PAYLOAD: usize = MAX_UDP_PACKET - V2_DATA_HEADER_LEN - AEAD_TAG_LEN;
+pub const MAX_TCP_PACKET: usize = 16_384;
+pub const V2_MAX_TCP_PAYLOAD: usize = MAX_TCP_PACKET - V2_DATA_HEADER_LEN - AEAD_TAG_LEN;
 pub const V2_HANDSHAKE_FRAG_HDR: usize = 12;
 pub const V2_HANDSHAKE_MAX_CHUNK: usize = MAX_UDP_PACKET - V2_HANDSHAKE_FRAG_HDR;
 pub const V2_REKEY_PKT_THRESHOLD: u64 = 1_000_000;
@@ -837,14 +839,37 @@ impl SessionKeysV2 {
         Ok((ep, num, out))
     }
 
-    #[inline(never)]
+    pub fn seal_tcp_packet_policy_into(
+        &mut self,
+        sf: SealV2Flags,
+        payload: &[u8],
+        now_us: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(u32, u64), Mote2CryptoError> {
+        if self.needs_rekey(now_us) && !self.has_prev_rx && self.epoch < u32::MAX {
+            self.rekey_advance(sf.is_server, now_us)?;
+        }
+        self.seal_packet_with_limit_into(sf, payload, V2_MAX_TCP_PAYLOAD, out)
+    }
+
     pub fn seal_packet_into(
         &mut self,
         sf: SealV2Flags,
         payload: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(u32, u64), Mote2CryptoError> {
-        if payload.len() > V2_MAX_WIRE_PAYLOAD {
+        self.seal_packet_with_limit_into(sf, payload, V2_MAX_WIRE_PAYLOAD, out)
+    }
+
+    #[inline(never)]
+    fn seal_packet_with_limit_into(
+        &mut self,
+        sf: SealV2Flags,
+        payload: &[u8],
+        max_payload: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(u32, u64), Mote2CryptoError> {
+        if payload.len() > max_payload {
             return Err(Mote2CryptoError::PacketTooLarge);
         }
         if self.tx_pkt_num == u64::MAX {
@@ -892,10 +917,7 @@ impl SessionKeysV2 {
         Ok((ep, num, out))
     }
 
-    /// Zero-allocation packet authentication & decryption into `plain_out`.
-    /// Clears `plain_out` on error and updates anti-replay state ONLY after AEAD passes.
-    /// Returns `(epoch, pkt_num, compressed)`.
-    #[inline(never)]
+    /// Zero-allocation UDP packet authentication & decryption (`<= MAX_UDP_PACKET`).
     pub fn open_packet_into(
         &mut self,
         is_server: bool,
@@ -903,8 +925,31 @@ impl SessionKeysV2 {
         now_us: u64,
         plain_out: &mut Vec<u8>,
     ) -> Result<(u32, u64, bool), Mote2CryptoError> {
+        self.open_packet_with_limit_into(is_server, pkt, MAX_UDP_PACKET, now_us, plain_out)
+    }
+
+    /// Zero-allocation TCP packet authentication & decryption (`<= MAX_TCP_PACKET`).
+    pub fn open_tcp_packet_into(
+        &mut self,
+        is_server: bool,
+        pkt: &[u8],
+        now_us: u64,
+        plain_out: &mut Vec<u8>,
+    ) -> Result<(u32, u64, bool), Mote2CryptoError> {
+        self.open_packet_with_limit_into(is_server, pkt, MAX_TCP_PACKET, now_us, plain_out)
+    }
+
+    #[inline(never)]
+    fn open_packet_with_limit_into(
+        &mut self,
+        is_server: bool,
+        pkt: &[u8],
+        max_pkt_len: usize,
+        now_us: u64,
+        plain_out: &mut Vec<u8>,
+    ) -> Result<(u32, u64, bool), Mote2CryptoError> {
         if pkt.len() < V2_DATA_HEADER_LEN + AEAD_TAG_LEN
-            || pkt.len() > MAX_UDP_PACKET
+            || pkt.len() > max_pkt_len
             || pkt[0] != PKT_V2_DATA
         {
             return Err(Mote2CryptoError::BadPacket);

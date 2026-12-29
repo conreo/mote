@@ -1,4 +1,5 @@
 pub mod crypto;
+pub mod daemon;
 pub mod dict;
 pub mod frame;
 pub mod mote2_crypto;

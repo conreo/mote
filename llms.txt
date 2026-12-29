@@ -1,6 +1,6 @@
-# Mote (`v0.1.0-alpha.1`)
+# Mote (`v0.2.0-beta.1`)
 
-> Ultra-low-bandwidth, unified post-quantum (`ML-KEM-768 + X25519`), OpenSSH-compatible, roaming remote shell — formally verified in Lean 4 (4.35.0, 26 theorems), prototyped in Blood (0.0.26), and implemented in Rust (~844 KB stripped binary).
+> Ultra-low-bandwidth, unified post-quantum (`ML-KEM-768 + X25519`), OpenSSH-compatible, roaming remote shell with multi-session daemon, TCP fallback, `-L`/`-R` forwarding, and SHA-256 `mote cp` — formally verified in Lean 4 (4.35.0, 29 theorems) and implemented in Rust (898 KiB stripped binary).
 
 ## LLM & Agent Documentation
 - [LLMS.md](LLMS.md): Full machine-oriented technical reference, 39-row comparison matrix, exact benchmarks, CLI flags, and verification commands.
@@ -8,7 +8,7 @@
 - [docs/llm/architecture.md](docs/llm/architecture.md): 1:1 module map across Blood (`src/`), Rust (`rust/src/`), and Lean 4 (`proofs/MoteProtocol.lean`), build/test commands, and invariants checklist.
 - [SECURITY.md](SECURITY.md): Cryptographic suite, dropped OpenSSH legacy algorithms, and zeroization/constant-time guarantees.
 - [benchmarks/RESULTS.md](benchmarks/RESULTS.md): Live head-to-head wire & latency benchmark comparing Mote vs OpenSSH 10.2p1.
-- [proofs/MoteProtocol.lean](proofs/MoteProtocol.lean): 26 machine-checked Lean 4.35.0 theorems (zero `sorryAx`).
+- [proofs/MoteProtocol.lean](proofs/MoteProtocol.lean): 29 machine-checked Lean 4.35.0 theorems (zero `sorryAx`).
 
 ## Human Documentation
 - [README.md](README.md): Human-friendly overview, visual summary, comparison table, and 30-second Quick Start.

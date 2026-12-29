@@ -41,6 +41,7 @@ mod imp {
     }
 
     impl PtyProcess {
+        #[inline(never)]
         pub fn spawn(shell: &str, args: &[&str], rows: u16, cols: u16) -> io::Result<Self> {
             let mut master: RawFd = -1;
             let mut slave: RawFd = -1;
@@ -62,6 +63,16 @@ mod imp {
             } != 0
             {
                 return Err(io::Error::last_os_error());
+            }
+            unsafe {
+                let mf = libc::fcntl(master, libc::F_GETFD);
+                if mf >= 0 {
+                    libc::fcntl(master, libc::F_SETFD, mf | libc::FD_CLOEXEC);
+                }
+                let sf = libc::fcntl(slave, libc::F_GETFD);
+                if sf >= 0 {
+                    libc::fcntl(slave, libc::F_SETFD, sf | libc::FD_CLOEXEC);
+                }
             }
 
             let c_shell = CString::new(shell)
@@ -94,6 +105,12 @@ mod imp {
                     libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
                     #[cfg(target_os = "macos")]
                     libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
+                    if slave <= 2 {
+                        let sf = libc::fcntl(slave, libc::F_GETFD);
+                        if sf >= 0 {
+                            libc::fcntl(slave, libc::F_SETFD, sf & !libc::FD_CLOEXEC);
+                        }
+                    }
                     libc::dup2(slave, 0);
                     libc::dup2(slave, 1);
                     libc::dup2(slave, 2);
@@ -234,16 +251,35 @@ mod imp {
     }
 
     impl Drop for PtyProcess {
+        #[inline(never)]
         fn drop(&mut self) {
+            unsafe {
+                libc::close(self.master_fd);
+            }
             if self.reaped.is_none() {
                 unsafe {
                     libc::kill(-self.child_pid, libc::SIGHUP);
                     let mut st: libc::c_int = 0;
-                    let _ = libc::waitpid(self.child_pid, &mut st, libc::WNOHANG);
+                    for _ in 0..15 {
+                        let r = libc::waitpid(self.child_pid, &mut st, libc::WNOHANG);
+                        if r > 0
+                            || (r < 0
+                                && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD))
+                        {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    libc::kill(-self.child_pid, libc::SIGKILL);
+                    loop {
+                        let r = libc::waitpid(self.child_pid, &mut st, 0);
+                        if r >= 0
+                            || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+                        {
+                            break;
+                        }
+                    }
                 }
-            }
-            unsafe {
-                libc::close(self.master_fd);
             }
         }
     }
@@ -254,6 +290,7 @@ mod imp {
     }
 
     impl LocalTty {
+        #[inline(never)]
         pub fn enter_raw() -> io::Result<Self> {
             let mut orig: libc::termios = unsafe { core::mem::zeroed() };
             let is_tty = unsafe { libc::isatty(0) } == 1;
@@ -360,17 +397,22 @@ mod imp {
         }
     }
 
-    /// Creates a new key file exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW`) with mode `0600`.
-    pub fn write_secret_file_0600(path: &str, bytes: &[u8]) -> io::Result<()> {
+    /// Creates a new file exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW`) with mode `0600`.
+    pub fn create_exclusive_file_0600(path: &std::path::Path) -> io::Result<std::fs::File> {
         use std::fs::OpenOptions;
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = OpenOptions::new()
+        OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
+            .open(path)
+    }
+
+    /// Creates a new key file exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW`) with mode `0600`.
+    pub fn write_secret_file_0600(path: &str, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let mut f = create_exclusive_file_0600(std::path::Path::new(path))?;
         f.write_all(bytes)?;
         f.sync_all()
     }
@@ -411,7 +453,12 @@ mod imp {
         reaped: Option<PtyExit>,
     }
 
+    // SAFETY: Windows kernel HANDLE and HPCON descriptors are process-wide OS handles
+    // owned exclusively by `PtyProcess` and only accessed through `&mut self`.
+    unsafe impl Send for PtyProcess {}
+
     impl PtyProcess {
+        #[inline(never)]
         pub fn spawn(shell: &str, args: &[&str], rows: u16, cols: u16) -> io::Result<Self> {
             unsafe {
                 let mut in_read: HANDLE = core::ptr::null_mut();
@@ -620,9 +667,13 @@ mod imp {
     }
 
     impl Drop for PtyProcess {
+        #[inline(never)]
         fn drop(&mut self) {
             unsafe {
                 ClosePseudoConsole(self.hpc);
+                if self.reaped.is_none() {
+                    TerminateProcess(self.proc_handle, 1);
+                }
                 CloseHandle(self.in_write);
                 CloseHandle(self.out_read);
                 CloseHandle(self.proc_handle);
@@ -638,6 +689,7 @@ mod imp {
     }
 
     impl LocalTty {
+        #[inline(never)]
         pub fn enter_raw() -> io::Result<Self> {
             unsafe {
                 let in_h = GetStdHandle(STD_INPUT_HANDLE);
@@ -763,16 +815,23 @@ mod imp {
         std::thread::sleep(d);
     }
 
-    pub fn write_secret_file_0600(path: &str, bytes: &[u8]) -> io::Result<()> {
+    pub fn create_exclusive_file_0600(path: &std::path::Path) -> io::Result<std::fs::File> {
         use std::fs::OpenOptions;
+        OpenOptions::new().write(true).create_new(true).open(path)
+    }
+
+    pub fn write_secret_file_0600(path: &str, bytes: &[u8]) -> io::Result<()> {
         use std::io::Write;
-        let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let mut f = create_exclusive_file_0600(std::path::Path::new(path))?;
         f.write_all(bytes)?;
         f.sync_all()
     }
 }
 
-pub use imp::{read_stdin_nonblocking, write_secret_file_0600, LocalTty, PtyProcess};
+pub use imp::{
+    create_exclusive_file_0600, read_stdin_nonblocking, write_secret_file_0600, LocalTty,
+    PtyProcess,
+};
 #[cfg(unix)]
 pub use imp::poll_two;
 #[cfg(windows)]

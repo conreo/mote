@@ -384,7 +384,7 @@ fn mote2_blobs_tcp_framing_r21_bounds_and_mlkem_reject_bad_ek() {
     assert!(tb.push_and_drain(&stream[..3]).unwrap().is_empty());
     let got = tb.push_and_drain(&stream[3..]).unwrap();
     assert_eq!(got, vec![vec![1, 2, 3, 4], vec![9, 8, 7]]);
-    assert_eq!(tb.push_and_drain(&[0x05, 0x00, 0x00]), Err(Mote2CryptoError::BadPacket));
+    assert_eq!(tb.push_and_drain(&[0x40, 0x01, 0x00]), Err(Mote2CryptoError::BadPacket));
 
     // R21: AgentSync exit_code > u32::MAX rejected
     let mut bad_as = vec![V2_FRAME_AGENT_SYNC];

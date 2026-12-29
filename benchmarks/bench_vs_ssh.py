@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Head-to-head live wire benchmark: Mote (v0.1.0-alpha.1, Unified PQ) vs real OpenSSH (sshd/ssh).
+Head-to-head live wire benchmark: Mote (v0.2.0-beta.1, Unified PQ) vs real OpenSSH (sshd/ssh).
 
 Runs completely unprivileged on localhost using transparent TCP/UDP byte-counting
 proxies so every reported wire byte and wall-clock duration is E4 measured traffic.

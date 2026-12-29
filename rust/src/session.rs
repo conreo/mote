@@ -226,7 +226,7 @@ fn emit_active_transfer_chunks(tr: &ActiveTransfer, out_frames: &mut Vec<P1Item>
     tr.chunk_count as u64
 }
 
-#[inline]
+#[inline(never)]
 fn seal_already_prepared(
     keys: &mut SessionKeysV2,
     is_server: bool,
@@ -253,7 +253,7 @@ fn seal_already_prepared(
     Ok(pkt)
 }
 
-#[inline]
+#[inline(never)]
 fn try_seal_wire_packet(
     keys: &mut SessionKeysV2,
     is_server: bool,
@@ -539,18 +539,21 @@ impl Drop for ServerSession {
 }
 
 impl ServerSession {
-    pub fn from_v2(
+    #[inline(never)]
+    pub fn from_v2_with_sync(
         keys: SessionKeysV2,
+        mut sync: StateSyncServer,
         peer_tag: u64,
         peer_identity: [u8; 32],
         confirm_mac: [u8; 32],
-        rows: u64,
-        cols: u64,
         now_us: u64,
     ) -> Self {
+        // Force a full screen diff sync to the newly attached client
+        sync.acked_gen = 0;
+        sync.current_gen = sync.current_gen.max(1);
         Self {
             keys,
-            sync: StateSyncServer::new(rows, cols),
+            sync,
             peer_tag,
             peer_identity,
             confirm_mac,
@@ -584,9 +587,34 @@ impl ServerSession {
         }
     }
 
+    #[inline(never)]
+    pub fn from_v2(
+        keys: SessionKeysV2,
+        peer_tag: u64,
+        peer_identity: [u8; 32],
+        confirm_mac: [u8; 32],
+        rows: u64,
+        cols: u64,
+        now_us: u64,
+    ) -> Self {
+        Self::from_v2_with_sync(
+            keys,
+            StateSyncServer::new(rows, cols),
+            peer_tag,
+            peer_identity,
+            confirm_mac,
+            now_us,
+        )
+    }
+
     #[inline]
     pub const fn is_closed(&self) -> bool {
         matches!(self.lifecycle, Lifecycle::Closed { .. })
+    }
+
+    #[inline(never)]
+    pub fn take_sync(&mut self) -> StateSyncServer {
+        core::mem::replace(&mut self.sync, StateSyncServer::new(1, 1))
     }
 
     pub fn begin_close(&mut self, reason: u8, exit_code: u32, now_us: u64) {
@@ -696,6 +724,32 @@ impl ServerSession {
         }
     }
 
+    pub fn on_confirm_retransmit(&mut self, cid: u64, mac: &[u8; 32], now_us: u64) -> bool {
+        if cid == self.keys.cid && ct_eq_32(&self.confirm_mac, mac) {
+            self.need_ack_tx = true;
+            self.last_peer_activity_us = now_us;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn on_decrypted_payload(
+        &mut self,
+        pkt_epoch: u32,
+        pkt_num: u64,
+        wire_len: usize,
+        plain: &[u8],
+        peer_tag: u64,
+        now_us: u64,
+    ) -> Result<Vec<ServerEvent>, ProtocolError> {
+        if plain.len() > MAX_DECOMPRESSED_FRAME {
+            return Err(CodecError::LimitExceeded.into());
+        }
+        decode_frames_into(plain, &mut self.scratch.rx_frames)?;
+        self.process_rx_frames(pkt_epoch, pkt_num, wire_len, peer_tag, now_us)
+    }
+
     pub fn on_packet(
         &mut self,
         pkt: &[u8],
@@ -710,9 +764,7 @@ impl ServerSession {
             && pkt[11] == 1
         {
             let (cid, mac) = decode_client_confirm2(&pkt[V2_HANDSHAKE_FRAG_HDR..])?;
-            if cid == self.keys.cid && ct_eq_32(&self.confirm_mac, &mac) {
-                self.need_ack_tx = true;
-                self.last_peer_activity_us = now_us;
+            if self.on_confirm_retransmit(cid, &mac, now_us) {
                 return Ok(Vec::new());
             }
             return Err(Mote2CryptoError::InvalidConfirmation.into());
@@ -732,8 +784,19 @@ impl ServerSession {
             decode_frames_into(&self.scratch.rx_plain, &mut self.scratch.rx_frames)?;
         }
 
+        self.process_rx_frames(pkt_epoch, pkt_num, pkt.len(), peer_tag, now_us)
+    }
+
+    fn process_rx_frames(
+        &mut self,
+        pkt_epoch: u32,
+        pkt_num: u64,
+        wire_len: usize,
+        peer_tag: u64,
+        now_us: u64,
+    ) -> Result<Vec<ServerEvent>, ProtocolError> {
         self.stats.packets_rx += 1;
-        self.stats.wire_bytes_rx += pkt.len() as u64;
+        self.stats.wire_bytes_rx += wire_len as u64;
         self.last_rx_pkt_num = pkt_num;
         self.last_peer_activity_us = now_us;
 
@@ -997,25 +1060,28 @@ impl ServerSession {
                     let mut chunks = 0u64;
                     let mut cached_tr: Option<ActiveTransfer> = None;
 
-                    if self.scratch.tx_body.len() + 32 <= V2_MAX_WIRE_PAYLOAD {
-                        // Guaranteed to fit in one packet — zero intermediate compression!
-                        if !is_closing && self.pending_p2.is_empty() && self.pending_p3.is_empty() {
-                            self.scratch.tx_batch.clear();
-                            for f in self.pending_p0.drain(..) {
-                                encode_frame_with_scratch(
-                                    &f,
-                                    &mut self.scratch.tx_batch,
-                                    &mut self.scratch.tx_cand,
-                                );
-                            }
-                            self.scratch.tx_batch.push(FRAME_STATE_DIFF);
-                            encode_varint(
+                    let can_fast_seal =
+                        !is_closing && self.pending_p2.is_empty() && self.pending_p3.is_empty();
+                    let small_raw = self.scratch.tx_body.len() + 32 <= V2_MAX_WIRE_PAYLOAD;
+
+                    if can_fast_seal {
+                        self.scratch.tx_batch.clear();
+                        for f in &self.pending_p0 {
+                            encode_frame_with_scratch(
+                                f,
                                 &mut self.scratch.tx_batch,
-                                self.scratch.tx_body.len() as u64,
+                                &mut self.scratch.tx_cand,
                             );
-                            self.scratch
-                                .tx_batch
-                                .extend_from_slice(&self.scratch.tx_body);
+                        }
+                        self.scratch.tx_batch.push(FRAME_STATE_DIFF);
+                        encode_varint(
+                            &mut self.scratch.tx_batch,
+                            self.scratch.tx_body.len() as u64,
+                        );
+                        self.scratch
+                            .tx_batch
+                            .extend_from_slice(&self.scratch.tx_body);
+                        if small_raw {
                             if let Some(pkt) = try_seal_wire_packet(
                                 &mut self.keys,
                                 true,
@@ -1025,37 +1091,11 @@ impl ServerSession {
                                 &self.scratch.tx_batch,
                                 &mut self.scratch.tx_comp,
                             )? {
+                                self.pending_p0.clear();
                                 fast_sealed_pkt = Some(pkt);
                                 emitted = true;
                             }
-                        }
-                        if !emitted {
-                            let mut framed = Vec::with_capacity(self.scratch.tx_body.len() + 6);
-                            wrap_state_diff_frame(&self.scratch.tx_body, &mut framed);
-                            self.pending_p1.push(P1Item::PreEncoded(framed));
-                            emitted = true;
-                        }
-                    } else {
-                        // Body > V2_MAX_WIRE_PAYLOAD - 32: try single-pass combined compression first!
-                        let can_fast_seal =
-                            !is_closing && self.pending_p2.is_empty() && self.pending_p3.is_empty();
-                        if can_fast_seal {
-                            self.scratch.tx_batch.clear();
-                            for f in &self.pending_p0 {
-                                encode_frame_with_scratch(
-                                    f,
-                                    &mut self.scratch.tx_batch,
-                                    &mut self.scratch.tx_cand,
-                                );
-                            }
-                            self.scratch.tx_batch.push(FRAME_STATE_DIFF);
-                            encode_varint(
-                                &mut self.scratch.tx_batch,
-                                self.scratch.tx_body.len() as u64,
-                            );
-                            self.scratch
-                                .tx_batch
-                                .extend_from_slice(&self.scratch.tx_body);
+                        } else {
                             let was_comp = self
                                 .dict
                                 .compress_into(&self.scratch.tx_batch, &mut self.scratch.tx_comp);
@@ -1073,37 +1113,46 @@ impl ServerSession {
                                 emitted = true;
                             }
                         }
+                    }
 
-                        if !emitted {
-                            let was_comp = self
+                    if !emitted {
+                        let mut fit_single = small_raw;
+                        let mut was_comp = false;
+                        if !fit_single {
+                            was_comp = self
                                 .dict
                                 .compress_into(&self.scratch.tx_body, &mut self.scratch.tx_comp);
+                            let comp_len = if was_comp {
+                                self.scratch.tx_comp.len()
+                            } else {
+                                self.scratch.tx_body.len()
+                            };
+                            fit_single = comp_len + 32 <= V2_MAX_WIRE_PAYLOAD;
+                        }
+                        if fit_single {
+                            let mut framed = Vec::with_capacity(self.scratch.tx_body.len() + 6);
+                            wrap_state_diff_frame(&self.scratch.tx_body, &mut framed);
+                            self.pending_p1.push(P1Item::PreEncoded(framed));
+                            emitted = true;
+                        } else {
                             let comp_slice: &[u8] = if was_comp {
                                 &self.scratch.tx_comp
                             } else {
                                 &self.scratch.tx_body
                             };
-                            if comp_slice.len() + 32 <= V2_MAX_WIRE_PAYLOAD {
-                                let mut framed =
-                                    Vec::with_capacity(self.scratch.tx_body.len() + 6);
-                                wrap_state_diff_frame(&self.scratch.tx_body, &mut framed);
-                                self.pending_p1.push(P1Item::PreEncoded(framed));
+                            let chunk_count = comp_slice.len().div_ceil(STATE_CHUNK_SIZE);
+                            if chunk_count > 0 && chunk_count <= MAX_STATE_CHUNKS {
+                                let tr = ActiveTransfer {
+                                    transfer_id: self.next_transfer_id,
+                                    base_gen,
+                                    target_gen: diff_target,
+                                    compressed: was_comp,
+                                    payload: comp_slice.to_vec(),
+                                    chunk_count,
+                                };
+                                chunks = emit_active_transfer_chunks(&tr, &mut self.pending_p1);
+                                cached_tr = Some(tr);
                                 emitted = true;
-                            } else {
-                                let chunk_count = comp_slice.len().div_ceil(STATE_CHUNK_SIZE);
-                                if chunk_count > 0 && chunk_count <= MAX_STATE_CHUNKS {
-                                    let tr = ActiveTransfer {
-                                        transfer_id: self.next_transfer_id,
-                                        base_gen,
-                                        target_gen: diff_target,
-                                        compressed: was_comp,
-                                        payload: comp_slice.to_vec(),
-                                        chunk_count,
-                                    };
-                                    chunks = emit_active_transfer_chunks(&tr, &mut self.pending_p1);
-                                    cached_tr = Some(tr);
-                                    emitted = true;
-                                }
                             }
                         }
                     }
@@ -1219,6 +1268,7 @@ pub struct ClientSession {
 }
 
 impl ClientSession {
+    #[inline(never)]
     pub fn from_v2(
         keys: SessionKeysV2,
         server_identity: [u8; 32],
