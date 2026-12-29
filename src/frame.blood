@@ -1,0 +1,570 @@
+namespace next_ssh
+
+// Priority 0: Urgent control plane (always scheduled first, never blocked by stdout)
+pub const FRAME_ACK: u8 = 0x10u8
+pub const FRAME_INPUT: u8 = 0x11u8
+pub const FRAME_SIGNAL: u8 = 0x12u8
+pub const FRAME_RESIZE: u8 = 0x13u8
+pub const FRAME_PING: u8 = 0x14u8
+pub const FRAME_PONG: u8 = 0x15u8
+pub const FRAME_CLOSE: u8 = 0x17u8
+
+// Priority 1: Coalesced viewport state-sync (inline or MTU-fragmented authenticated chunks)
+pub const FRAME_STATE_DIFF: u8 = 0x20u8
+pub const FRAME_STATE_CHUNK: u8 = 0x21u8
+
+// Priority 2: Lazy on-demand scrollback paging
+pub const FRAME_SCROLLBACK_REQ: u8 = 0x30u8
+pub const FRAME_SCROLLBACK_RESP: u8 = 0x31u8
+
+// Priority 3: Bulk / file / forwarding channel
+pub const FRAME_BULK_CHUNK: u8 = 0x40u8
+
+pub const STATE_FLAG_ALT_SCREEN: u8 = 0x01u8
+pub const STATE_FLAG_FULL_SYNC: u8 = 0x02u8
+pub const STATE_FLAG_CURSOR_VISIBLE: u8 = 0x04u8
+pub const STATE_FLAG_ALLOW_PREDICT: u8 = 0x08u8
+pub const ALLOWED_STATE_FLAGS: u8 = STATE_FLAG_ALT_SCREEN | STATE_FLAG_FULL_SYNC | STATE_FLAG_CURSOR_VISIBLE | STATE_FLAG_ALLOW_PREDICT
+
+pub const ALLOWED_STYLE_FLAGS: u8 = 0x0Fu8
+pub const CHUNK_FLAG_COMPRESSED: u8 = 0x01u8
+pub const ALLOWED_CHUNK_FLAGS: u8 = CHUNK_FLAG_COMPRESSED
+
+pub const MIN_TERM_DIM: u64 = 1u64
+pub const MAX_TERM_ROWS: u64 = 512u64
+pub const MAX_TERM_COLS: u64 = 1024u64
+pub const MAX_STATE_CHUNKS: u64 = 512u64
+pub const MAX_CHUNK_DATA: u64 = 1024u64
+pub const MAX_INPUT_FRAME_BYTES: u64 = 1024u64
+pub const MAX_BULK_FRAME_BYTES: u64 = 960u64
+pub const MAX_SCROLLBACK_BATCH: u64 = 256u64
+
+pub const SIG_HUP: u8 = 1u8
+pub const SIG_INT: u8 = 2u8
+pub const SIG_QUIT: u8 = 3u8
+pub const SIG_TERM: u8 = 15u8
+pub const SIG_KILL: u8 = 9u8
+
+pub fn is_valid_signal_code(code: u8) -> bool {
+    code == SIG_HUP || code == SIG_INT || code == SIG_QUIT || code == SIG_KILL || code == SIG_TERM
+}
+
+pub const CLOSE_NORMAL: u8 = 0u8
+pub const CLOSE_IDLE_TIMEOUT: u8 = 1u8
+pub const CLOSE_PROTOCOL_ERROR: u8 = 2u8
+pub const CLOSE_PTY_EXIT: u8 = 3u8
+
+@derive(Copy, Eq, Show)
+pub struct RunStyle {
+    pub fg_raw: u32 = 0u32,
+    pub bg_raw: u32 = 0u32,
+    pub attrs: u16 = 0u16,
+    pub underline: u8 = 0u8,
+}
+
+@derive(Eq, Show)
+pub struct RunDiff {
+    pub start_col: u64,
+    pub end_col: u64,
+    pub style: RunStyle,
+    pub text: str,
+}
+
+@derive(Eq, Show)
+pub struct RowDiff {
+    pub row_idx: u64,
+    pub wrapped: bool,
+    pub runs: Vec<RunDiff>,
+}
+
+@derive(Eq, Show)
+pub struct StateDiff {
+    pub base_gen: u64,
+    pub target_gen: u64,
+    pub echo_input_seq: u64,
+    pub rows: u64,
+    pub cols: u64,
+    pub alt_screen: bool,
+    pub full_sync: bool,
+    pub cursor_visible: bool,
+    pub allow_predict: bool,
+    pub cursor_row: u64,
+    pub cursor_col: u64,
+    pub cursor_shape: u8,
+    pub scrollback_len: u64,
+    pub scroll_delta: i64,
+    pub dirty_rows: Vec<RowDiff>,
+}
+
+@derive(Eq, Show)
+pub struct StateChunk {
+    pub transfer_id: u64,
+    pub target_gen: u64,
+    pub chunk_idx: u16,
+    pub chunk_count: u16,
+    pub compressed: bool,
+    pub data: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub enum Frame {
+    Ack {
+        ack_pkt_num: u64,
+        ack_state_gen: u64,
+        ack_input_seq: u64,
+        ack_sig_seq: u64,
+        ack_resize_seq: u64,
+        rtt_echo_ts_us: u64,
+    },
+    Input {
+        input_seq: u64,
+        bytes: Vec<u8>,
+    },
+    Signal {
+        sig_seq: u64,
+        sig_code: u8,
+    },
+    Resize {
+        resize_seq: u64,
+        rows: u64,
+        cols: u64,
+    },
+    Ping {
+        ts_us: u64,
+    },
+    Pong {
+        ts_us: u64,
+    },
+    Close {
+        reason: u8,
+        exit_code: u32,
+        final_state_gen: u64,
+    },
+    StateDiff(StateDiff),
+    StateChunk(StateChunk),
+    ScrollbackReq {
+        req_id: u64,
+        start_line: u64,
+        count: u64,
+    },
+    ScrollbackResp {
+        req_id: u64,
+        start_line: u64,
+        total_scrollback: u64,
+        lines: Vec<str>,
+    },
+    BulkChunk {
+        channel_id: u64,
+        offset: u64,
+        data: Vec<u8>,
+    },
+}
+
+pub fn clamp_term_rows(r: u64) -> u64 {
+    if r < MIN_TERM_DIM { MIN_TERM_DIM } else if r > MAX_TERM_ROWS { MAX_TERM_ROWS } else { r }
+}
+
+pub fn clamp_term_cols(c: u64) -> u64 {
+    if c < MIN_TERM_DIM { MIN_TERM_DIM } else if c > MAX_TERM_COLS { MAX_TERM_COLS } else { c }
+}
+
+pub fn encode_state_diff_body(d: StateDiff, mut body: std.bytes.Bytes) {
+    encode_varint(mut body, d.base_gen)
+    encode_varint(mut body, d.target_gen)
+    encode_varint(mut body, d.echo_input_seq)
+    encode_varint(mut body, d.rows)
+    encode_varint(mut body, d.cols)
+    let flags: u8 = (if d.alt_screen { STATE_FLAG_ALT_SCREEN } else { 0u8 })
+        | (if d.full_sync { STATE_FLAG_FULL_SYNC } else { 0u8 })
+        | (if d.cursor_visible { STATE_FLAG_CURSOR_VISIBLE } else { 0u8 })
+        | (if d.allow_predict { STATE_FLAG_ALLOW_PREDICT } else { 0u8 })
+    body.push_byte(flags)
+    encode_varint(mut body, d.cursor_row)
+    encode_varint(mut body, d.cursor_col)
+    body.push_byte(d.cursor_shape)
+    encode_varint(mut body, d.scrollback_len)
+    encode_varint(mut body, zigzag_encode(d.scroll_delta))
+    encode_varint(mut body, d.dirty_rows.len())
+    for row in d.dirty_rows {
+        encode_varint(mut body, row.row_idx)
+        body.push_byte(if row.wrapped { 1u8 } else { 0u8 })
+        encode_varint(mut body, row.runs.len())
+        for run in row.runs {
+            encode_varint(mut body, run.start_col)
+            encode_varint(mut body, run.end_col)
+            let sflags: u8 = (if run.style.fg_raw != 0u32 { 1u8 } else { 0u8 })
+                | (if run.style.bg_raw != 0u32 { 2u8 } else { 0u8 })
+                | (if run.style.attrs != 0u16 { 4u8 } else { 0u8 })
+                | (if run.style.underline != 0u8 { 8u8 } else { 0u8 })
+            body.push_byte(sflags)
+            if run.style.fg_raw != 0u32 { body.push_u32_le(run.style.fg_raw) }
+            if run.style.bg_raw != 0u32 { body.push_u32_le(run.style.bg_raw) }
+            if run.style.attrs != 0u16 { body.push_u16_le(run.style.attrs) }
+            if run.style.underline != 0u8 { body.push_byte(run.style.underline) }
+            encode_varint(mut body, run.text.len())
+            body.push_str(run.text)
+        }
+    }
+}
+
+pub fn decode_state_diff_body(buf: [u8]) -> StateDiff fails { CodecError } {
+    let pos: u64 = 0u64
+    let base_gen = decode_varint(buf, mut pos)?
+    let target_gen = decode_varint(buf, mut pos)?
+    let echo_input_seq = decode_varint(buf, mut pos)?
+    let rows = decode_varint(buf, mut pos)?
+    let cols = decode_varint(buf, mut pos)?
+    if rows < MIN_TERM_DIM || rows > MAX_TERM_ROWS || cols < MIN_TERM_DIM || cols > MAX_TERM_COLS {
+        fail .InvalidGeometry
+    }
+    let flags = read_u8(buf, mut pos)?
+    if (flags & ~ALLOWED_STATE_FLAGS) != 0u8 {
+        fail .InvalidFlags(flags)
+    }
+    let full_sync = (flags & STATE_FLAG_FULL_SYNC) != 0u8
+    if target_gen == 0u64 || (!full_sync && base_gen >= target_gen) {
+        fail .InvalidGeometry
+    }
+    let cursor_row = decode_varint(buf, mut pos)?
+    let cursor_col = decode_varint(buf, mut pos)?
+    let cursor_shape = read_u8(buf, mut pos)?
+    if cursor_shape > 2u8 {
+        fail .InvalidFlags(cursor_shape)
+    }
+    if cursor_row >= rows || cursor_col > cols {
+        fail .InvalidGeometry
+    }
+    let scrollback_len = decode_varint(buf, mut pos)?
+    let scroll_delta = zigzag_decode(decode_varint(buf, mut pos)?)
+    if scroll_delta < 0i64 || scroll_delta.to_u64() > rows {
+        fail .InvalidGeometry
+    }
+    let num_rows = decode_varint(buf, mut pos)?
+    if num_rows > rows {
+        fail .LimitExceeded
+    }
+    let dirty_rows: Vec<RowDiff> = Vec.with_capacity(num_rows)
+    let prev_row_idx: u64 = 0u64
+    let has_prev_row = false
+    for _ in 0u64..num_rows {
+        let row_idx = decode_varint(buf, mut pos)?
+        if row_idx >= rows || (has_prev_row && row_idx <= prev_row_idx) {
+            fail .InvalidGeometry
+        }
+        prev_row_idx = row_idx
+        has_prev_row = true
+
+        let wrapped_b = read_u8(buf, mut pos)?
+        if wrapped_b > 1u8 {
+            fail .InvalidFlags(wrapped_b)
+        }
+        let wrapped = wrapped_b == 1u8
+        let num_runs = decode_varint(buf, mut pos)?
+        if num_runs > cols {
+            fail .LimitExceeded
+        }
+        let runs: Vec<RunDiff> = Vec.with_capacity(num_runs)
+        let prev_end_col: u64 = 0u64
+        for _ in 0u64..num_runs {
+            let start_col = decode_varint(buf, mut pos)?
+            let end_col = decode_varint(buf, mut pos)?
+            if start_col >= end_col || end_col > cols || start_col < prev_end_col {
+                fail .InvalidGeometry
+            }
+            prev_end_col = end_col
+            let sflags = read_u8(buf, mut pos)?
+            if (sflags & ~ALLOWED_STYLE_FLAGS) != 0u8 {
+                fail .InvalidFlags(sflags)
+            }
+            let fg_raw = if (sflags & 1u8) != 0u8 { read_u32_le(buf, mut pos)? } else { 0u32 }
+            let bg_raw = if (sflags & 2u8) != 0u8 { read_u32_le(buf, mut pos)? } else { 0u32 }
+            let attrs = if (sflags & 4u8) != 0u8 { read_u16_le(buf, mut pos)? } else { 0u16 }
+            if (attrs & ~vt.STYLE_ATTR_MASK) != 0u16 {
+                fail .InvalidFlags((attrs & 0xFFu16).to_u8())
+            }
+            let underline = if (sflags & 8u8) != 0u8 { read_u8(buf, mut pos)? } else { 0u8 }
+            if underline > 5u8 {
+                fail .InvalidFlags(underline)
+            }
+            let text = read_safe_cell_str(buf, mut pos, 4096u64)?
+            if text.is_empty() {
+                fail .InvalidGeometry
+            }
+            // R19: Verify text display width fits within declared `[start_col, end_col)`.
+            // Account for ZWJ sequences (a scalar immediately following U+200D joins the cluster).
+            let run_cols = end_col - start_col
+            let width_sum: u64 = 0u64
+            let after_zwj = false
+            for cp in text.chars() {
+                if cp == 0x200Du32 {
+                    after_zwj = true
+                } else {
+                    if !after_zwj {
+                        width_sum += ui.tokens.scalar_width(cp)
+                    }
+                    after_zwj = false
+                }
+            }
+            if width_sum == 0u64 || width_sum > run_cols {
+                fail .InvalidGeometry
+            }
+            runs.push(RunDiff {
+                start_col,
+                end_col,
+                style: RunStyle { fg_raw, bg_raw, attrs, underline },
+                text,
+            })
+        }
+        dirty_rows.push(RowDiff { row_idx, wrapped, runs: move runs })
+    }
+    if pos != buf.len() {
+        fail .TrailingBytes
+    }
+    StateDiff {
+        base_gen,
+        target_gen,
+        echo_input_seq,
+        rows,
+        cols,
+        alt_screen: (flags & STATE_FLAG_ALT_SCREEN) != 0u8,
+        full_sync,
+        cursor_visible: (flags & STATE_FLAG_CURSOR_VISIBLE) != 0u8,
+        allow_predict: (flags & STATE_FLAG_ALLOW_PREDICT) != 0u8,
+        cursor_row,
+        cursor_col,
+        cursor_shape,
+        scrollback_len,
+        scroll_delta,
+        dirty_rows: move dirty_rows,
+    }
+}
+
+pub fn encode_frame(f: Frame, mut out: std.bytes.Bytes) {
+    let body = std.bytes.Bytes.new()
+    let tag: u8 = match f {
+        .Ack { ack_pkt_num, ack_state_gen, ack_input_seq, ack_sig_seq, ack_resize_seq, rtt_echo_ts_us } => {
+            encode_varint(mut body, ack_pkt_num)
+            encode_varint(mut body, ack_state_gen)
+            encode_varint(mut body, ack_input_seq)
+            encode_varint(mut body, ack_sig_seq)
+            encode_varint(mut body, ack_resize_seq)
+            encode_varint(mut body, rtt_echo_ts_us)
+            FRAME_ACK
+        }
+        .Input { input_seq, bytes } => {
+            encode_varint(mut body, input_seq)
+            encode_varint(mut body, bytes.len())
+            body.push_bytes(bytes.view_of())
+            FRAME_INPUT
+        }
+        .Signal { sig_seq, sig_code } => {
+            encode_varint(mut body, sig_seq)
+            body.push_byte(sig_code)
+            FRAME_SIGNAL
+        }
+        .Resize { resize_seq, rows, cols } => {
+            encode_varint(mut body, resize_seq)
+            encode_varint(mut body, rows)
+            encode_varint(mut body, cols)
+            FRAME_RESIZE
+        }
+        .Ping { ts_us } => {
+            encode_varint(mut body, ts_us)
+            FRAME_PING
+        }
+        .Pong { ts_us } => {
+            encode_varint(mut body, ts_us)
+            FRAME_PONG
+        }
+        .Close { reason, exit_code, final_state_gen } => {
+            body.push_byte(reason)
+            encode_varint(mut body, exit_code.to_u64())
+            encode_varint(mut body, final_state_gen)
+            FRAME_CLOSE
+        }
+        .StateDiff(d) => {
+            encode_state_diff_body(d, mut body)
+            FRAME_STATE_DIFF
+        }
+        .StateChunk(ch) => {
+            encode_varint(mut body, ch.transfer_id)
+            encode_varint(mut body, ch.target_gen)
+            body.push_u16_le(ch.chunk_idx)
+            body.push_u16_le(ch.chunk_count)
+            body.push_byte(if ch.compressed { CHUNK_FLAG_COMPRESSED } else { 0u8 })
+            encode_varint(mut body, ch.data.len())
+            body.push_bytes(ch.data.view_of())
+            FRAME_STATE_CHUNK
+        }
+        .ScrollbackReq { req_id, start_line, count } => {
+            encode_varint(mut body, req_id)
+            encode_varint(mut body, start_line)
+            encode_varint(mut body, count)
+            FRAME_SCROLLBACK_REQ
+        }
+        .ScrollbackResp { req_id, start_line, total_scrollback, lines } => {
+            encode_varint(mut body, req_id)
+            encode_varint(mut body, start_line)
+            encode_varint(mut body, total_scrollback)
+            encode_varint(mut body, lines.len())
+            for line in lines {
+                encode_varint(mut body, line.len())
+                body.push_str(line)
+            }
+            FRAME_SCROLLBACK_RESP
+        }
+        .BulkChunk { channel_id, offset, data } => {
+            encode_varint(mut body, channel_id)
+            encode_varint(mut body, offset)
+            encode_varint(mut body, data.len())
+            body.push_bytes(data.view_of())
+            FRAME_BULK_CHUNK
+        }
+    }
+    out.push_byte(tag)
+    encode_varint(mut out, body.len())
+    out.push_bytes(body.view_of())
+}
+
+pub fn decode_frames(payload: [u8]) -> Vec<Frame> fails { CodecError } {
+    let out: Vec<Frame> = []
+    let pos: u64 = 0u64
+    while pos < payload.len() {
+        let tag = read_u8(payload, mut pos)?
+        let body_len = decode_varint(payload, mut pos)?
+        if body_len > MAX_DECOMPRESSED_FRAME || pos + body_len > payload.len() {
+            fail .UnexpectedEof
+        }
+        let body = payload[pos..pos + body_len]
+        pos += body_len
+        let bpos: u64 = 0u64
+        let frame: Frame = match tag {
+            0x10u8 => {
+                let ack_pkt_num = decode_varint(body, mut bpos)?
+                let ack_state_gen = decode_varint(body, mut bpos)?
+                let ack_input_seq = decode_varint(body, mut bpos)?
+                let ack_sig_seq = decode_varint(body, mut bpos)?
+                let ack_resize_seq = decode_varint(body, mut bpos)?
+                let rtt_echo_ts_us = decode_varint(body, mut bpos)?
+                if bpos != body.len() { fail .TrailingBytes }
+                Frame.Ack {
+                    ack_pkt_num,
+                    ack_state_gen,
+                    ack_input_seq,
+                    ack_sig_seq,
+                    ack_resize_seq,
+                    rtt_echo_ts_us,
+                }
+            }
+            0x11u8 => {
+                let input_seq = decode_varint(body, mut bpos)?
+                if input_seq == 0u64 { fail .InvalidGeometry }
+                let n = decode_varint(body, mut bpos)?
+                if n == 0u64 { fail .InvalidGeometry }
+                let bytes = read_bytes_vec(body, mut bpos, n, 1024u64)?
+                if bpos != body.len() { fail .TrailingBytes }
+                Frame.Input { input_seq, bytes: move bytes }
+            }
+            0x12u8 => {
+                let sig_seq = decode_varint(body, mut bpos)?
+                if sig_seq == 0u64 { fail .InvalidGeometry }
+                let sig_code = read_u8(body, mut bpos)?
+                if !is_valid_signal_code(sig_code) { fail .InvalidFlags(sig_code) }
+                if bpos != body.len() { fail .TrailingBytes }
+                Frame.Signal { sig_seq, sig_code }
+            }
+            0x13u8 => {
+                let resize_seq = decode_varint(body, mut bpos)?
+                if resize_seq == 0u64 { fail .InvalidGeometry }
+                let rows = decode_varint(body, mut bpos)?
+                let cols = decode_varint(body, mut bpos)?
+                if rows < MIN_TERM_DIM || rows > MAX_TERM_ROWS || cols < MIN_TERM_DIM || cols > MAX_TERM_COLS {
+                    fail .InvalidGeometry
+                }
+                if bpos != body.len() { fail .TrailingBytes }
+                Frame.Resize { resize_seq, rows, cols }
+            }
+            0x14u8 => {
+                let ts_us = decode_varint(body, mut bpos)?
+                if bpos != body.len() { fail .TrailingBytes }
+                Frame.Ping { ts_us }
+            }
+            0x15u8 => {
+                let ts_us = decode_varint(body, mut bpos)?
+                if bpos != body.len() { fail .TrailingBytes }
+                Frame.Pong { ts_us }
+            }
+            0x17u8 => {
+                let reason = read_u8(body, mut bpos)?
+                let exit_code_u64 = decode_varint(body, mut bpos)?
+                if exit_code_u64 > std.u32.MAX.to_u64() { fail .LimitExceeded }
+                let final_state_gen = decode_varint(body, mut bpos)?
+                if bpos != body.len() { fail .TrailingBytes }
+                Frame.Close { reason, exit_code: exit_code_u64.to_u32(), final_state_gen }
+            }
+            0x20u8 => {
+                let d = decode_state_diff_body(body)?
+                Frame.StateDiff(move d)
+            }
+            0x21u8 => {
+                let transfer_id = decode_varint(body, mut bpos)?
+                let target_gen = decode_varint(body, mut bpos)?
+                let chunk_idx = read_u16_le(body, mut bpos)?
+                let chunk_count = read_u16_le(body, mut bpos)?
+                let cflags = read_u8(body, mut bpos)?
+                if (cflags & ~ALLOWED_CHUNK_FLAGS) != 0u8 { fail .InvalidFlags(cflags) }
+                if transfer_id == 0u64
+                    || target_gen == 0u64
+                    || chunk_count == 0u16
+                    || chunk_count.to_u64() > MAX_STATE_CHUNKS
+                    || chunk_idx >= chunk_count
+                {
+                    fail .InvalidGeometry
+                }
+                let n = decode_varint(body, mut bpos)?
+                let data = read_bytes_vec(body, mut bpos, n, MAX_CHUNK_DATA)?
+                if bpos != body.len() { fail .TrailingBytes }
+                Frame.StateChunk(StateChunk {
+                    transfer_id,
+                    target_gen,
+                    chunk_idx,
+                    chunk_count,
+                    compressed: (cflags & CHUNK_FLAG_COMPRESSED) != 0u8,
+                    data: move data,
+                })
+            }
+            0x30u8 => {
+                let req_id = decode_varint(body, mut bpos)?
+                let start_line = decode_varint(body, mut bpos)?
+                let count = decode_varint(body, mut bpos)?
+                if count == 0u64 || count > MAX_SCROLLBACK_BATCH { fail .LimitExceeded }
+                if bpos != body.len() { fail .TrailingBytes }
+                Frame.ScrollbackReq { req_id, start_line, count }
+            }
+            0x31u8 => {
+                let req_id = decode_varint(body, mut bpos)?
+                let start_line = decode_varint(body, mut bpos)?
+                let total_scrollback = decode_varint(body, mut bpos)?
+                let num_lines = decode_varint(body, mut bpos)?
+                if num_lines > MAX_SCROLLBACK_BATCH { fail .LimitExceeded }
+                let lines: Vec<str> = Vec.with_capacity(num_lines)
+                for _ in 0u64..num_lines {
+                    lines.push(read_safe_cell_str(body, mut bpos, 4096u64)?)
+                }
+                if bpos != body.len() { fail .TrailingBytes }
+                Frame.ScrollbackResp { req_id, start_line, total_scrollback, lines: move lines }
+            }
+            0x40u8 => {
+                let channel_id = decode_varint(body, mut bpos)?
+                let offset = decode_varint(body, mut bpos)?
+                let n = decode_varint(body, mut bpos)?
+                let data = read_bytes_vec(body, mut bpos, n, 1024u64)?
+                if bpos != body.len() { fail .TrailingBytes }
+                Frame.BulkChunk { channel_id, offset, data: move data }
+            }
+            _ => fail .InvalidTag(tag),
+        }
+        out.push(move frame)
+    }
+    out
+}

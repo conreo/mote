@@ -1,0 +1,725 @@
+namespace next_ssh
+
+pub const PROTO_VERSION: u8 = 1u8
+pub const CIPHER_SUITE_CHACHA20_X25519_ED25519: u8 = 1u8
+
+pub const PKT_CLIENT_HELLO: u8 = 0x01u8
+pub const PKT_SERVER_HELLO: u8 = 0x02u8
+pub const PKT_DATA: u8 = 0x03u8
+pub const PKT_CLIENT_CONFIRM: u8 = 0x04u8
+
+pub const CLIENT_HELLO_LEN: u64 = 179u64
+pub const SERVER_HELLO_LEN: u64 = 155u64
+pub const CLIENT_CONFIRM_LEN: u64 = 42u64
+
+pub const FLAG_DIR_S2C: u8 = 0x01u8
+pub const FLAG_COMPRESSED: u8 = 0x02u8
+pub const ALLOWED_DATA_FLAGS: u8 = FLAG_DIR_S2C | FLAG_COMPRESSED
+
+pub const DATA_HEADER_LEN: u64 = 18u64
+pub const AEAD_TAG_LEN: u64 = 16u64
+pub const MAX_UDP_PACKET: u64 = 1200u64
+pub const MAX_WIRE_PAYLOAD: u64 = MAX_UDP_PACKET - DATA_HEADER_LEN - AEAD_TAG_LEN
+
+@derive(Copy, Eq, Show)
+pub enum CryptoError {
+    BadPacket,
+    UnsupportedVersion(u8),
+    UnsupportedSuite(u8),
+    InvalidSignature,
+    UnauthorizedPeer,
+    ServerIdentityMismatch,
+    InvalidConfirmation,
+    HandshakeReplay,
+    KeyExchangeFailed,
+    KeyDerivationFailed,
+    AuthFailed,
+    ReplayDetected,
+    NonceExhausted,
+    CidMismatch,
+    DirectionMismatch,
+    PacketTooLarge,
+    RandomFailed,
+}
+
+/// 64-slot anti-replay sliding window (RFC 6479 / WireGuard style).
+/// Rejects packet number 0, duplicate packet numbers, and packets older than `max_seen - 63`.
+@derive(Copy, Eq, Show)
+pub struct ReplayWindow {
+    pub max_seen: u64 = 0u64,
+    pub bitmap: u64 = 0u64,
+}
+
+pub fn ReplayWindow.new() -> ReplayWindow {
+    ReplayWindow { max_seen: 0u64, bitmap: 0u64 }
+}
+
+/// Pure check whether `pkt_num` would be accepted without mutating window state.
+pub fn ReplayWindow.would_accept(w: ReplayWindow, pkt_num: u64) -> bool {
+    if pkt_num == 0u64 {
+        return false
+    }
+    if pkt_num > w.max_seen {
+        return true
+    }
+    let delta = w.max_seen - pkt_num
+    if delta >= 64u64 {
+        return false
+    }
+    ((w.bitmap >> delta) & 1u64) == 0u64
+}
+
+/// Records an authenticated `pkt_num` in the sliding window, failing on replay or zero.
+pub fn ReplayWindow.accept(mut w: ReplayWindow, pkt_num: u64) fails { CryptoError } {
+    if pkt_num == 0u64 {
+        fail .ReplayDetected
+    }
+    if pkt_num > w.max_seen {
+        let shift = pkt_num - w.max_seen
+        if shift >= 64u64 {
+            w.bitmap = 1u64
+        } else {
+            w.bitmap = (w.bitmap << shift) | 1u64
+        }
+        w.max_seen = pkt_num
+        return
+    }
+    let delta = w.max_seen - pkt_num
+    if delta >= 64u64 {
+        fail .ReplayDetected
+    }
+    let mask = 1u64 << delta
+    if (w.bitmap & mask) != 0u64 {
+        fail .ReplayDetected
+    }
+    w.bitmap = w.bitmap | mask
+}
+
+/// Constant-time comparison of two 32-byte tags/keys.
+pub fn ct_eq_32(a: [u8; 32], b: [u8; 32]) -> bool {
+    let diff: u8 = 0u8
+    for i in 0u64..32u64 {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0u8
+}
+
+/// Linear identity key holding an Ed25519 private seed inside `std.crypto.Secret`.
+/// Cannot be implicitly copied; must be wiped with `IdentityKey.wipe(move k)`.
+pub linear struct IdentityKey {
+    priv seed: std.crypto.Secret<[u8; 32]>,
+    pub public: [u8; 32],
+}
+
+pub fn IdentityKey.from_seed(move seed: [u8; 32]) -> IdentityKey {
+    let sec = std.crypto.Secret.new(move seed)
+    let pub_key = std.crypto.Secret.ed25519_public(sec)
+    IdentityKey { seed: move sec, public: pub_key }
+}
+
+pub fn IdentityKey.generate() -> IdentityKey needs { std.sys.Random } fails { CryptoError } {
+    let sec = try {
+        std.crypto.Secret.ed25519_keygen()?
+    } catch {
+        std.os.Errno { .. } => fail .RandomFailed
+    }
+    let pub_key = std.crypto.Secret.ed25519_public(sec)
+    IdentityKey { seed: move sec, public: pub_key }
+}
+
+pub fn IdentityKey.sign(k: IdentityKey, message: [u8]) -> [u8; 64] {
+    std.crypto.Secret.ed25519_sign_bytes(k.seed, message)
+}
+
+pub fn IdentityKey.wipe(move k: IdentityKey) {
+    let IdentityKey { seed, .. } = move k
+    std.crypto.Secret.wipe(move seed)
+}
+
+@derive(Eq)
+pub struct ClientHello {
+    pub version: u8,
+    pub suite: u8,
+    pub ephem_pub: [u8; 32],
+    pub identity_pub: [u8; 32],
+    pub expected_server_pub: [u8; 32],
+    pub nonce: [u8; 16],
+    pub signature: [u8; 64],
+}
+
+@derive(Eq)
+pub struct ServerHello {
+    pub version: u8,
+    pub suite: u8,
+    pub cid: u64,
+    pub ephem_pub: [u8; 32],
+    pub identity_pub: [u8; 32],
+    pub nonce: [u8; 16],
+    pub signature: [u8; 64],
+}
+
+@derive(Copy, Eq)
+pub struct ClientConfirm {
+    pub version: u8,
+    pub cid: u64,
+    pub confirm_tag: [u8; 32],
+}
+
+/// Linear session cryptographic state. Non-copyable by construction so sender packet
+/// counters and directional traffic keys can never be duplicated or nonce-reused.
+pub linear struct SessionKeys {
+    pub cid: u64,
+    priv send_key: std.crypto.Secret<[u8; 32]>,
+    priv recv_key: std.crypto.Secret<[u8; 32]>,
+    priv confirm_tag: std.crypto.Secret<[u8; 32]>,
+    pub is_server: bool,
+    priv send_pkt_num: u64,
+    priv replay: ReplayWindow,
+}
+
+pub fn SessionKeys.wipe(move k: SessionKeys) {
+    let SessionKeys { send_key, recv_key, confirm_tag, .. } = move k
+    std.crypto.Secret.wipe(move send_key)
+    std.crypto.Secret.wipe(move recv_key)
+    std.crypto.Secret.wipe(move confirm_tag)
+}
+
+pub fn SessionKeys.last_send_pkt_num(k: SessionKeys) -> u64 {
+    k.send_pkt_num
+}
+
+pub fn SessionKeys.confirm_tag_bytes(k: SessionKeys) -> [u8; 32] {
+    let raw = std.crypto.Secret.expose_bytes(k.confirm_tag)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+pub fn SessionKeys.verify_confirm_tag(k: SessionKeys, peer_tag: [u8; 32]) -> bool {
+    let expected = k.confirm_tag_bytes()
+    ct_eq_32(expected, peer_tag)
+}
+
+priv fn slice_to_32(src: [u8], off: u64) -> [u8; 32] fails { CryptoError } {
+    if off + 32u64 > src.len() {
+        fail .BadPacket
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = src[off + i]
+    }
+    out
+}
+
+priv fn slice_to_16(src: [u8], off: u64) -> [u8; 16] fails { CryptoError } {
+    if off + 16u64 > src.len() {
+        fail .BadPacket
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = src[off + i]
+    }
+    out
+}
+
+priv fn slice_to_64(src: [u8], off: u64) -> [u8; 64] fails { CryptoError } {
+    if off + 64u64 > src.len() {
+        fail .BadPacket
+    }
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        out[i] = src[off + i]
+    }
+    out
+}
+
+/// Canonical ClientHello transcript binding version, suite, client ephemeral key,
+/// client identity key, intended server identity key, and client nonce.
+priv fn client_hello_transcript(
+    version: u8,
+    suite: u8,
+    ephem_pub: [u8; 32],
+    identity_pub: [u8; 32],
+    expected_server_pub: [u8; 32],
+    nonce: [u8; 16],
+) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("mote1-ch")
+    b.push_byte(version)
+    b.push_byte(suite)
+    b.push_bytes(ephem_pub)
+    b.push_bytes(identity_pub)
+    b.push_bytes(expected_server_pub)
+    b.push_bytes(nonce)
+    b
+}
+
+/// Canonical full-handshake transcript hash covering version, suite, CID, both identity keys,
+/// both ephemeral keys, and both nonces. Used for server signature, key derivation, and confirmation.
+pub fn compute_handshake_transcript_hash(
+    version: u8,
+    suite: u8,
+    cid: u64,
+    client_id_pub: [u8; 32],
+    server_id_pub: [u8; 32],
+    client_ephem_pub: [u8; 32],
+    server_ephem_pub: [u8; 32],
+    client_nonce: [u8; 16],
+    server_nonce: [u8; 16],
+) -> [u8; 32] {
+    let tr = std.bytes.Bytes.with_capacity(192u64)
+    tr.push_str("mote1-tr")
+    tr.push_byte(version)
+    tr.push_byte(suite)
+    tr.push_u64_le(cid)
+    tr.push_bytes(client_id_pub)
+    tr.push_bytes(server_id_pub)
+    tr.push_bytes(client_ephem_pub)
+    tr.push_bytes(server_ephem_pub)
+    tr.push_bytes(client_nonce)
+    tr.push_bytes(server_nonce)
+    std.crypto.hkdf_sha256_extract(std.bytes.of_str("mote1-th").view_of(), tr.view_of())
+}
+
+priv fn server_hello_sig_input(transcript_hash: [u8; 32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    b.push_str("mote1-sh")
+    b.push_bytes(transcript_hash)
+    b
+}
+
+pub fn build_client_hello(
+    client_id: IdentityKey,
+    expected_server_pub: [u8; 32],
+    ephem_sk: [u8; 32],
+    nonce: [u8; 16],
+) -> ClientHello {
+    let ephem_pub = std.crypto.x25519_public(ephem_sk)
+    let transcript = client_hello_transcript(
+        PROTO_VERSION,
+        CIPHER_SUITE_CHACHA20_X25519_ED25519,
+        ephem_pub,
+        client_id.public,
+        expected_server_pub,
+        nonce,
+    )
+    let sig = client_id.sign(transcript.view_of())
+    ClientHello {
+        version: PROTO_VERSION,
+        suite: CIPHER_SUITE_CHACHA20_X25519_ED25519,
+        ephem_pub,
+        identity_pub: client_id.public,
+        expected_server_pub,
+        nonce,
+        signature: sig,
+    }
+}
+
+pub fn encode_client_hello(ch: ClientHello, mut out: std.bytes.Bytes) {
+    out.push_byte(PKT_CLIENT_HELLO)
+    out.push_byte(ch.version)
+    out.push_byte(ch.suite)
+    out.push_bytes(ch.ephem_pub)
+    out.push_bytes(ch.identity_pub)
+    out.push_bytes(ch.expected_server_pub)
+    out.push_bytes(ch.nonce)
+    out.push_bytes(ch.signature)
+}
+
+pub fn decode_client_hello(
+    pkt: [u8],
+    server_identity_pub: [u8; 32],
+    authorized_clients: [[u8; 32]],
+) -> ClientHello fails { CryptoError } {
+    if pkt.len() != CLIENT_HELLO_LEN || pkt[0u64] != PKT_CLIENT_HELLO {
+        fail .BadPacket
+    }
+    let ver = pkt[1u64]
+    if ver != PROTO_VERSION {
+        fail .UnsupportedVersion(ver)
+    }
+    let suite = pkt[2u64]
+    if suite != CIPHER_SUITE_CHACHA20_X25519_ED25519 {
+        fail .UnsupportedSuite(suite)
+    }
+    let ephem_pub = slice_to_32(pkt, 3u64)?
+    let identity_pub = slice_to_32(pkt, 35u64)?
+    let expected_server_pub = slice_to_32(pkt, 67u64)?
+    let nonce = slice_to_16(pkt, 99u64)?
+    let signature = slice_to_64(pkt, 115u64)?
+
+    // Fail-closed: client must target this server's exact identity and be explicitly authorized.
+    if !ct_eq_32(expected_server_pub, server_identity_pub) {
+        fail .ServerIdentityMismatch
+    }
+    let allowed = for k in authorized_clients {
+        if ct_eq_32(k, identity_pub) { break true }
+    } else {
+        false
+    }
+    if !allowed {
+        fail .UnauthorizedPeer
+    }
+    let transcript = client_hello_transcript(
+        ver,
+        suite,
+        ephem_pub,
+        identity_pub,
+        expected_server_pub,
+        nonce,
+    )
+    let check = std.crypto.ed25519_verify_bytes(identity_pub, transcript.view_of(), signature)
+    if !(check is .Valid) {
+        fail .InvalidSignature
+    }
+    ClientHello {
+        version: ver,
+        suite,
+        ephem_pub,
+        identity_pub,
+        expected_server_pub,
+        nonce,
+        signature,
+    }
+}
+
+pub fn build_server_hello(
+    server_id: IdentityKey,
+    cid: u64,
+    client_hello: ClientHello,
+    server_ephem_sk: [u8; 32],
+    server_nonce: [u8; 16],
+) -> ServerHello {
+    let ephem_pub = std.crypto.x25519_public(server_ephem_sk)
+    let th = compute_handshake_transcript_hash(
+        PROTO_VERSION,
+        CIPHER_SUITE_CHACHA20_X25519_ED25519,
+        cid,
+        client_hello.identity_pub,
+        server_id.public,
+        client_hello.ephem_pub,
+        ephem_pub,
+        client_hello.nonce,
+        server_nonce,
+    )
+    let sig_in = server_hello_sig_input(th)
+    let sig = server_id.sign(sig_in.view_of())
+    ServerHello {
+        version: PROTO_VERSION,
+        suite: CIPHER_SUITE_CHACHA20_X25519_ED25519,
+        cid,
+        ephem_pub,
+        identity_pub: server_id.public,
+        nonce: server_nonce,
+        signature: sig,
+    }
+}
+
+pub fn encode_server_hello(sh: ServerHello, mut out: std.bytes.Bytes) {
+    out.push_byte(PKT_SERVER_HELLO)
+    out.push_byte(sh.version)
+    out.push_byte(sh.suite)
+    out.push_u64_le(sh.cid)
+    out.push_bytes(sh.ephem_pub)
+    out.push_bytes(sh.identity_pub)
+    out.push_bytes(sh.nonce)
+    out.push_bytes(sh.signature)
+}
+
+pub fn decode_server_hello(
+    pkt: [u8],
+    client_hello: ClientHello,
+    expected_server_pub: [u8; 32],
+) -> ServerHello fails { CryptoError } {
+    if pkt.len() != SERVER_HELLO_LEN || pkt[0u64] != PKT_SERVER_HELLO {
+        fail .BadPacket
+    }
+    let ver = pkt[1u64]
+    if ver != PROTO_VERSION {
+        fail .UnsupportedVersion(ver)
+    }
+    let suite = pkt[2u64]
+    if suite != CIPHER_SUITE_CHACHA20_X25519_ED25519 {
+        fail .UnsupportedSuite(suite)
+    }
+    let pos: u64 = 3u64
+    let cid = try {
+        read_u64_le(pkt, mut pos)?
+    } catch {
+        CodecError.UnexpectedEof => fail .BadPacket
+        _ => fail .BadPacket
+    }
+    let ephem_pub = slice_to_32(pkt, 11u64)?
+    let identity_pub = slice_to_32(pkt, 43u64)?
+    let nonce = slice_to_16(pkt, 75u64)?
+    let signature = slice_to_64(pkt, 91u64)?
+
+    // Fail-closed: server identity must match the pinned host key.
+    if !ct_eq_32(identity_pub, expected_server_pub) {
+        fail .ServerIdentityMismatch
+    }
+    let th = compute_handshake_transcript_hash(
+        ver,
+        suite,
+        cid,
+        client_hello.identity_pub,
+        identity_pub,
+        client_hello.ephem_pub,
+        ephem_pub,
+        client_hello.nonce,
+        nonce,
+    )
+    let sig_in = server_hello_sig_input(th)
+    let check = std.crypto.ed25519_verify_bytes(identity_pub, sig_in.view_of(), signature)
+    if !(check is .Valid) {
+        fail .InvalidSignature
+    }
+    ServerHello { version: ver, suite, cid, ephem_pub, identity_pub, nonce, signature }
+}
+
+pub fn encode_client_confirm(cc: ClientConfirm, mut out: std.bytes.Bytes) {
+    out.push_byte(PKT_CLIENT_CONFIRM)
+    out.push_byte(cc.version)
+    out.push_u64_le(cc.cid)
+    out.push_bytes(cc.confirm_tag)
+}
+
+pub fn decode_client_confirm(pkt: [u8]) -> ClientConfirm fails { CryptoError } {
+    if pkt.len() != CLIENT_CONFIRM_LEN || pkt[0u64] != PKT_CLIENT_CONFIRM {
+        fail .BadPacket
+    }
+    let ver = pkt[1u64]
+    if ver != PROTO_VERSION {
+        fail .UnsupportedVersion(ver)
+    }
+    let pos: u64 = 2u64
+    let cid = try {
+        read_u64_le(pkt, mut pos)?
+    } catch {
+        CodecError.UnexpectedEof => fail .BadPacket
+        _ => fail .BadPacket
+    }
+    let confirm_tag = slice_to_32(pkt, 10u64)?
+    ClientConfirm { version: ver, cid, confirm_tag }
+}
+
+/// Derives linear, zeroizable session keys + client confirmation tag bound to the full
+/// canonical handshake transcript hash. Intermediate shared secret and PRK are wiped immediately.
+pub fn derive_session_keys(
+    cid: u64,
+    move my_ephem_sk: [u8; 32],
+    peer_ephem_pub: [u8; 32],
+    transcript_hash: [u8; 32],
+    is_server: bool,
+) -> SessionKeys fails { CryptoError } {
+    let ephem_sec = std.crypto.Secret.new(move my_ephem_sk)
+    defer std.crypto.Secret.wipe(move ephem_sec)
+
+    let sk_arr: [u8; 32] = [0u8; 32]
+    let sk_raw = std.crypto.Secret.expose_bytes(ephem_sec)
+    for i in 0u64..32u64 { sk_arr[i] = sk_raw[i] }
+    let shared_buf: [u8; 32] = [0u8; 32]
+    let kex_r: Result<(), CryptoError> = try {
+        try {
+            std.crypto.x25519_shared_into(sk_arr, peer_ephem_pub, mut shared_buf)?
+        } catch {
+            std.crypto.X25519Error.LowOrderPoint => fail .KeyExchangeFailed
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    let sk_wipe = std.crypto.Secret.new(move sk_arr)
+    std.crypto.Secret.wipe(move sk_wipe)
+    if kex_r is .Err(e) {
+        fail e
+    }
+    let shared_sec = std.crypto.Secret.new(move shared_buf)
+    defer std.crypto.Secret.wipe(move shared_sec)
+
+    let prk_raw = std.crypto.hkdf_sha256_extract(transcript_hash, std.crypto.Secret.expose_bytes(shared_sec))
+    let prk_sec = std.crypto.Secret.new(move prk_raw)
+    defer std.crypto.Secret.wipe(move prk_sec)
+
+    let info_c2s = std.bytes.Bytes.with_capacity(48u64)
+    info_c2s.push_str("mote1-c2s")
+    info_c2s.push_bytes(transcript_hash)
+
+    let info_s2c = std.bytes.Bytes.with_capacity(48u64)
+    info_s2c.push_str("mote1-s2c")
+    info_s2c.push_bytes(transcript_hash)
+
+    let info_cfm = std.bytes.Bytes.with_capacity(48u64)
+    info_cfm.push_str("mote1-confirm")
+    info_cfm.push_bytes(transcript_hash)
+
+    let c2s_buf: [u8; 32] = [0u8; 32]
+    let s2c_buf: [u8; 32] = [0u8; 32]
+    let cfm_buf: [u8; 32] = [0u8; 32]
+    let prk_bytes = std.crypto.Secret.expose_bytes(prk_sec)
+    try {
+        std.crypto.hkdf_sha256_expand_into(prk_bytes, info_c2s.view_of(), mut c2s_buf)?
+        std.crypto.hkdf_sha256_expand_into(prk_bytes, info_s2c.view_of(), mut s2c_buf)?
+        std.crypto.hkdf_sha256_expand_into(prk_bytes, info_cfm.view_of(), mut cfm_buf)?
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => fail .KeyDerivationFailed
+    }
+
+    let c2s_sec = std.crypto.Secret.new(move c2s_buf)
+    let s2c_sec = std.crypto.Secret.new(move s2c_buf)
+    let cfm_sec = std.crypto.Secret.new(move cfm_buf)
+    if is_server {
+        SessionKeys {
+            cid,
+            send_key: move s2c_sec,
+            recv_key: move c2s_sec,
+            confirm_tag: move cfm_sec,
+            is_server: true,
+            send_pkt_num: 0u64,
+            replay: ReplayWindow.new(),
+        }
+    } else {
+        SessionKeys {
+            cid,
+            send_key: move c2s_sec,
+            recv_key: move s2c_sec,
+            confirm_tag: move cfm_sec,
+            is_server: false,
+            send_pkt_num: 0u64,
+            replay: ReplayWindow.new(),
+        }
+    }
+}
+
+priv fn make_aead_nonce(dir_byte: u8, pkt_num: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0u8; 12]
+    n[0u64] = dir_byte
+    for i in 0u64..8u64 {
+        n[4u64 + i] = ((pkt_num >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    n
+}
+
+@derive(Eq, Show)
+pub struct OpenedPacket {
+    pub cid: u64,
+    pub pkt_num: u64,
+    pub compressed: bool,
+    pub payload: Vec<u8>,
+}
+
+/// Seals a plaintext payload into an authenticated MOTE/1 data packet strictly <= 1200 bytes.
+/// Returns the assigned monotonic `pkt_num`.
+pub fn SessionKeys.seal_packet(
+    mut k: SessionKeys,
+    compressed: bool,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { CryptoError } {
+    if payload.len() > MAX_WIRE_PAYLOAD {
+        fail .PacketTooLarge
+    }
+    if k.send_pkt_num == std.u64.MAX {
+        fail .NonceExhausted
+    }
+    k.send_pkt_num += 1u64
+    let pkt_num = k.send_pkt_num
+    let dir_byte: u8 = if k.is_server { FLAG_DIR_S2C } else { 0u8 }
+    let flags: u8 = dir_byte | (if compressed { FLAG_COMPRESSED } else { 0u8 })
+
+    let hdr = std.bytes.Bytes.with_capacity(DATA_HEADER_LEN)
+    hdr.push_byte(PKT_DATA)
+    hdr.push_byte(flags)
+    hdr.push_u64_le(k.cid)
+    hdr.push_u64_le(pkt_num)
+
+    let nonce = make_aead_nonce(dir_byte, pkt_num)
+    let key_raw = std.crypto.Secret.expose_bytes(k.send_key)
+    let key_arr: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { key_arr[i] = key_raw[i] }
+
+    out.push_bytes(hdr.view_of())
+    let seal_r: Result<(), CryptoError> = try {
+        try {
+            std.crypto.chacha20_poly1305_seal(key_arr, nonce, hdr.view_of(), payload, mut out)?
+        } catch {
+            std.crypto.AeadSealError.InputTooLong => fail .PacketTooLarge
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    let key_wipe = std.crypto.Secret.new(move key_arr)
+    std.crypto.Secret.wipe(move key_wipe)
+    match seal_r {
+        .Ok(()) => pkt_num,
+        .Err(e) => fail e,
+    }
+}
+
+/// Verifies AEAD authentication and anti-replay window, then decrypts a data packet.
+/// Rejects reserved flag bits. Anti-replay window mutates ONLY AFTER AEAD succeeds.
+pub fn SessionKeys.open_packet(mut k: SessionKeys, pkt: [u8]) -> OpenedPacket fails { CryptoError } {
+    if pkt.len() < DATA_HEADER_LEN + AEAD_TAG_LEN || pkt.len() > MAX_UDP_PACKET || pkt[0u64] != PKT_DATA {
+        fail .BadPacket
+    }
+    let flags = pkt[1u64]
+    if (flags & ~ALLOWED_DATA_FLAGS) != 0u8 {
+        fail .BadPacket
+    }
+    let pkt_is_s2c = (flags & FLAG_DIR_S2C) != 0u8
+    if k.is_server && pkt_is_s2c {
+        fail .DirectionMismatch
+    }
+    if !k.is_server && !pkt_is_s2c {
+        fail .DirectionMismatch
+    }
+    let pos: u64 = 2u64
+    let cid = try {
+        read_u64_le(pkt, mut pos)?
+    } catch {
+        CodecError.UnexpectedEof => fail .BadPacket
+        _ => fail .BadPacket
+    }
+    if cid != k.cid {
+        fail .CidMismatch
+    }
+    let pkt_num = try {
+        read_u64_le(pkt, mut pos)?
+    } catch {
+        CodecError.UnexpectedEof => fail .BadPacket
+        _ => fail .BadPacket
+    }
+    if !k.replay.would_accept(pkt_num) {
+        fail .ReplayDetected
+    }
+    let dir_byte: u8 = if pkt_is_s2c { FLAG_DIR_S2C } else { 0u8 }
+    let nonce = make_aead_nonce(dir_byte, pkt_num)
+    let aad = pkt[0u64..DATA_HEADER_LEN]
+    let sealed = pkt[DATA_HEADER_LEN..pkt.len()]
+    let plain = std.bytes.Bytes.with_capacity(sealed.len() - AEAD_TAG_LEN)
+
+    let key_raw = std.crypto.Secret.expose_bytes(k.recv_key)
+    let key_arr: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { key_arr[i] = key_raw[i] }
+
+    let open_r: Result<(), CryptoError> = try {
+        try {
+            std.crypto.chacha20_poly1305_open(key_arr, nonce, aad, sealed, mut plain)?
+        } catch {
+            std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => fail .AuthFailed
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    let key_wipe = std.crypto.Secret.new(move key_arr)
+    std.crypto.Secret.wipe(move key_wipe)
+    if open_r is .Err(e) {
+        fail e
+    }
+    k.replay.accept(pkt_num)?
+    let compressed = (flags & FLAG_COMPRESSED) != 0u8
+    OpenedPacket {
+        cid,
+        pkt_num,
+        compressed,
+        payload: std.bytes.Bytes.into_vec(move plain),
+    }
+}

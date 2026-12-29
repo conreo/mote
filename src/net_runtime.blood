@@ -1,0 +1,887 @@
+namespace next_ssh
+
+priv const MAX_RX_PER_TICK: u64 = 32u64
+priv const HANDSHAKE_TIMEOUT_US: u64 = 10_000_000u64
+priv const MAX_UNSENT_UDP: u64 = 128u64
+priv const MAX_VT_REPLIES: u64 = 32u64
+
+priv fn random_bytes_32() -> [u8; 32] needs { std.sys.Random } fails { CryptoError } {
+    let v = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        std.os.Errno { .. } => fail .RandomFailed
+    }
+    if v.len() < 32u64 {
+        let w = std.crypto.Secret.new(move v)
+        std.crypto.Secret.wipe(move w)
+        fail .RandomFailed
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = v[i] }
+    let w = std.crypto.Secret.new(move v)
+    std.crypto.Secret.wipe(move w)
+    out
+}
+
+priv fn random_bytes_16() -> [u8; 16] needs { std.sys.Random } fails { CryptoError } {
+    let v = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        std.os.Errno { .. } => fail .RandomFailed
+    }
+    if v.len() < 16u64 {
+        let w = std.crypto.Secret.new(move v)
+        std.crypto.Secret.wipe(move w)
+        fail .RandomFailed
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { out[i] = v[i] }
+    let w = std.crypto.Secret.new(move v)
+    std.crypto.Secret.wipe(move w)
+    out
+}
+
+priv fn random_u64() -> u64 needs { std.sys.Random } fails { CryptoError } {
+    let v = try {
+        std.sys.Random.bytes(8u64)?
+    } catch {
+        std.os.Errno { .. } => fail .RandomFailed
+    }
+    if v.len() < 8u64 { fail .RandomFailed }
+    let pos: u64 = 0u64
+    try {
+        read_u64_le(v.view_of(), mut pos)?
+    } catch {
+        CodecError.UnexpectedEof => fail .RandomFailed
+        _ => fail .RandomFailed
+    }
+}
+
+priv fn addr_tag(a: std.sys.SocketAddr) -> u64 {
+    let s = a.text()
+    let h: u64 = 14695981039346656037u64
+    for i in 0u64..s.len() {
+        h = fnv_step(h, s.byte(i))
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fnv_step(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 1099511628211u64
+}
+
+priv fn map_signal(code: u8) -> Option<pty.Signal> {
+    match code {
+        1u8 => .Some(.Hangup),
+        2u8 => .Some(.Interrupt),
+        3u8 => .Some(.Quit),
+        9u8 => .Some(.Kill),
+        15u8 => .Some(.Terminate),
+        _ => .None,
+    }
+}
+
+priv fn is_would_block(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock | .TimedOut => true,
+        _ => false,
+    }
+}
+
+priv fn exit_status_to_code(st: pty.ExitStatus) -> u32 {
+    if st.code() is .Some(c) {
+        return c
+    }
+    if st.signal() is .Some(sig) {
+        return 128u32 + sig
+    }
+    1u32
+}
+
+/// Loads a 32-byte hex-encoded Ed25519 identity key from disk, zeroizing temporary seed storage.
+pub fn load_identity_file(path: str) -> IdentityKey needs { std.sys.Fs } fails { std.sys.IoError, CodecError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail CodecError.MalformedUtf8
+        e => fail e
+    }
+    let seed = hex_decode_32(text)?
+    IdentityKey.from_seed(move seed)
+}
+
+/// N1: Exclusively creates a new key file with mode 0600 (`O_CREAT | O_EXCL`), refusing
+/// existing files or symlinks and wiping temporary seed material on all exits.
+pub fn generate_identity_file(path: str) -> [u8; 32] needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError, CryptoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let chmod_r: Result<(), std.os.Errno> = try {
+        std.os.fchmod(fd.borrow().raw_fd(), 384u32)? // 0o600
+        .Ok(())
+    } catch { e => .Err(e) }
+    if chmod_r is .Err(err) {
+        fail std.sys.io_of(err.code, path)
+    }
+
+    let seed = random_bytes_32()?
+    let id = IdentityKey.from_seed(seed)
+    let pub_key = id.public
+    IdentityKey.wipe(move id)
+
+    let hex_bytes = std.bytes.Bytes.with_capacity(65u64)
+    hex_bytes.push_str(hex_encode(seed))
+    hex_bytes.push_byte('\n')
+    let seed_wipe = std.crypto.Secret.new(move seed)
+    std.crypto.Secret.wipe(move seed_wipe)
+
+    let write_r: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, hex_bytes.view_of())?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let hex_wipe = std.crypto.Secret.new(move hex_bytes)
+    std.crypto.Secret.wipe(move hex_wipe)
+    if write_r is .Err(e) {
+        fail e
+    }
+    pub_key
+}
+
+/// Loads newline-delimited 64-hex-char authorized client Ed25519 public keys.
+pub fn load_authorized_keys_file(path: str) -> Vec<[u8; 32]> needs { std.sys.Fs } fails { std.sys.IoError, CodecError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail CodecError.MalformedUtf8
+        e => fail e
+    }
+    let out: Vec<[u8; 32]> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") {
+            continue
+        }
+        out.push(hex_decode_32(t)?)
+    }
+    out
+}
+
+/// R16: Retains UDP datagrams when `send_to` returns `WouldBlock`, retrying them in FIFO order.
+priv fn flush_udp_queue(
+    sock: std.os.Fd,
+    dest: std.sys.SocketAddr,
+    mut queue: Vec<Vec<u8>>,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    let kept: Vec<Vec<u8>> = []
+    let blocked = false
+    for pkt in move std.mem.take(mut queue) {
+        if blocked {
+            kept.push(move pkt)
+            continue
+        }
+        let sr: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_to(sock, dest, pkt.view_of())?)
+        } catch { e => .Err(e) }
+        match sr {
+            .Ok(_) => (),
+            .Err(se) => {
+                if is_would_block(se) {
+                    blocked = true
+                    kept.push(move pkt)
+                } else {
+                    fail se
+                }
+            }
+        }
+    }
+    queue = move kept
+}
+
+priv fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let r: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.close(mut p)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    let _ = r
+}
+
+/// N8: Deadline-based OS readiness wait (zero CPU idle spin!).
+priv fn wait_for_confirmed_session(
+    sock: std.os.Fd,
+    server_id: IdentityKey,
+    authorized_clients: [[u8; 32]],
+) -> (ServerSession, std.sys.SocketAddr) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll } fails { std.sys.IoError, CryptoError } {
+    let gate = HandshakeGate.new()
+    defer HandshakeGate.wipe(move gate)
+
+    let poller = std.sys.Poll.open()?
+    defer close_poller_quiet(mut poller)
+    std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+    let rx_buf = std.bytes.Bytes.with_capacity(2048u64)
+
+    loop {
+        let now_us = std.sys.Clock.now() / 1000u64
+        gate.expire(now_us)
+        let received_any = false
+        for _ in 0u64..MAX_RX_PER_TICK {
+            rx_buf.clear()
+            let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_from(sock, mut rx_buf, 2048u64)?)
+            } catch { e => .Err(e) }
+            match got {
+                .Err(e) => {
+                    if !is_would_block(e) { fail e }
+                    break
+                }
+                .Ok(dinfo) => {
+                    received_any = true
+                    let pkt = rx_buf.view_of()
+                    if pkt.is_empty() { continue }
+                    let tag = addr_tag(dinfo.addr)
+                    if pkt[0u64] == PKT_CLIENT_HELLO {
+                        let cid = random_u64()?
+                        let ephem_sk = random_bytes_32()?
+                        let nonce = random_bytes_16()?
+                        let sh_res: Result<Vec<u8>, CryptoError> = try {
+                            .Ok(gate.on_client_hello(
+                                server_id,
+                                authorized_clients,
+                                pkt,
+                                cid,
+                                move ephem_sk,
+                                nonce,
+                                tag,
+                                now_us,
+                            )?)
+                        } catch { e => .Err(e) }
+                        if sh_res is .Ok(sh_pkt) {
+                            let send_r: Result<u64, std.sys.IoError> = try {
+                                .Ok(std.sys.Net.send_to(sock, dinfo.addr, sh_pkt.view_of())?)
+                            } catch { e => .Err(e) }
+                            if send_r is .Err(se) && !is_would_block(se) { fail se }
+                        }
+                    } else if pkt[0u64] == PKT_CLIENT_CONFIRM {
+                        let cfm_res: Result<ServerSession, CryptoError> = try {
+                            .Ok(gate.on_client_confirm(pkt, tag, 24u64, 80u64, now_us)?)
+                        } catch { e => .Err(e) }
+                        match move cfm_res {
+                            .Ok(sess) => return (move sess, dinfo.addr),
+                            .Err(_) => (),
+                        }
+                    }
+                }
+            }
+        }
+        if !received_any {
+            let pr: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Poll.wait(mut poller, mut poll_events, .Some(50_000_000u64))?)
+            } catch { e => .Err(e) }
+            let _ = pr
+        }
+    }
+}
+
+/// Runs a live MOTE/1 UDP server with strict fail-closed client authorization, bounded
+/// provisional handshake gate (PTY allocated ONLY after ClientConfirm!), nonblocking PTY
+/// master with bounded reply/write tails, final-output EOF drain, real exit status, and zero idle spin.
+pub fn run_live_server(
+    bind_addr: std.sys.SocketAddr,
+    shell: str,
+    move server_id: IdentityKey,
+    authorized_clients: [[u8; 32]],
+) -> () needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, pty.PtySys, std.os.Libc } fails { std.sys.IoError, CryptoError } {
+    defer IdentityKey.wipe(move server_id)
+    if authorized_clients.is_empty() {
+        fail .UnauthorizedPeer
+    }
+    let sock = std.sys.bind_udp(bind_addr)?
+    defer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.set_nonblocking(sock, true)?
+    let port = std.sys.Net.local_port(sock)?
+    std.sys.Stdio.eprintln("mote-server: listening on UDP ${bind_addr.with_port(port).text()} pub=${hex_encode(server_id.public)}")
+
+    let (sess, client_addr) = wait_for_confirmed_session(sock, server_id, authorized_clients)?
+    defer ServerSession.close_and_wipe(move sess)
+    std.sys.Stdio.eprintln("mote-server: confirmed session cid=${sess.keys.cid} peer=${client_addr.text()}")
+
+    let spawn_opts = pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16))
+    let shell_args: Vec<str> = []
+    let proc = pty.Pty.spawn(shell, shell_args.view_of(), spawn_opts)?
+    defer {
+        let _ = proc.kill_and_close()
+    }
+
+    // N6: Configure PTY master FD nonblocking so a non-reading child never stalls the event loop!
+    if proc.wait_handle().as_raw_fd() is .Some(pty_fd) {
+        let nb: Result<(), std.os.Errno> = try {
+            std.os.fcntl_nonblocking(pty_fd, true)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        let _ = nb
+    }
+
+    let rx_buf = std.bytes.Bytes.with_capacity(2048u64)
+    let pty_buf = std.bytes.Bytes.with_capacity(8192u64)
+    let unsent_udp: Vec<Vec<u8>> = []
+    let vt_replies: Vec<Vec<u8>> = []
+    let child_exit: Option<pty.ExitStatus> = .None
+    let eof_seen_at_us: Option<u64> = .None
+    let srv_poller = std.sys.Poll.open()?
+    defer close_poller_quiet(mut srv_poller)
+    std.sys.Poll.register_fd(mut srv_poller, sock.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    let srv_poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+
+    while !sess.is_closed() {
+        // 1. Bounded per-tick UDP receive drain
+        for _ in 0u64..MAX_RX_PER_TICK {
+            rx_buf.clear()
+            let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_from(sock, mut rx_buf, 2048u64)?)
+            } catch { e => .Err(e) }
+            match got {
+                .Err(e) => {
+                    if !is_would_block(e) { fail e }
+                    break
+                }
+                .Ok(dinfo) => {
+                    let now_us = std.sys.Clock.now() / 1000u64
+                    let tag = addr_tag(dinfo.addr)
+                    let evs_res: Result<Vec<ServerEvent>, CryptoError> = try {
+                        let evs = try {
+                            sess.on_packet(rx_buf.view_of(), tag, now_us)?
+                        } catch {
+                            CodecError.UnexpectedEof | CodecError.VarintOverflow | CodecError.NonCanonicalVarint
+                            | CodecError.TrailingBytes | CodecError.InvalidTag(_) | CodecError.InvalidFlags(_)
+                            | CodecError.InvalidGeometry | CodecError.ControlCharInText | CodecError.MalformedUtf8
+                            | CodecError.LimitExceeded | CodecError.DecompressFailed => []
+                            e => fail e
+                        }
+                        .Ok(move evs)
+                    } catch { e => .Err(e) }
+                    if evs_res is .Ok(evs) {
+                        for ev in move evs {
+                            if ev is .Roamed { .. } {
+                                client_addr = dinfo.addr
+                                std.sys.Stdio.eprintln("mote-server: authenticated roam -> ${client_addr.text()}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Commit pending PTY effects ONLY AFTER each OS call succeeds (R10)
+        while sess.peek_next_signal() is .Some((sig_seq, sig_code)) {
+            let .Some(sig) = map_signal(sig_code) else {
+                break
+            }
+            let r: Result<bool, std.sys.IoError> = try {
+                proc.signal(sig)?
+                .Ok(true)
+            } catch { e => .Err(e) }
+            if r is .Ok(true) {
+                let _ = sess.commit_signal(sig_seq)
+            } else {
+                break
+            }
+        }
+
+        if sess.peek_pending_resize() is .Some((rseq, rows, cols)) {
+            let r: Result<bool, std.sys.IoError> = try {
+                proc.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16()))?
+                .Ok(true)
+            } catch { e => .Err(e) }
+            if r is .Ok(true) {
+                sess.commit_resize(rseq, rows, cols)
+            }
+        }
+
+        // Drain bounded VT reply tails nonblockingly (N6 + R21)
+        if !vt_replies.is_empty() {
+            let kept_rep: Vec<Vec<u8>> = []
+            let rep_blocked = false
+            for rep in move std.mem.take(mut vt_replies) {
+                if rep_blocked {
+                    kept_rep.push(move rep)
+                    continue
+                }
+                let w: Result<u64, std.sys.IoError> = try {
+                    .Ok(proc.write_some(rep.view_of())?)
+                } catch { e => .Err(e) }
+                match w {
+                    .Ok(n) => {
+                        if n < rep.len() {
+                            let tail: Vec<u8> = Vec.with_capacity(rep.len() - n)
+                            for i in n..rep.len() { tail.push(rep[i]) }
+                            kept_rep.push(move tail)
+                            rep_blocked = true
+                        }
+                    }
+                    .Err(e) => {
+                        if is_would_block(e) {
+                            kept_rep.push(move rep)
+                            rep_blocked = true
+                        }
+                    }
+                }
+            }
+            vt_replies = move kept_rep
+        }
+
+        // Nonblocking ordered PTY input writes with short-write tail retention (N6 + R4)
+        for _ in 0u64..16u64 {
+            let .Some((in_seq, bytes)) = sess.peek_next_input() else { break }
+            let w: Result<u64, std.sys.IoError> = try {
+                .Ok(proc.write_some(bytes.view_of())?)
+            } catch { e => .Err(e) }
+            match w {
+                .Ok(n) => {
+                    if n == 0u64 { break }
+                    let done = sess.commit_input_partial(in_seq, n)
+                    if !done { break }
+                }
+                .Err(e) => {
+                    if is_would_block(e) { break }
+                    break
+                }
+            }
+        }
+
+        // 3. Read PTY output (or readiness-wait on UDP socket once EOF is reached so we don't spin! N4 + N8)
+        let read_eof = eof_seen_at_us is .Some(_)
+        if !read_eof {
+            for batch_i in 0u64..8u64 {
+                pty_buf.clear()
+                let read_r: Result<u64, std.sys.IoError> = try {
+                    if batch_i == 0u64 {
+                        .Ok(proc.read_within(mut pty_buf, std.time.millis(5i64))?)
+                    } else {
+                        .Ok(proc.read_some(mut pty_buf)?)
+                    }
+                } catch { e => .Err(e) }
+                match read_r {
+                    .Ok(n_read) => {
+                        if n_read == 0u64 {
+                            if proc.is_eof() { read_eof = true }
+                            break
+                        }
+                        sess.feed_pty_output(pty_buf.view_of())
+                        let replies = sess.sync.drain_vt_replies()
+                        for rep in move replies {
+                            if vt_replies.len() < MAX_VT_REPLIES {
+                                vt_replies.push(move rep)
+                            }
+                        }
+                    }
+                    .Err(e) => {
+                        if !is_would_block(e) { read_eof = true }
+                        break
+                    }
+                }
+            }
+        } else {
+            let pr: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Poll.wait(mut srv_poller, mut srv_poll_events, .Some(10_000_000u64))?)
+            } catch { e => .Err(e) }
+            let _ = pr
+        }
+
+        // 4. R8: Authorize predictive echo ONLY on positive CanonicalEcho + !alt_screen
+        let allow_predict = (proc.line_mode() is .CanonicalEcho) && !sess.sync.term.is_alt_screen()
+        sess.set_echo_predict_allowed(allow_predict)
+
+        // 5. N4: Track EOF and child completion independently across event-loop ticks with a 1.5s deadline!
+        if child_exit is .None {
+            child_exit = proc.try_wait()
+        }
+        let now_us = std.sys.Clock.now() / 1000u64
+        if (read_eof || proc.is_eof()) && eof_seen_at_us is .None {
+            eof_seen_at_us = .Some(now_us)
+        }
+        if sess.lifecycle is .Active && eof_seen_at_us is .Some(eof_t) {
+            if child_exit is .Some(st) {
+                sess.begin_close(CLOSE_PTY_EXIT, exit_status_to_code(st), now_us)
+            } else if now_us >= eof_t + 1_500_000u64 {
+                sess.begin_close(CLOSE_PTY_EXIT, 1u32, now_us)
+            }
+        }
+
+        // 6. Emit strictly <= 1200B UDP packets and retain on WouldBlock (R16)
+        let tx_pkts = sess.poll_tx(now_us)?
+        for pkt in move tx_pkts {
+            if unsent_udp.len() < MAX_UNSENT_UDP {
+                unsent_udp.push(move pkt)
+            }
+        }
+        flush_udp_queue(sock, client_addr, mut unsent_udp)?
+    }
+}
+
+/// R12: Stateful client-side input filter that strips local terminal reports (CSI 48 resize,
+/// focus I/O, DA/DSR replies) across reads so they never leak to the remote PTY.
+priv struct LocalInputFilter {
+    esc_buf: Vec<u8>,
+    saw_resize: bool,
+}
+
+priv fn LocalInputFilter.new() -> LocalInputFilter {
+    LocalInputFilter { esc_buf: [], saw_resize: false }
+}
+
+priv fn is_csi_param_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || b == ';' || b == '?' || b == '=' || b == '>'
+}
+
+priv fn LocalInputFilter.push(mut f: LocalInputFilter, src: [u8], mut out: Vec<u8>) {
+    for i in 0u64..src.len() {
+        let b = src[i]
+        if f.esc_buf.is_empty() {
+            if b == 0x1Bu8 {
+                f.esc_buf.push(b)
+            } else {
+                out.push(b)
+            }
+            continue
+        }
+        if f.esc_buf.len() == 1u64 {
+            if b == '[' {
+                f.esc_buf.push(b)
+            } else {
+                // Not CSI: flush ESC and reprocess byte
+                out.push(0x1Bu8)
+                f.esc_buf.clear()
+                if b == 0x1Bu8 { f.esc_buf.push(b) } else { out.push(b) }
+            }
+            continue
+        }
+        // Inside CSI sequence (`\x1b[...`)
+        if is_csi_param_byte(b) && f.esc_buf.len() < 48u64 {
+            f.esc_buf.push(b)
+            continue
+        }
+        // Final byte of CSI sequence
+        f.esc_buf.push(b)
+        let is_focus = f.esc_buf.len() == 3u64 && (b == 'I' || b == 'O')
+        let is_inband_resize = b == 't' && f.esc_buf.len() >= 5u64
+            && ((f.esc_buf[2u64] == '4' && f.esc_buf[3u64] == '8')
+                || (f.esc_buf[2u64] == '=' && f.esc_buf.len() >= 6u64 && f.esc_buf[3u64] == '4' && f.esc_buf[4u64] == '8'))
+        let is_da_or_dsr = (b == 'c' || b == 'R' || b == 'n')
+            && f.esc_buf.len() >= 4u64
+            && (f.esc_buf[2u64] == '?' || f.esc_buf[2u64] == '>' || (f.esc_buf[2u64] >= '0' && f.esc_buf[2u64] <= '9'))
+        if is_inband_resize {
+            f.saw_resize = true
+        } else if !is_focus && !is_da_or_dsr {
+            for k in 0u64..f.esc_buf.len() { out.push(f.esc_buf[k]) }
+        }
+        f.esc_buf.clear()
+    }
+}
+
+priv fn LocalInputFilter.flush_stale_esc(mut f: LocalInputFilter, mut out: Vec<u8>) {
+    if !f.esc_buf.is_empty() {
+        for k in 0u64..f.esc_buf.len() { out.push(f.esc_buf[k]) }
+        f.esc_buf.clear()
+    }
+}
+
+/// Runs a live interactive MOTE/1 UDP client with pinned server key, deadline-polled
+/// retryable handshake (zero idle spin), full paste backpressure (no silent truncation),
+/// native line-discipline Ctrl+C forwarding, resize-report filtering, and lazy scrollback.
+pub fn run_live_client(
+    remote_addr: std.sys.SocketAddr,
+    move client_id: IdentityKey,
+    expected_server_pub: [u8; 32],
+) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Poll, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { std.sys.IoError, CryptoError } {
+    defer IdentityKey.wipe(move client_id)
+    let bind_addr = match remote_addr {
+        .V4 { .. } => std.sys.SocketAddr.unspecified(0u16),
+        .V6 { .. } => std.sys.SocketAddr.unspecified_v6(0u16),
+    }
+    let sock = std.sys.bind_udp(bind_addr)?
+    defer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.set_nonblocking(sock, true)?
+
+    // R12: Disable unnecessary local terminal probes/mouse/kitty modes at entry!
+    let host_opts = terminal.HostOptions { mouse: false, kitty: false, probes: false, inline: 0u16 }
+    let host = terminal.Host.open_options(host_opts)
+    defer { let _ = host.close() }
+    let wsz = host.size()
+    let rows = clamp_term_rows(if wsz.ws_row > 0u16 { wsz.ws_row.to_u64() } else { 24u64 })
+    let cols = clamp_term_cols(if wsz.ws_col > 0u16 { wsz.ws_col.to_u64() } else { 80u64 })
+
+    // Phase 1: Readiness-polled deadline-driven handshake (zero CPU spin! N8 + R6)
+    let poller = std.sys.Poll.open()?
+    defer close_poller_quiet(mut poller)
+    std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+
+    let start_us = std.sys.Clock.now() / 1000u64
+    let ephem_sk = random_bytes_32()?
+    let nonce = random_bytes_16()?
+    let (hs, ch_pkt) = ClientHandshake.start(
+        client_id,
+        expected_server_pub,
+        move ephem_sk,
+        nonce,
+        rows,
+        cols,
+        start_us,
+    )
+    let send_ch: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.send_to(sock, remote_addr, ch_pkt.view_of())?)
+    } catch { e => .Err(e) }
+    if send_ch is .Err(se) {
+        ClientHandshake.wipe(move hs)
+        fail se
+    }
+
+    let rx_buf = std.bytes.Bytes.with_capacity(2048u64)
+    let sh_received: Option<Vec<u8>> = .None
+    while sh_received is .None {
+        let now_us = std.sys.Clock.now() / 1000u64
+        if now_us >= start_us + HANDSHAKE_TIMEOUT_US {
+            ClientHandshake.wipe(move hs)
+            fail .InvalidConfirmation
+        }
+        if hs.poll_retry(now_us) is .Some(retry_pkt) {
+            let sr: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.send_to(sock, remote_addr, retry_pkt.view_of())?)
+            } catch { e => .Err(e) }
+            if sr is .Err(se) && !is_would_block(se) {
+                ClientHandshake.wipe(move hs)
+                fail se
+            }
+        }
+        rx_buf.clear()
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(sock, mut rx_buf, 2048u64)?)
+        } catch { e => .Err(e) }
+        match got {
+            .Err(e) => {
+                if !is_would_block(e) {
+                    ClientHandshake.wipe(move hs)
+                    fail e
+                }
+                let pr: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.Poll.wait(mut poller, mut poll_events, .Some(25_000_000u64))?)
+                } catch { pe => .Err(pe) }
+                let _ = pr
+            }
+            .Ok(dinfo) => {
+                if dinfo.addr == remote_addr && !rx_buf.is_empty() && rx_buf.view_of()[0u64] == PKT_SERVER_HELLO {
+                    let v: Vec<u8> = Vec.with_capacity(rx_buf.len())
+                    let view = rx_buf.view_of()
+                    for i in 0u64..view.len() { v.push(view[i]) }
+                    sh_received = .Some(move v)
+                }
+            }
+        }
+    }
+
+    let .Some(sh_pkt) = move sh_received else {
+        ClientHandshake.wipe(move hs)
+        fail .BadPacket
+    }
+    let now_est = std.sys.Clock.now() / 1000u64
+    let (cli, cc_pkt) = hs.finish(sh_pkt.view_of(), now_est)?
+    defer ClientSession.close_and_wipe(move cli)
+
+    let unsent_udp: Vec<Vec<u8>> = []
+    unsent_udp.push(move cc_pkt)
+    flush_udp_queue(sock, remote_addr, mut unsent_udp)?
+    cli.send_resize(rows, cols, now_est)
+
+    let in_buf: [u8; 512] = [0u8; 512]
+    let unsent_input: Vec<u8> = []
+    let filter = LocalInputFilter.new()
+    let render_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let last_rendered_gen: u64 = 0u64
+    let last_rendered_overlay: u64 = 0u64
+    let in_scrollback = false
+    let sb_start: u64 = 0u64
+    let sb_total: u64 = 0u64
+    let sb_lines: Vec<str> = []
+    let sb_dirty = false
+
+    while !cli.is_closed() {
+        let now_us = std.sys.Clock.now() / 1000u64
+
+        // N2: Drain retained unsent input into protocol queue BEFORE reading more from TTY!
+        while !unsent_input.is_empty() {
+            let chunk_len = if unsent_input.len() > MAX_INPUT_FRAME_BYTES { MAX_INPUT_FRAME_BYTES } else { unsent_input.len() }
+            let chunk: Vec<u8> = Vec.with_capacity(chunk_len)
+            for i in 0u64..chunk_len { chunk.push(unsent_input[i]) }
+            if !cli.send_input(move chunk, now_us) {
+                break
+            }
+            if chunk_len == unsent_input.len() {
+                unsent_input.clear()
+            } else {
+                let rem: Vec<u8> = Vec.with_capacity(unsent_input.len() - chunk_len)
+                for i in chunk_len..unsent_input.len() { rem.push(unsent_input[i]) }
+                unsent_input = move rem
+            }
+        }
+
+        // 1. Read local TTY input ONLY when backpressure allows (N2!), handling reports & scrollback (R12 + R17 + N5)
+        if unsent_input.is_empty() {
+            let n_in = host.read(host.now() + 5_000_000u64, mut in_buf)
+            if n_in < 0i64 {
+                let _ = cli.send_signal(SIG_HUP, now_us)
+                cli.begin_close(CLOSE_NORMAL, now_us)
+            } else if n_in == 0i64 {
+                // Idle timeout on read: flush any standalone ESC byte cleanly!
+                filter.flush_stale_esc(mut unsent_input)
+            } else if n_in > 0i64 {
+                if host.last_read_was_report() {
+                    let cur_sz = host.size()
+                    let nr = clamp_term_rows(if cur_sz.ws_row > 0u16 { cur_sz.ws_row.to_u64() } else { rows })
+                    let nc = clamp_term_cols(if cur_sz.ws_col > 0u16 { cur_sz.ws_col.to_u64() } else { cols })
+                    rows = nr
+                    cols = nc
+                    cli.send_resize(nr, nc, now_us)
+                } else {
+                    let count = n_in.to_u64()
+                    let is_pgup = count == 4u64 && in_buf[0u64] == 0x1Bu8 && in_buf[1u64] == '[' && in_buf[2u64] == '5' && in_buf[3u64] == '~'
+                    let is_pgdn = count == 4u64 && in_buf[0u64] == 0x1Bu8 && in_buf[1u64] == '[' && in_buf[2u64] == '6' && in_buf[3u64] == '~'
+                    if in_scrollback && count == 1u64 && in_buf[0u64] == 0x1Bu8 {
+                        in_scrollback = false
+                        sb_dirty = true
+                    } else if is_pgup && cli.viewport.scrollback_len > 0u64 && !cli.viewport.alt_screen {
+                        let page = if rows > 2u64 { rows - 1u64 } else { 1u64 }
+                        if !in_scrollback {
+                            in_scrollback = true
+                            sb_start = if cli.viewport.scrollback_len > page { cli.viewport.scrollback_len - page } else { 0u64 }
+                        } else {
+                            sb_start = if sb_start > page { sb_start - page } else { 0u64 }
+                        }
+                        sb_lines.clear()
+                        let _ = cli.request_scrollback(sb_start, page)
+                    } else if in_scrollback && is_pgdn {
+                        let page = if rows > 2u64 { rows - 1u64 } else { 1u64 }
+                        if sb_start + page >= cli.viewport.scrollback_len {
+                            in_scrollback = false
+                            sb_dirty = true
+                        } else {
+                            sb_start += page
+                            sb_lines.clear()
+                            let _ = cli.request_scrollback(sb_start, page)
+                        }
+                    } else {
+                        if in_scrollback {
+                            in_scrollback = false
+                            sb_dirty = true
+                        }
+                        // N5 + R12: Strip local terminal reports, preserve all normal/control bytes
+                        // (including Ctrl+C / Ctrl+\) in exact order for the remote PTY line discipline!
+                        filter.push(in_buf[0u64..count], mut unsent_input)
+                        if filter.saw_resize {
+                            filter.saw_resize = false
+                            let cur_sz = host.size()
+                            let nr = clamp_term_rows(if cur_sz.ws_row > 0u16 { cur_sz.ws_row.to_u64() } else { rows })
+                            let nc = clamp_term_cols(if cur_sz.ws_col > 0u16 { cur_sz.ws_col.to_u64() } else { cols })
+                            rows = nr
+                            cols = nc
+                            cli.send_resize(nr, nc, now_us)
+                        }
+                    }
+                }
+            }
+        } else {
+            // Backpressured: poll UDP briefly so ACKs drain without burning CPU
+            let pr: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Poll.wait(mut poller, mut poll_events, .Some(5_000_000u64))?)
+            } catch { pe => .Err(pe) }
+            let _ = pr
+        }
+
+        // Flush newly queued input right away when window has space
+        while !unsent_input.is_empty() {
+            let chunk_len = if unsent_input.len() > MAX_INPUT_FRAME_BYTES { MAX_INPUT_FRAME_BYTES } else { unsent_input.len() }
+            let chunk: Vec<u8> = Vec.with_capacity(chunk_len)
+            for i in 0u64..chunk_len { chunk.push(unsent_input[i]) }
+            if !cli.send_input(move chunk, now_us) {
+                break
+            }
+            if chunk_len == unsent_input.len() {
+                unsent_input.clear()
+            } else {
+                let rem: Vec<u8> = Vec.with_capacity(unsent_input.len() - chunk_len)
+                for i in chunk_len..unsent_input.len() { rem.push(unsent_input[i]) }
+                unsent_input = move rem
+            }
+        }
+
+        // 2. Bounded per-tick UDP receive drain
+        for _ in 0u64..MAX_RX_PER_TICK {
+            rx_buf.clear()
+            let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_from(sock, mut rx_buf, 2048u64)?)
+            } catch { e => .Err(e) }
+            match got {
+                .Err(e) => {
+                    if !is_would_block(e) { fail e }
+                    break
+                }
+                .Ok(dinfo) => {
+                    if dinfo.addr != remote_addr { continue }
+                    let evs_res: Result<Vec<ClientEvent>, CryptoError> = try {
+                        let evs = try {
+                            cli.on_packet(rx_buf.view_of(), now_us)?
+                        } catch {
+                            CodecError.UnexpectedEof | CodecError.VarintOverflow | CodecError.NonCanonicalVarint
+                            | CodecError.TrailingBytes | CodecError.InvalidTag(_) | CodecError.InvalidFlags(_)
+                            | CodecError.InvalidGeometry | CodecError.ControlCharInText | CodecError.MalformedUtf8
+                            | CodecError.LimitExceeded | CodecError.DecompressFailed => []
+                            e => fail e
+                        }
+                        .Ok(move evs)
+                    } catch { e => .Err(e) }
+                    if evs_res is .Ok(evs) {
+                        for ev in move evs {
+                            if ev is .ScrollbackReceived { total_scrollback, lines, .. } {
+                                sb_total = total_scrollback
+                                for ln in move lines {
+                                    sb_lines.push(ln)
+                                }
+                                sb_dirty = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Flush outgoing UDP packets with WouldBlock retention (R16)
+        let tx_pkts = cli.poll_tx(now_us)?
+        for pkt in move tx_pkts {
+            if unsent_udp.len() < MAX_UNSENT_UDP {
+                unsent_udp.push(move pkt)
+            }
+        }
+        flush_udp_queue(sock, remote_addr, mut unsent_udp)?
+
+        // 4. R18: Paint ONLY when viewport, prediction overlay, or scrollback actually changed!
+        if in_scrollback {
+            if sb_dirty {
+                render_buf.clear()
+                render_scrollback_overlay_ansi(rows, cols, sb_start, sb_total, sb_lines.view_of(), mut render_buf)
+                let _ = host.write(render_buf.view_of())
+                sb_dirty = false
+            }
+        } else if cli.viewport.gen != last_rendered_gen || cli.predict.overlay_gen != last_rendered_overlay || sb_dirty {
+            render_buf.clear()
+            render_viewport_ansi(cli.viewport, cli.predict, mut render_buf)
+            let _ = host.write(render_buf.view_of())
+            last_rendered_gen = cli.viewport.gen
+            last_rendered_overlay = cli.predict.overlay_gen
+            sb_dirty = false
+        }
+    }
+
+    match cli.lifecycle {
+        .Closed { exit_code, .. } => if exit_code > 255u32 { 1u8 } else { exit_code.to_u8() },
+        _ => 1u8,
+    }
+}

@@ -1,0 +1,601 @@
+// FIPS 203 ML-KEM-768 (k=3, n=256, q=3329, eta1=2, eta2=2, du=10, dv=4)
+// Pure Blood implementation using std.crypto SHA3-256, SHA3-512, SHAKE128, SHAKE256.
+// Byte-for-byte compatible with NIST FIPS 203 and RustCrypto `ml-kem` (MlKem768).
+namespace next_ssh
+
+pub const MLKEM768_EK_LEN: u64 = 1184u64
+pub const MLKEM768_DK_LEN: u64 = 2400u64
+pub const MLKEM768_CT_LEN: u64 = 1088u64
+pub const MLKEM768_SS_LEN: u64 = 32u64
+
+priv const Q: u32 = 3329u32
+priv const N: u64 = 256u64
+priv const K: u64 = 3u64
+priv const INV_128_MOD_Q: u32 = 3303u32
+
+/// Exact FIPS 203 Appendix A NTT roots of unity: 17^{BitRev_7(i)} mod 3329.
+priv const ZETAS: [u32; 128] = [
+       1u32, 1729u32, 2580u32, 3289u32, 2642u32,  630u32, 1897u32,  848u32,
+    1062u32, 1919u32,  193u32,  797u32, 2786u32, 3260u32,  569u32, 1746u32,
+     296u32, 2447u32, 1339u32, 1476u32, 3046u32,   56u32, 2240u32, 1333u32,
+    1426u32, 2094u32,  535u32, 2882u32, 2393u32, 2879u32, 1974u32,  821u32,
+     289u32,  331u32, 3253u32, 1756u32, 1197u32, 2304u32, 2277u32, 2055u32,
+     650u32, 1977u32, 2513u32,  632u32, 2865u32,   33u32, 1320u32, 1915u32,
+    2319u32, 1435u32,  807u32,  452u32, 1438u32, 2868u32, 1534u32, 2402u32,
+    2647u32, 2617u32, 1481u32,  648u32, 2474u32, 3110u32, 1227u32,  910u32,
+      17u32, 2761u32,  583u32, 2649u32, 1637u32,  723u32, 2288u32, 1100u32,
+    1409u32, 2662u32, 3281u32,  233u32,  756u32, 2156u32, 3015u32, 3050u32,
+    1703u32, 1651u32, 2789u32, 1789u32, 1847u32,  952u32, 1461u32, 2687u32,
+     939u32, 2308u32, 2437u32, 2388u32,  733u32, 2337u32,  268u32,  641u32,
+    1584u32, 2298u32, 2037u32, 3220u32,  375u32, 2549u32, 2090u32, 1645u32,
+    1063u32,  319u32, 2773u32,  757u32, 2099u32,  561u32, 2466u32, 2594u32,
+    2804u32, 1092u32,  403u32, 1026u32, 1143u32, 2150u32, 2775u32,  886u32,
+    1722u32, 1212u32, 1874u32, 1029u32, 2110u32, 2935u32,  885u32, 2154u32,
+]
+
+@derive(Copy, Eq, Show)
+pub enum MlKemError {
+    InvalidEncapsulationKey,
+    InvalidDecapsulationKey,
+    InvalidCiphertext,
+}
+
+pub struct MlKem768Keypair {
+    pub ek: Vec<u8>,
+    pub dk: Vec<u8>,
+}
+
+pub fn MlKem768Keypair.wipe(mut kp: MlKem768Keypair) {
+    std.Vec.zeroize(mut kp.dk)
+}
+
+priv fn add_mod(a: u32, b: u32) -> u32 {
+    let s = a + b
+    if s >= Q { s - Q } else { s }
+}
+
+priv fn sub_mod(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { a + Q - b }
+}
+
+priv fn mul_mod(a: u32, b: u32) -> u32 {
+    ((a.to_u64() * b.to_u64()) % 3329u64).to_u32()
+}
+
+/// FIPS 203 Algorithm 9: NTT.
+priv fn poly_ntt(src: [u32; 256]) -> [u32; 256] {
+    let f = src
+    let i: u64 = 1u64
+    let len: u64 = 128u64
+    while len >= 2u64 {
+        let start: u64 = 0u64
+        while start < N {
+            let zeta = ZETAS[i]
+            i += 1u64
+            let j = start
+            while j < start + len {
+                let t = mul_mod(zeta, f[j + len])
+                f[j + len] = sub_mod(f[j], t)
+                f[j] = add_mod(f[j], t)
+                j += 1u64
+            }
+            start += 2u64 * len
+        }
+        len = len / 2u64
+    }
+    f
+}
+
+/// FIPS 203 Algorithm 10: Inverse NTT.
+priv fn poly_inv_ntt(src: [u32; 256]) -> [u32; 256] {
+    let f = src
+    let i: u64 = 127u64
+    let len: u64 = 2u64
+    while len <= 128u64 {
+        let start: u64 = 0u64
+        while start < N {
+            let zeta = ZETAS[i]
+            i -= 1u64
+            let j = start
+            while j < start + len {
+                let t = f[j]
+                f[j] = add_mod(t, f[j + len])
+                f[j + len] = mul_mod(zeta, sub_mod(f[j + len], t))
+                j += 1u64
+            }
+            start += 2u64 * len
+        }
+        len = len * 2u64
+    }
+    let k: u64 = 0u64
+    while k < N {
+        f[k] = mul_mod(f[k], INV_128_MOD_Q)
+        k += 1u64
+    }
+    f
+}
+
+/// FIPS 203 Algorithms 11 & 12: MultiplyNTTs.
+priv fn poly_mul_ntt(a: [u32; 256], b: [u32; 256]) -> [u32; 256] {
+    let h = [0u32; 256]
+    let i: u64 = 0u64
+    while i < 128u64 {
+        let z = ZETAS[64u64 + (i / 2u64)]
+        let gamma = if (i & 1u64) == 0u64 { z } else { sub_mod(0u32, z) }
+        let a0 = a[2u64 * i]
+        let a1 = a[2u64 * i + 1u64]
+        let b0 = b[2u64 * i]
+        let b1 = b[2u64 * i + 1u64]
+        let t = mul_mod(mul_mod(a1, b1), gamma)
+        h[2u64 * i] = add_mod(mul_mod(a0, b0), t)
+        h[2u64 * i + 1u64] = add_mod(mul_mod(a0, b1), mul_mod(a1, b0))
+        i += 1u64
+    }
+    h
+}
+
+priv fn poly_add(a: [u32; 256], b: [u32; 256]) -> [u32; 256] {
+    let out = [0u32; 256]
+    let i: u64 = 0u64
+    while i < N {
+        out[i] = add_mod(a[i], b[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn poly_sub(a: [u32; 256], b: [u32; 256]) -> [u32; 256] {
+    let out = [0u32; 256]
+    let i: u64 = 0u64
+    while i < N {
+        out[i] = sub_mod(a[i], b[i])
+        i += 1u64
+    }
+    out
+}
+
+/// FIPS 203 Compress_d(x) = round((2^d / q) * x) mod 2^d.
+priv fn compress_d(x: u32, d: u64) -> u32 {
+    let shift: u64 = 1u64 << d
+    let num = x.to_u64() * shift + 1664u64
+    ((num / 3329u64) & (shift - 1u64)).to_u32()
+}
+
+/// FIPS 203 Decompress_d(y) = round((q / 2^d) * y).
+priv fn decompress_d(y: u32, d: u64) -> u32 {
+    let half: u64 = 1u64 << (d - 1u64)
+    ((y.to_u64() * 3329u64 + half) >> d).to_u32()
+}
+
+/// FIPS 203 Algorithm 5: ByteEncode_d (d in {1, 4, 10, 12}).
+priv fn byte_encode(f: [u32; 256], d: u64, mut out: std.bytes.Bytes) {
+    let total_bytes = 32u64 * d
+    let buf: Vec<u8> = Vec.filled(total_bytes, 0u8)
+    let bit_pos: u64 = 0u64
+    let i: u64 = 0u64
+    while i < N {
+        let a = f[i]
+        let j: u64 = 0u64
+        while j < d {
+            if ((a >> j.to_u32()) & 1u32) != 0u32 {
+                let byte_idx = bit_pos / 8u64
+                let bit_idx = (bit_pos & 7u64).to_u8()
+                buf[byte_idx] = buf[byte_idx] | (1u8 << bit_idx)
+            }
+            bit_pos += 1u64
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out.push_bytes(buf.view_of())
+}
+
+/// FIPS 203 Algorithm 6: ByteDecode_d (d in {1, 4, 10, 12}).
+/// When `strict_mod` is true (d == 12 on encapsulation key), fails if any coeff >= Q.
+priv fn byte_decode(src: [u8], d: u64, strict_mod: bool) -> [u32; 256] fails { MlKemError } {
+    if src.len() != 32u64 * d {
+        fail .InvalidEncapsulationKey
+    }
+    let f = [0u32; 256]
+    let bit_pos: u64 = 0u64
+    let i: u64 = 0u64
+    while i < N {
+        let acc: u32 = 0u32
+        let j: u64 = 0u64
+        while j < d {
+            let byte_idx = bit_pos / 8u64
+            let bit_idx = (bit_pos & 7u64).to_u8()
+            let bit = ((src[byte_idx] >> bit_idx) & 1u8).to_u32()
+            acc = acc | (bit << j.to_u32())
+            bit_pos += 1u64
+            j += 1u64
+        }
+        if strict_mod && acc >= Q {
+            fail .InvalidEncapsulationKey
+        }
+        f[i] = if d == 12u64 { acc % Q } else { acc }
+        i += 1u64
+    }
+    f
+}
+
+/// FIPS 203 Algorithm 7: SampleNTT(rho || col || row).
+priv fn sample_ntt(rho: [u8; 32], col: u8, row: u8) -> [u32; 256] {
+    let seed = [0u8; 34]
+    let idx: u64 = 0u64
+    while idx < 32u64 {
+        seed[idx] = rho[idx]
+        idx += 1u64
+    }
+    seed[32u64] = col
+    seed[33u64] = row
+    // 840 bytes of SHAKE128 is > 5*168 blocks; covers 256 accepted 12-bit samples with overwhelming probability,
+    // and we squeeze incrementally in 168-byte blocks if ever needed.
+    let xof = std.crypto.Shake128.new()
+    xof.update(seed[0u64..34u64])
+    let block = [0u8; 168]
+    let a = [0u32; 256]
+    let j: u64 = 0u64
+    while j < N {
+        xof.squeeze(mut block[0u64..168u64])
+        let pos: u64 = 0u64
+        while pos < 168u64 && j < N {
+            let b0 = block[pos].to_u32()
+            let b1 = block[pos + 1u64].to_u32()
+            let b2 = block[pos + 2u64].to_u32()
+            let d1 = b0 + 256u32 * (b1 & 0x0Fu32)
+            let d2 = (b1 >> 4u32) + 16u32 * b2
+            if d1 < Q {
+                a[j] = d1
+                j += 1u64
+            }
+            if d2 < Q && j < N {
+                a[j] = d2
+                j += 1u64
+            }
+            pos += 3u64
+        }
+    }
+    xof.wipe()
+    a
+}
+
+/// FIPS 203 Algorithm 8: SamplePolyCBD_2(PRF_2(sigma, nonce)).
+priv fn sample_cbd2(sigma: [u8; 32], nonce: u8) -> [u32; 256] {
+    let seed = [0u8; 33]
+    let idx: u64 = 0u64
+    while idx < 32u64 {
+        seed[idx] = sigma[idx]
+        idx += 1u64
+    }
+    seed[32u64] = nonce
+    let prf = [0u8; 128]
+    std.crypto.shake256_into(seed[0u64..33u64], mut prf[0u64..128u64])
+    let f = [0u32; 256]
+    let i: u64 = 0u64
+    while i < N {
+        let byte_idx = i / 2u64
+        let nib = if (i & 1u64) == 0u64 { prf[byte_idx] & 0x0Fu8 } else { (prf[byte_idx] >> 4u8) & 0x0Fu8 }
+        let a = ((nib & 1u8) + ((nib >> 1u8) & 1u8)).to_u32()
+        let b = (((nib >> 2u8) & 1u8) + ((nib >> 3u8) & 1u8)).to_u32()
+        f[i] = sub_mod(a, b)
+        i += 1u64
+    }
+    f
+}
+
+/// K-PKE.KeyGen(d) (FIPS 203 Algorithm 13).
+priv fn kpke_keygen(d: [u8; 32]) -> (Vec<u8>, Vec<u8>) {
+    let g_in = [0u8; 33]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        g_in[i] = d[i]
+        i += 1u64
+    }
+    g_in[32u64] = 3u8 // k = 3 domain separator (FIPS 203 final)
+    let g_out = std.crypto.sha3_512(g_in[0u64..33u64])
+    let rho = [0u8; 32]
+    let sigma = [0u8; 32]
+    let p: u64 = 0u64
+    while p < 32u64 {
+        rho[p] = g_out[p]
+        sigma[p] = g_out[32u64 + p]
+        p += 1u64
+    }
+
+    let s_hat = [[0u32; 256]; 3]
+    let e_hat = [[0u32; 256]; 3]
+    let r: u64 = 0u64
+    while r < K {
+        s_hat[r] = poly_ntt(sample_cbd2(sigma, r.to_u8()))
+        e_hat[r] = poly_ntt(sample_cbd2(sigma, (K + r).to_u8()))
+        r += 1u64
+    }
+
+    let t_hat = [[0u32; 256]; 3]
+    let row: u64 = 0u64
+    while row < K {
+        let acc = e_hat[row]
+        let col: u64 = 0u64
+        while col < K {
+            let a_ij = sample_ntt(rho, col.to_u8(), row.to_u8())
+            acc = poly_add(acc, poly_mul_ntt(a_ij, s_hat[col]))
+            col += 1u64
+        }
+        t_hat[row] = acc
+        row += 1u64
+    }
+
+    let ek_b = std.bytes.Bytes.with_capacity(MLKEM768_EK_LEN)
+    let dk_b = std.bytes.Bytes.with_capacity(1152u64)
+    let m: u64 = 0u64
+    while m < K {
+        byte_encode(t_hat[m], 12u64, mut ek_b)
+        byte_encode(s_hat[m], 12u64, mut dk_b)
+        m += 1u64
+    }
+    ek_b.push_bytes(rho[0u64..32u64])
+    (std.bytes.Bytes.into_vec(move ek_b), std.bytes.Bytes.into_vec(move dk_b))
+}
+
+/// K-PKE.Encrypt(ek_pke, m, r) (FIPS 203 Algorithm 14).
+priv fn kpke_encrypt(ek: [u8], msg: [u8; 32], r_seed: [u8; 32]) -> Vec<u8> fails { MlKemError } {
+    if ek.len() != MLKEM768_EK_LEN {
+        fail .InvalidEncapsulationKey
+    }
+    let t_hat = [[0u32; 256]; 3]
+    let idx: u64 = 0u64
+    while idx < K {
+        t_hat[idx] = byte_decode(ek[(idx * 384u64)..((idx + 1u64) * 384u64)], 12u64, true)?
+        idx += 1u64
+    }
+    let rho = [0u8; 32]
+    let p: u64 = 0u64
+    while p < 32u64 {
+        rho[p] = ek[1152u64 + p]
+        p += 1u64
+    }
+
+    let y_hat = [[0u32; 256]; 3]
+    let e1 = [[0u32; 256]; 3]
+    let r: u64 = 0u64
+    while r < K {
+        y_hat[r] = poly_ntt(sample_cbd2(r_seed, r.to_u8()))
+        e1[r] = sample_cbd2(r_seed, (K + r).to_u8())
+        r += 1u64
+    }
+    let e2 = sample_cbd2(r_seed, 6u8)
+
+    // u = InvNTT(A^T * y_hat) + e1
+    let ct_b = std.bytes.Bytes.with_capacity(MLKEM768_CT_LEN)
+    let row: u64 = 0u64
+    while row < K {
+        let acc = [0u32; 256]
+        let col: u64 = 0u64
+        while col < K {
+            // A^T[row][col] = A[col][row] -> SampleNTT(rho, row, col)
+            let at_ij = sample_ntt(rho, row.to_u8(), col.to_u8())
+            acc = poly_add(acc, poly_mul_ntt(at_ij, y_hat[col]))
+            col += 1u64
+        }
+        let u_row = poly_add(poly_inv_ntt(acc), e1[row])
+        let u_comp = [0u32; 256]
+        let c: u64 = 0u64
+        while c < N {
+            u_comp[c] = compress_d(u_row[c], 10u64)
+            c += 1u64
+        }
+        byte_encode(u_comp, 10u64, mut ct_b)
+        row += 1u64
+    }
+
+    // mu = Decompress_1(ByteDecode_1(msg))
+    let msg_bits = byte_decode(msg[0u64..32u64], 1u64, false)?
+    let mu = [0u32; 256]
+    let b: u64 = 0u64
+    while b < N {
+        mu[b] = decompress_d(msg_bits[b], 1u64)
+        b += 1u64
+    }
+
+    // v = InvNTT(t_hat^T * y_hat) + e2 + mu
+    let vacc = [0u32; 256]
+    let m: u64 = 0u64
+    while m < K {
+        vacc = poly_add(vacc, poly_mul_ntt(t_hat[m], y_hat[m]))
+        m += 1u64
+    }
+    let v_poly = poly_add(poly_add(poly_inv_ntt(vacc), e2), mu)
+    let v_comp = [0u32; 256]
+    let c2: u64 = 0u64
+    while c2 < N {
+        v_comp[c2] = compress_d(v_poly[c2], 4u64)
+        c2 += 1u64
+    }
+    byte_encode(v_comp, 4u64, mut ct_b)
+    std.bytes.Bytes.into_vec(move ct_b)
+}
+
+/// K-PKE.Decrypt(dk_pke, ct) (FIPS 203 Algorithm 15).
+priv fn kpke_decrypt(dk_pke: [u8], ct: [u8]) -> [u8; 32] fails { MlKemError } {
+    if dk_pke.len() != 1152u64 {
+        fail .InvalidDecapsulationKey
+    }
+    if ct.len() != MLKEM768_CT_LEN {
+        fail .InvalidCiphertext
+    }
+    let acc = [0u32; 256]
+    let i: u64 = 0u64
+    while i < K {
+        let u_comp = byte_decode(ct[(i * 320u64)..((i + 1u64) * 320u64)], 10u64, false)?
+        let u_poly = [0u32; 256]
+        let j: u64 = 0u64
+        while j < N {
+            u_poly[j] = decompress_d(u_comp[j], 10u64)
+            j += 1u64
+        }
+        let s_hat = byte_decode(dk_pke[(i * 384u64)..((i + 1u64) * 384u64)], 12u64, false)?
+        acc = poly_add(acc, poly_mul_ntt(s_hat, poly_ntt(u_poly)))
+        i += 1u64
+    }
+    let v_comp = byte_decode(ct[960u64..1088u64], 4u64, false)?
+    let v_poly = [0u32; 256]
+    let j2: u64 = 0u64
+    while j2 < N {
+        v_poly[j2] = decompress_d(v_comp[j2], 4u64)
+        j2 += 1u64
+    }
+    let w = poly_sub(v_poly, poly_inv_ntt(acc))
+    let bits = [0u32; 256]
+    let k: u64 = 0u64
+    while k < N {
+        bits[k] = compress_d(w[k], 1u64)
+        k += 1u64
+    }
+    let mb = std.bytes.Bytes.with_capacity(32u64)
+    byte_encode(bits, 1u64, mut mb)
+    let mv = std.bytes.Bytes.into_vec(move mb)
+    let out = [0u8; 32]
+    let p: u64 = 0u64
+    while p < 32u64 {
+        out[p] = mv[p]
+        p += 1u64
+    }
+    out
+}
+
+/// FIPS 203 Algorithm 16: ML-KEM.KeyGen_internal(d, z).
+pub fn mlkem768_keygen_internal(d: [u8; 32], z: [u8; 32]) -> MlKem768Keypair {
+    let (ek, dk_pke) = kpke_keygen(d)
+    let h_ek = std.crypto.sha3_256(ek.view_of())
+    let dk_b = std.bytes.Bytes.with_capacity(MLKEM768_DK_LEN)
+    dk_b.push_bytes(dk_pke.view_of())
+    dk_b.push_bytes(ek.view_of())
+    dk_b.push_bytes(h_ek[0u64..32u64])
+    dk_b.push_bytes(z[0u64..32u64])
+    MlKem768Keypair {
+        ek: move ek,
+        dk: std.bytes.Bytes.into_vec(move dk_b),
+    }
+}
+
+/// Validates an ML-KEM-768 encapsulation key per FIPS 203 Section 7.2 (length + 12-bit coeff < Q).
+pub fn mlkem768_validate_ek(ek: [u8]) -> bool {
+    if ek.len() != MLKEM768_EK_LEN {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < K {
+        let ok: bool = try {
+            let _ = byte_decode(ek[(i * 384u64)..((i + 1u64) * 384u64)], 12u64, true)?
+            true
+        } catch {
+            MlKemError.InvalidEncapsulationKey => false
+            MlKemError.InvalidDecapsulationKey => false
+            MlKemError.InvalidCiphertext => false
+        }
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// FIPS 203 Algorithm 17: ML-KEM.Encaps_internal(ek, m).
+/// Returns (shared_secret_32, ciphertext_1088).
+pub fn mlkem768_encaps_internal(ek: [u8], m: [u8; 32]) -> ([u8; 32], Vec<u8>) fails { MlKemError } {
+    if !mlkem768_validate_ek(ek) {
+        fail .InvalidEncapsulationKey
+    }
+    let h_ek = std.crypto.sha3_256(ek)
+    let g_in = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        g_in[i] = m[i]
+        g_in[32u64 + i] = h_ek[i]
+        i += 1u64
+    }
+    let g_out = std.crypto.sha3_512(g_in[0u64..64u64])
+    let ss = [0u8; 32]
+    let r = [0u8; 32]
+    let j: u64 = 0u64
+    while j < 32u64 {
+        ss[j] = g_out[j]
+        r[j] = g_out[32u64 + j]
+        j += 1u64
+    }
+    let ct = kpke_encrypt(ek, m, r)?
+    (ss, move ct)
+}
+
+/// FIPS 203 Algorithm 18: ML-KEM.Decaps_internal(dk, c) with constant-time implicit rejection.
+pub fn mlkem768_decaps_internal(dk: [u8], ct: [u8]) -> [u8; 32] fails { MlKemError } {
+    if dk.len() != MLKEM768_DK_LEN {
+        fail .InvalidDecapsulationKey
+    }
+    if ct.len() != MLKEM768_CT_LEN {
+        fail .InvalidCiphertext
+    }
+    let dk_pke = dk[0u64..1152u64]
+    let ek_pke = dk[1152u64..2336u64]
+    let h_ek = dk[2336u64..2368u64]
+    let z = dk[2368u64..2400u64]
+    // FIPS 203 Section 7.3 hash check on dk
+    let computed_h = std.crypto.sha3_256(ek_pke)
+    if !std.crypto.ct_eq(h_ek, computed_h[0u64..32u64]) {
+        fail .InvalidDecapsulationKey
+    }
+
+    let m_prime = kpke_decrypt(dk_pke, ct)?
+    let g_in = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        g_in[i] = m_prime[i]
+        g_in[32u64 + i] = h_ek[i]
+        i += 1u64
+    }
+    let g_out = std.crypto.sha3_512(g_in[0u64..64u64])
+    let w_mp = std.crypto.Secret.new(move m_prime)
+    std.crypto.Secret.wipe(move w_mp)
+    let k_prime = [0u8; 32]
+    let r_prime = [0u8; 32]
+    let j: u64 = 0u64
+    while j < 32u64 {
+        k_prime[j] = g_out[j]
+        r_prime[j] = g_out[32u64 + j]
+        j += 1u64
+    }
+    let w_gin = std.crypto.Secret.new(move g_in)
+    std.crypto.Secret.wipe(move w_gin)
+    let w_gout = std.crypto.Secret.new(move g_out)
+    std.crypto.Secret.wipe(move w_gout)
+
+    // K_bar = SHAKE256(z || ct, 32)
+    let j_in = std.bytes.Bytes.with_capacity(32u64 + MLKEM768_CT_LEN)
+    j_in.push_bytes(z)
+    j_in.push_bytes(ct)
+    let k_bar = [0u8; 32]
+    std.crypto.shake256_into(j_in.view_of(), mut k_bar[0u64..32u64])
+    std.bytes.Bytes.zeroize(mut j_in)
+
+    // Re-encrypt and constant-time select K' vs K_bar
+    let m_prime2 = kpke_decrypt(dk_pke, ct)?
+    let ct_prime = kpke_encrypt(ek_pke, m_prime2, r_prime)?
+    let w_mp2 = std.crypto.Secret.new(move m_prime2)
+    std.crypto.Secret.wipe(move w_mp2)
+    let w_rp = std.crypto.Secret.new(move r_prime)
+    std.crypto.Secret.wipe(move w_rp)
+    let match_ok = std.crypto.ct_eq(ct, ct_prime.view_of())
+    let mask: u8 = if match_ok { 0xFFu8 } else { 0x00u8 }
+    let inv_mask: u8 = 0xFFu8 ^ mask
+    let ss = [0u8; 32]
+    let p: u64 = 0u64
+    while p < 32u64 {
+        ss[p] = (k_prime[p] & mask) | (k_bar[p] & inv_mask)
+        p += 1u64
+    }
+    let w_kp = std.crypto.Secret.new(move k_prime)
+    std.crypto.Secret.wipe(move w_kp)
+    let w_kb = std.crypto.Secret.new(move k_bar)
+    std.crypto.Secret.wipe(move w_kb)
+    ss
+}

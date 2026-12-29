@@ -1,0 +1,790 @@
+//! Cross-platform PTY (server) and Raw TTY (client) abstraction.
+//! - Linux & macOS (`#[cfg(unix)]`): native POSIX `openpty` + `fork`/`exec` + `termios` + `poll`.
+//! - Windows (`#[cfg(windows)]`): native Windows ConPTY (`CreatePseudoConsole`) + Virtual Terminal console mode.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineMode {
+    CanonicalEcho,
+    CanonicalNoEcho,
+    Raw,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PtyExit {
+    Code(u32),
+    Signal(u32),
+}
+
+impl PtyExit {
+    pub const fn to_exit_code(self) -> u32 {
+        match self {
+            Self::Code(c) => c,
+            Self::Signal(s) => 128 + s,
+        }
+    }
+}
+
+#[cfg(unix)]
+mod imp {
+    use super::{LineMode, PtyExit};
+    use std::ffi::CString;
+    use std::io;
+    use std::os::fd::RawFd;
+    use std::time::Duration;
+
+    pub struct PtyProcess {
+        master_fd: RawFd,
+        child_pid: libc::pid_t,
+        eof: bool,
+        reaped: Option<PtyExit>,
+    }
+
+    impl PtyProcess {
+        pub fn spawn(shell: &str, args: &[&str], rows: u16, cols: u16) -> io::Result<Self> {
+            let mut master: RawFd = -1;
+            let mut slave: RawFd = -1;
+            let mut ws = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: valid pointers to stack variables
+            if unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    &mut ws,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+
+            let c_shell = CString::new(shell)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid shell path"))?;
+            let mut c_args = Vec::with_capacity(args.len() + 1);
+            c_args.push(c_shell.clone());
+            for a in args {
+                c_args.push(
+                    CString::new(*a)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid arg"))?,
+                );
+            }
+            let mut ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+            ptrs.push(core::ptr::null());
+
+            // SAFETY: fork + immediate child setup + execvp
+            let pid = unsafe { libc::fork() };
+            if pid < 0 {
+                unsafe {
+                    libc::close(master);
+                    libc::close(slave);
+                }
+                return Err(io::Error::last_os_error());
+            }
+            if pid == 0 {
+                unsafe {
+                    libc::close(master);
+                    libc::setsid();
+                    #[cfg(target_os = "linux")]
+                    libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
+                    #[cfg(target_os = "macos")]
+                    libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
+                    libc::dup2(slave, 0);
+                    libc::dup2(slave, 1);
+                    libc::dup2(slave, 2);
+                    if slave > 2 {
+                        libc::close(slave);
+                    }
+                    libc::execvp(c_shell.as_ptr(), ptrs.as_ptr());
+                    libc::_exit(127);
+                }
+            }
+
+            unsafe {
+                libc::close(slave);
+                let flags = libc::fcntl(master, libc::F_GETFL);
+                if flags >= 0 {
+                    libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+            Ok(Self {
+                master_fd: master,
+                child_pid: pid,
+                eof: false,
+                reaped: None,
+            })
+        }
+
+        pub fn raw_fd(&self) -> RawFd {
+            self.master_fd
+        }
+
+        pub fn is_eof(&self) -> bool {
+            self.eof
+        }
+
+        pub fn read_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = unsafe {
+                libc::read(
+                    self.master_fd,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n > 0 {
+                Ok(n as usize)
+            } else if n == 0 {
+                self.eof = true;
+                Ok(0)
+            } else {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EIO) {
+                    self.eof = true;
+                    Ok(0)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+
+        pub fn write_nonblocking(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let n = unsafe {
+                libc::write(
+                    self.master_fd,
+                    bytes.as_ptr() as *const libc::c_void,
+                    bytes.len(),
+                )
+            };
+            if n >= 0 {
+                Ok(n as usize)
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+
+        pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
+            let ws = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            if unsafe { libc::ioctl(self.master_fd, libc::TIOCSWINSZ as _, &ws) } == 0 {
+                let _ = unsafe { libc::kill(-self.child_pid, libc::SIGWINCH) };
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+
+        pub fn signal(&self, sig_code: u8) -> io::Result<()> {
+            let sig = match sig_code {
+                1 => libc::SIGHUP,
+                2 => libc::SIGINT,
+                3 => libc::SIGQUIT,
+                9 => libc::SIGKILL,
+                15 => libc::SIGTERM,
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown signal")),
+            };
+            if unsafe { libc::kill(-self.child_pid, sig) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+
+        pub fn line_mode(&self) -> LineMode {
+            let mut tio: libc::termios = unsafe { core::mem::zeroed() };
+            if unsafe { libc::tcgetattr(self.master_fd, &mut tio) } != 0 {
+                return LineMode::Unknown;
+            }
+            let canon = (tio.c_lflag & libc::ICANON) != 0;
+            let echo = (tio.c_lflag & libc::ECHO) != 0;
+            match (canon, echo) {
+                (true, true) => LineMode::CanonicalEcho,
+                (true, false) => LineMode::CanonicalNoEcho,
+                (false, _) => LineMode::Raw,
+            }
+        }
+
+        pub fn try_wait(&mut self) -> Option<PtyExit> {
+            if self.reaped.is_some() {
+                return self.reaped;
+            }
+            let mut status: libc::c_int = 0;
+            let r = unsafe { libc::waitpid(self.child_pid, &mut status, libc::WNOHANG) };
+            if r > 0 {
+                let ex = if libc::WIFEXITED(status) {
+                    PtyExit::Code(libc::WEXITSTATUS(status) as u32)
+                } else if libc::WIFSIGNALED(status) {
+                    PtyExit::Signal(libc::WTERMSIG(status) as u32)
+                } else {
+                    PtyExit::Code(1)
+                };
+                self.reaped = Some(ex);
+                return self.reaped;
+            }
+            None
+        }
+    }
+
+    impl Drop for PtyProcess {
+        fn drop(&mut self) {
+            if self.reaped.is_none() {
+                unsafe {
+                    libc::kill(-self.child_pid, libc::SIGHUP);
+                    let mut st: libc::c_int = 0;
+                    let _ = libc::waitpid(self.child_pid, &mut st, libc::WNOHANG);
+                }
+            }
+            unsafe {
+                libc::close(self.master_fd);
+            }
+        }
+    }
+
+    /// Raw local TTY guard restoring original termios on drop.
+    pub struct LocalTty {
+        orig: Option<libc::termios>,
+    }
+
+    impl LocalTty {
+        pub fn enter_raw() -> io::Result<Self> {
+            let mut orig: libc::termios = unsafe { core::mem::zeroed() };
+            let is_tty = unsafe { libc::isatty(0) } == 1;
+            if !is_tty {
+                return Ok(Self { orig: None });
+            }
+            if unsafe { libc::tcgetattr(0, &mut orig) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut raw = orig;
+            unsafe { libc::cfmakeraw(&mut raw) };
+            if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { orig: Some(orig) })
+        }
+
+        pub fn size(&self) -> (u16, u16) {
+            let mut ws: libc::winsize = unsafe { core::mem::zeroed() };
+            if unsafe { libc::ioctl(1, libc::TIOCGWINSZ as _, &mut ws) } == 0
+                && ws.ws_row > 0
+                && ws.ws_col > 0
+            {
+                (ws.ws_row, ws.ws_col)
+            } else {
+                (24, 80)
+            }
+        }
+
+        pub fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
+            let mut off = 0usize;
+            while off < bytes.len() {
+                let n = unsafe {
+                    libc::write(1, bytes[off..].as_ptr() as *const libc::c_void, bytes.len() - off)
+                };
+                if n > 0 {
+                    off += n as usize;
+                } else {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for LocalTty {
+        fn drop(&mut self) {
+            if let Some(orig) = self.orig {
+                let _ = self.write_all(b"\x1b[?25h\x1b[0m");
+                unsafe {
+                    libc::tcsetattr(0, libc::TCSANOW, &orig);
+                }
+            }
+        }
+    }
+
+    /// Zero-CPU readiness poll on up to two FDs (e.g. UDP socket + PTY/stdin).
+    pub fn poll_two(fd1: RawFd, fd2: Option<RawFd>, timeout: Duration) -> (bool, bool) {
+        let mut fds = [
+            libc::pollfd {
+                fd: fd1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: fd2.unwrap_or(-1),
+                events: if fd2.is_some() { libc::POLLIN } else { 0 },
+                revents: 0,
+            },
+        ];
+        let nfds: libc::nfds_t = if fd2.is_some() { 2 } else { 1 };
+        let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+        let r = unsafe { libc::poll(fds.as_mut_ptr(), nfds, ms) };
+        if r <= 0 {
+            return (false, false);
+        }
+        (
+            (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0,
+            fd2.is_some()
+                && (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0,
+        )
+    }
+
+    pub fn read_stdin_nonblocking(buf: &mut [u8]) -> io::Result<usize> {
+        let mut pfd = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let r = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if r <= 0 {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let n = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n > 0 {
+            Ok(n as usize)
+        } else if n == 0 {
+            Ok(0)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Creates a new key file exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW`) with mode `0600`.
+    pub fn write_secret_file_0600(path: &str, bytes: &[u8]) -> io::Result<()> {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::{LineMode, PtyExit};
+    use std::ffi::OsStr;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+    use windows_sys::Win32::System::Console::{
+        ClosePseudoConsole, CreatePseudoConsole, GetConsoleMode, GetConsoleScreenBufferInfo,
+        GetNumberOfConsoleInputEvents, GetStdHandle, ReadConsoleInputW, ResizePseudoConsole,
+        SetConsoleMode, CONSOLE_SCREEN_BUFFER_INFO, COORD, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
+        ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        HPCON, INPUT_RECORD, KEY_EVENT, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+        InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
+        EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+        STARTUPINFOEXW,
+    };
+
+    pub struct PtyProcess {
+        hpc: HPCON,
+        in_write: HANDLE,
+        out_read: HANDLE,
+        proc_handle: HANDLE,
+        eof: bool,
+        reaped: Option<PtyExit>,
+    }
+
+    impl PtyProcess {
+        pub fn spawn(shell: &str, args: &[&str], rows: u16, cols: u16) -> io::Result<Self> {
+            unsafe {
+                let mut in_read: HANDLE = core::ptr::null_mut();
+                let mut in_write: HANDLE = core::ptr::null_mut();
+                let mut out_read: HANDLE = core::ptr::null_mut();
+                let mut out_write: HANDLE = core::ptr::null_mut();
+                if CreatePipe(&mut in_read, &mut in_write, core::ptr::null(), 0) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if CreatePipe(&mut out_read, &mut out_write, core::ptr::null(), 0) == 0 {
+                    CloseHandle(in_read);
+                    CloseHandle(in_write);
+                    return Err(io::Error::last_os_error());
+                }
+                let size = COORD {
+                    X: cols as i16,
+                    Y: rows as i16,
+                };
+                let mut hpc: HPCON = 0;
+                let hr = CreatePseudoConsole(size, in_read, out_write, 0, &mut hpc);
+                CloseHandle(in_read);
+                CloseHandle(out_write);
+                if hr != 0 {
+                    CloseHandle(in_write);
+                    CloseHandle(out_read);
+                    return Err(io::Error::from_raw_os_error(hr));
+                }
+
+                let mut attr_size: usize = 0;
+                InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, &mut attr_size);
+                let mut attr_buf = vec![0u8; attr_size];
+                let attr_list = attr_buf.as_mut_ptr() as *mut core::ffi::c_void;
+                if InitializeProcThreadAttributeList(attr_list as _, 1, 0, &mut attr_size) == 0 {
+                    ClosePseudoConsole(hpc);
+                    CloseHandle(in_write);
+                    CloseHandle(out_read);
+                    return Err(io::Error::last_os_error());
+                }
+                if UpdateProcThreadAttribute(
+                    attr_list as _,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                    hpc as *const core::ffi::c_void,
+                    core::mem::size_of::<HPCON>(),
+                    core::ptr::null_mut(),
+                    core::ptr::null(),
+                ) == 0
+                {
+                    DeleteProcThreadAttributeList(attr_list as _);
+                    ClosePseudoConsole(hpc);
+                    CloseHandle(in_write);
+                    CloseHandle(out_read);
+                    return Err(io::Error::last_os_error());
+                }
+
+                let mut si: STARTUPINFOEXW = core::mem::zeroed();
+                si.StartupInfo.cb = core::mem::size_of::<STARTUPINFOEXW>() as u32;
+                si.lpAttributeList = attr_list as _;
+                let mut pi: PROCESS_INFORMATION = core::mem::zeroed();
+
+                let mut cmd = shell.to_owned();
+                for a in args {
+                    cmd.push(' ');
+                    cmd.push_str(a);
+                }
+                let mut cmd_w: Vec<u16> = OsStr::new(&cmd).encode_wide().chain(Some(0)).collect();
+                let ok = CreateProcessW(
+                    core::ptr::null(),
+                    cmd_w.as_mut_ptr(),
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    0,
+                    EXTENDED_STARTUPINFO_PRESENT,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    &si.StartupInfo,
+                    &mut pi,
+                );
+                DeleteProcThreadAttributeList(attr_list as _);
+                if ok == 0 {
+                    ClosePseudoConsole(hpc);
+                    CloseHandle(in_write);
+                    CloseHandle(out_read);
+                    return Err(io::Error::last_os_error());
+                }
+                CloseHandle(pi.hThread);
+                Ok(Self {
+                    hpc,
+                    in_write,
+                    out_read,
+                    proc_handle: pi.hProcess,
+                    eof: false,
+                    reaped: None,
+                })
+            }
+        }
+
+        pub fn is_eof(&self) -> bool {
+            self.eof
+        }
+
+        pub fn read_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            unsafe {
+                let mut avail: u32 = 0;
+                if PeekNamedPipe(
+                    self.out_read,
+                    core::ptr::null_mut(),
+                    0,
+                    core::ptr::null_mut(),
+                    &mut avail,
+                    core::ptr::null_mut(),
+                ) == 0
+                {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                if avail == 0 {
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                let mut read: u32 = 0;
+                let to_read = (buf.len() as u32).min(avail);
+                if ReadFile(
+                    self.out_read,
+                    buf.as_mut_ptr(),
+                    to_read,
+                    &mut read,
+                    core::ptr::null_mut(),
+                ) == 0
+                {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                Ok(read as usize)
+            }
+        }
+
+        pub fn write_nonblocking(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            unsafe {
+                let mut written: u32 = 0;
+                if WriteFile(
+                    self.in_write,
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                    &mut written,
+                    core::ptr::null_mut(),
+                ) == 0
+                {
+                    return Err(io::Error::from_raw_os_error(GetLastError() as i32));
+                }
+                Ok(written as usize)
+            }
+        }
+
+        pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
+            let hr = unsafe {
+                ResizePseudoConsole(
+                    self.hpc,
+                    COORD {
+                        X: cols as i16,
+                        Y: rows as i16,
+                    },
+                )
+            };
+            if hr == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(hr))
+            }
+        }
+
+        pub fn signal(&mut self, sig_code: u8) -> io::Result<()> {
+            match sig_code {
+                2 => {
+                    let _ = self.write_nonblocking(&[0x03])?;
+                    Ok(())
+                }
+                3 => {
+                    let _ = self.write_nonblocking(&[0x1C])?;
+                    Ok(())
+                }
+                1 | 9 | 15 => unsafe {
+                    TerminateProcess(self.proc_handle, 128 + sig_code as u32);
+                    Ok(())
+                },
+                _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown signal")),
+            }
+        }
+
+        pub fn line_mode(&self) -> LineMode {
+            LineMode::Unknown
+        }
+
+        pub fn try_wait(&mut self) -> Option<PtyExit> {
+            if self.reaped.is_some() {
+                return self.reaped;
+            }
+            let mut code: u32 = 0;
+            if unsafe { GetExitCodeProcess(self.proc_handle, &mut code) } != 0
+                && code != STILL_ACTIVE as u32
+            {
+                self.reaped = Some(PtyExit::Code(code));
+                return self.reaped;
+            }
+            None
+        }
+    }
+
+    impl Drop for PtyProcess {
+        fn drop(&mut self) {
+            unsafe {
+                ClosePseudoConsole(self.hpc);
+                CloseHandle(self.in_write);
+                CloseHandle(self.out_read);
+                CloseHandle(self.proc_handle);
+            }
+        }
+    }
+
+    pub struct LocalTty {
+        in_handle: HANDLE,
+        out_handle: HANDLE,
+        orig_in_mode: Option<u32>,
+        orig_out_mode: Option<u32>,
+    }
+
+    impl LocalTty {
+        pub fn enter_raw() -> io::Result<Self> {
+            unsafe {
+                let in_h = GetStdHandle(STD_INPUT_HANDLE);
+                let out_h = GetStdHandle(STD_OUTPUT_HANDLE);
+                let mut orig_in = 0u32;
+                let mut orig_out = 0u32;
+                let got_in = in_h != INVALID_HANDLE_VALUE && GetConsoleMode(in_h, &mut orig_in) != 0;
+                let got_out =
+                    out_h != INVALID_HANDLE_VALUE && GetConsoleMode(out_h, &mut orig_out) != 0;
+                if got_in {
+                    let raw_in = (orig_in
+                        & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT))
+                        | ENABLE_VIRTUAL_TERMINAL_INPUT;
+                    let _ = SetConsoleMode(in_h, raw_in);
+                }
+                if got_out {
+                    let _ = SetConsoleMode(out_h, orig_out | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+                }
+                Ok(Self {
+                    in_handle: in_h,
+                    out_handle: out_h,
+                    orig_in_mode: got_in.then_some(orig_in),
+                    orig_out_mode: got_out.then_some(orig_out),
+                })
+            }
+        }
+
+        pub fn size(&self) -> (u16, u16) {
+            unsafe {
+                let mut info: CONSOLE_SCREEN_BUFFER_INFO = core::mem::zeroed();
+                if GetConsoleScreenBufferInfo(self.out_handle, &mut info) != 0 {
+                    let cols = (info.srWindow.Right - info.srWindow.Left + 1).max(1) as u16;
+                    let rows = (info.srWindow.Bottom - info.srWindow.Top + 1).max(1) as u16;
+                    return (rows, cols);
+                }
+            }
+            (24, 80)
+        }
+
+        pub fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
+            use std::io::Write;
+            let mut out = io::stdout().lock();
+            out.write_all(bytes)?;
+            out.flush()
+        }
+    }
+
+    impl Drop for LocalTty {
+        fn drop(&mut self) {
+            let _ = self.write_all(b"\x1b[?25h\x1b[0m");
+            unsafe {
+                if let Some(m) = self.orig_in_mode {
+                    let _ = SetConsoleMode(self.in_handle, m);
+                }
+                if let Some(m) = self.orig_out_mode {
+                    let _ = SetConsoleMode(self.out_handle, m);
+                }
+            }
+        }
+    }
+
+    pub fn read_stdin_nonblocking(buf: &mut [u8]) -> io::Result<usize> {
+        unsafe {
+            let h = GetStdHandle(STD_INPUT_HANDLE);
+            if h == INVALID_HANDLE_VALUE || h.is_null() {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            // 1. Redirected stdin pipe (non-blocking peek)
+            let mut avail: u32 = 0;
+            if PeekNamedPipe(
+                h,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+                &mut avail,
+                core::ptr::null_mut(),
+            ) != 0
+            {
+                if avail == 0 {
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                let mut read = 0u32;
+                let to_read = (buf.len() as u32).min(avail);
+                if ReadFile(h, buf.as_mut_ptr(), to_read, &mut read, core::ptr::null_mut()) == 0 {
+                    return Ok(0);
+                }
+                return Ok(read as usize);
+            }
+            // 2. Interactive Windows Console (ConHost / Windows Terminal)
+            let mut num_events: u32 = 0;
+            if GetNumberOfConsoleInputEvents(h, &mut num_events) != 0 && num_events > 0 {
+                let mut written = 0usize;
+                let mut pending = num_events.min(64);
+                while pending > 0 && written + 4 <= buf.len() {
+                    let mut rec: INPUT_RECORD = core::mem::zeroed();
+                    let mut got: u32 = 0;
+                    if ReadConsoleInputW(h, &mut rec, 1, &mut got) == 0 || got == 0 {
+                        break;
+                    }
+                    pending -= 1;
+                    if rec.EventType as u32 == KEY_EVENT {
+                        let ke = rec.Event.KeyEvent;
+                        if ke.bKeyDown != 0 {
+                            let u16_ch = ke.uChar.UnicodeChar;
+                            if u16_ch != 0 {
+                                if let Some(ch) = char::from_u32(u16_ch as u32) {
+                                    let encoded = ch.encode_utf8(&mut buf[written..]);
+                                    written += encoded.len();
+                                }
+                            }
+                        }
+                    }
+                }
+                if written > 0 {
+                    return Ok(written);
+                }
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::WouldBlock))
+    }
+
+    pub fn sleep_brief(d: Duration) {
+        std::thread::sleep(d);
+    }
+
+    pub fn write_secret_file_0600(path: &str, bytes: &[u8]) -> io::Result<()> {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    }
+}
+
+pub use imp::{read_stdin_nonblocking, write_secret_file_0600, LocalTty, PtyProcess};
+#[cfg(unix)]
+pub use imp::poll_two;
+#[cfg(windows)]
+pub use imp::sleep_brief;
+
+pub fn default_shell() -> &'static str {
+    #[cfg(unix)]
+    {
+        "/bin/sh"
+    }
+    #[cfg(windows)]
+    {
+        "cmd.exe"
+    }
+}

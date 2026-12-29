@@ -1,0 +1,19 @@
+# Build artifacts
+/next_ssh
+/dist/
+/rust/target/
+/proofs/.lake/
+/proofs/build/
+
+# Secret key material (never commit private keys!)
+*.key
+*.pem
+id_ed25519
+authorized_keys
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

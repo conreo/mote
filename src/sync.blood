@@ -1,0 +1,987 @@
+namespace next_ssh
+
+@derive(Eq, Show)
+pub struct ViewportRow {
+    pub row_id: u64,
+    pub row_gen: u32,
+    pub wrapped: bool,
+    pub runs: Vec<RunDiff>,
+}
+
+@derive(Eq, Show)
+pub struct ViewportState {
+    pub gen: u64,
+    pub rows: u64,
+    pub cols: u64,
+    pub alt_screen: bool,
+    pub cursor_visible: bool,
+    pub allow_predict: bool,
+    pub cursor_row: u64,
+    pub cursor_col: u64,
+    pub cursor_shape: u8,
+    pub scrollback_len: u64,
+    pub grid: Vec<ViewportRow>,
+}
+
+pub fn ViewportRow.empty() -> ViewportRow {
+    ViewportRow { row_id: 0u64, row_gen: 0u32, wrapped: false, runs: [] }
+}
+
+/// Converts a single ViewportRow into plain trimmed text (for verification, scrollback, and tests).
+pub fn ViewportRow.plain_text(r: ViewportRow) -> str {
+    if r.runs.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    let col: u64 = 0u64
+    for run in r.runs {
+        while col < run.start_col {
+            out.push_byte(' ')
+            col += 1u64
+        }
+        out.push_str(run.text)
+        col = run.end_col
+    }
+    out.to_str() ?? ""
+}
+
+/// Checks whether an ASCII byte `expected_ch` sits at display column `target_col` in `row`,
+/// walking runs by display column rather than raw UTF-8 byte offsets (grapheme/wide-char safe).
+pub fn ViewportRow.ascii_at_col(r: ViewportRow, target_col: u64) -> Option<u8> {
+    for run in r.runs {
+        if target_col >= run.start_col && target_col < run.end_col {
+            // Fast path: pure ASCII run where column offset == byte offset
+            let run_cols = run.end_col - run.start_col
+            if run.text.len() == run_cols {
+                let off = target_col - run.start_col
+                return .Some(run.text.byte(off))
+            }
+            // Non-ASCII/wide run: advance by scalar display width
+            let cur_col = run.start_col
+            for cp in run.text.chars() {
+                let w: u64 = ui.tokens.scalar_width(cp)
+                if cur_col == target_col && w == 1u64 && cp >= 0x20u32 && cp <= 0x7Eu32 {
+                    return .Some(cp.to_u8())
+                }
+                cur_col += w
+                if cur_col > target_col {
+                    return .None
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn ViewportState.empty(rows: u64, cols: u64) -> ViewportState {
+    let r = clamp_term_rows(rows)
+    let c = clamp_term_cols(cols)
+    let grid: Vec<ViewportRow> = Vec.with_capacity(r)
+    for _ in 0u64..r {
+        grid.push(ViewportRow.empty())
+    }
+    ViewportState {
+        gen: 0u64,
+        rows: r,
+        cols: c,
+        alt_screen: false,
+        cursor_visible: true,
+        allow_predict: false, // R8: Fail-closed default!
+        cursor_row: 0u64,
+        cursor_col: 0u64,
+        cursor_shape: 0u8,
+        scrollback_len: 0u64,
+        grid: move grid,
+    }
+}
+
+pub fn ViewportState.row_text(s: ViewportState, row: u64) -> str {
+    if row >= s.grid.len() {
+        return ""
+    }
+    s.grid[row].plain_text()
+}
+
+priv fn underline_to_u8(u: vt.Underline) -> u8 {
+    match u {
+        .None => 0u8,
+        .Single => 1u8,
+        .Double => 2u8,
+        .Curly => 3u8,
+        .Dotted => 4u8,
+        .Dashed => 5u8,
+    }
+}
+
+priv fn cursor_shape_to_u8(s: vt.CursorShape) -> u8 {
+    match s {
+        .Block => 0u8,
+        .Underline => 1u8,
+        .Bar => 2u8,
+    }
+}
+
+priv fn style_to_run_style(st: vt.Style) -> RunStyle {
+    RunStyle {
+        fg_raw: st.fg.raw(),
+        bg_raw: st.bg.raw(),
+        attrs: st.attrs,
+        underline: underline_to_u8(st.underline),
+    }
+}
+
+/// Strips any control chars defensively when extracting text from VT runs.
+priv fn sanitize_cell_text(s: str) -> str {
+    if validate_safe_cell_text(s) {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for cp in s.chars() {
+        if cp < 0x20u32 || cp == 0x7Fu32 || (cp >= 0x80u32 && cp <= 0x9Fu32) {
+            out.push_byte(' ')
+        } else {
+            // Re-encode safe scalar as UTF-8
+            if cp < 0x80u32 {
+                out.push_byte(cp.to_u8())
+            } else if cp < 0x800u32 {
+                out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+                out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            } else if cp < 0x10000u32 {
+                out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+                out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            } else {
+                out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+                out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+                out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Captures a normalized `ViewportState` from a `vt.Terminal` snapshot.
+pub fn capture_viewport(t: vt.Terminal, gen: u64, allow_predict: bool, mut snap: vt.Snapshot) -> ViewportState {
+    t.snapshot_into(mut snap)
+    let rows = clamp_term_rows(snap.size.rows)
+    let cols = clamp_term_cols(snap.size.cols)
+    let alt_screen = snap.screen is .Alternate
+    let effective_predict = allow_predict && !alt_screen
+    let (cursor_visible, cursor_row, cursor_col, cursor_shape) = match snap.cursor {
+        .Visible { row, col, shape, .. } => {
+            let cr = if row >= rows { rows - 1u64 } else { row }
+            let cc = if col > cols { cols } else { col }
+            (true, cr, cc, cursor_shape_to_u8(shape))
+        }
+        .Hidden | .ScrolledAway => (false, 0u64, 0u64, 0u8),
+    }
+    let grid: Vec<ViewportRow> = Vec.with_capacity(rows)
+    for r in 0u64..snap.rows.len() {
+        let sr = snap.rows[r]
+        let runs: Vec<RunDiff> = Vec.with_capacity(sr.runs.len())
+        for run in sr.runs {
+            if run.start_col < run.end_col && run.end_col <= cols {
+                runs.push(RunDiff {
+                    start_col: run.start_col,
+                    end_col: run.end_col,
+                    style: style_to_run_style(run.style),
+                    text: sanitize_cell_text(run.text),
+                })
+            }
+        }
+        grid.push(ViewportRow {
+            row_id: sr.key.id.raw(),
+            row_gen: sr.key.gen.raw(),
+            wrapped: sr.wrapped,
+            runs: move runs,
+        })
+    }
+    ViewportState {
+        gen,
+        rows,
+        cols,
+        alt_screen,
+        cursor_visible,
+        allow_predict: effective_predict,
+        cursor_row,
+        cursor_col,
+        cursor_shape,
+        scrollback_len: snap.scroll.scrollback_len,
+        grid: move grid,
+    }
+}
+
+priv fn detect_scroll_up(base: ViewportState, target: ViewportState) -> i64 {
+    if base.rows != target.rows || base.cols != target.cols || base.alt_screen != target.alt_screen {
+        return 0i64
+    }
+    let rows = target.rows
+    if rows < 2u64 || target.grid[0u64].row_id == 0u64 {
+        return 0i64
+    }
+    let first_id = target.grid[0u64].row_id
+    for k in 1u64..rows {
+        if base.grid[k].row_id == first_id {
+            let overlap = rows - k
+            let matched = for i in 0u64..overlap {
+                if base.grid[k + i].row_id != target.grid[i].row_id {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                return k.to_i64()
+            }
+        }
+    }
+    0i64
+}
+
+/// Computes a minimal `StateDiff` transforming `base` into `target`.
+pub fn compute_state_diff(
+    base: ViewportState,
+    target: ViewportState,
+    echo_input_seq: u64,
+    force_full: bool,
+) -> StateDiff {
+    let full_sync = force_full
+        || base.gen == 0u64
+        || base.rows != target.rows
+        || base.cols != target.cols
+        || base.alt_screen != target.alt_screen
+    let dirty_rows: Vec<RowDiff> = []
+    if full_sync {
+        for r in 0u64..target.grid.len() {
+            let row = target.grid[r]
+            if !row.runs.is_empty() || row.wrapped {
+                dirty_rows.push(RowDiff {
+                    row_idx: r,
+                    wrapped: row.wrapped,
+                    runs: row.runs.clone(),
+                })
+            }
+        }
+        return StateDiff {
+            base_gen: 0u64,
+            target_gen: target.gen,
+            echo_input_seq,
+            rows: target.rows,
+            cols: target.cols,
+            alt_screen: target.alt_screen,
+            full_sync: true,
+            cursor_visible: target.cursor_visible,
+            allow_predict: target.allow_predict,
+            cursor_row: target.cursor_row,
+            cursor_col: target.cursor_col,
+            cursor_shape: target.cursor_shape,
+            scrollback_len: target.scrollback_len,
+            scroll_delta: 0i64,
+            dirty_rows: move dirty_rows,
+        }
+    }
+
+    let scroll_delta = detect_scroll_up(base, target)
+    let shift: u64 = if scroll_delta > 0i64 { scroll_delta.to_u64() } else { 0u64 }
+    let rows = target.rows
+    for r in 0u64..rows {
+        let trow = target.grid[r]
+        let same_as_shifted = if r + shift < rows {
+            let brow = base.grid[r + shift]
+            brow.wrapped == trow.wrapped && brow.runs == trow.runs
+        } else {
+            !trow.wrapped && trow.runs.is_empty()
+        }
+        if !same_as_shifted {
+            dirty_rows.push(RowDiff {
+                row_idx: r,
+                wrapped: trow.wrapped,
+                runs: trow.runs.clone(),
+            })
+        }
+    }
+
+    StateDiff {
+        base_gen: base.gen,
+        target_gen: target.gen,
+        echo_input_seq,
+        rows: target.rows,
+        cols: target.cols,
+        alt_screen: target.alt_screen,
+        full_sync: false,
+        cursor_visible: target.cursor_visible,
+        allow_predict: target.allow_predict,
+        cursor_row: target.cursor_row,
+        cursor_col: target.cursor_col,
+        cursor_shape: target.cursor_shape,
+        scrollback_len: target.scrollback_len,
+        scroll_delta,
+        dirty_rows: move dirty_rows,
+    }
+}
+
+/// Applies a validated `StateDiff` to `state`. Returns `true` if applied.
+pub fn apply_state_diff(mut state: ViewportState, d: StateDiff) -> bool {
+    if d.target_gen <= state.gen {
+        return false
+    }
+    if !d.full_sync && d.base_gen != state.gen {
+        return false
+    }
+    if d.full_sync || state.rows != d.rows || state.cols != d.cols || state.alt_screen != d.alt_screen {
+        let fresh: Vec<ViewportRow> = Vec.with_capacity(d.rows)
+        for _ in 0u64..d.rows {
+            fresh.push(ViewportRow.empty())
+        }
+        state.grid = move fresh
+        state.rows = d.rows
+        state.cols = d.cols
+        state.alt_screen = d.alt_screen
+    } else if d.scroll_delta > 0i64 {
+        let k = d.scroll_delta.to_u64()
+        let rows = state.rows
+        if k >= rows {
+            for r in 0u64..rows {
+                state.grid[r] = ViewportRow.empty()
+            }
+        } else {
+            for r in 0u64..(rows - k) {
+                state.grid[r] = state.grid[r + k].clone()
+            }
+            for r in (rows - k)..rows {
+                state.grid[r] = ViewportRow.empty()
+            }
+        }
+    }
+    for row in d.dirty_rows {
+        if row.row_idx < state.grid.len() {
+            state.grid[row.row_idx] = ViewportRow {
+                row_id: 0u64,
+                row_gen: 0u32,
+                wrapped: row.wrapped,
+                runs: row.runs.clone(),
+            }
+        }
+    }
+    state.gen = d.target_gen
+    state.cursor_visible = d.cursor_visible
+    state.allow_predict = d.allow_predict && !d.alt_screen
+    state.cursor_row = d.cursor_row
+    state.cursor_col = d.cursor_col
+    state.cursor_shape = d.cursor_shape
+    state.scrollback_len = d.scrollback_len
+    true
+}
+
+/// Server-side state-sync manager wrapping Blood's pure `vt.Terminal`.
+pub struct StateSyncServer {
+    pub term: vt.Terminal,
+    priv snap_scratch: vt.Snapshot,
+    pub current_gen: u64,
+    pub max_sent_gen: u64,
+    pub acked_gen: u64,
+    pub allow_predict: bool,
+    priv acked_state: ViewportState,
+    priv sent_history: Vec<ViewportState>,
+    priv emitted_gens: Vec<u64>,
+    pub raw_bytes_fed: u64,
+    pub feed_events: u64,
+}
+
+pub fn StateSyncServer.new(rows: u64, cols: u64) -> StateSyncServer {
+    let r = clamp_term_rows(rows)
+    let c = clamp_term_cols(cols)
+    let term = vt.Terminal.new(r, c)
+    StateSyncServer {
+        term: move term,
+        snap_scratch: vt.Snapshot.empty(),
+        current_gen: 1u64,
+        max_sent_gen: 0u64,
+        acked_gen: 0u64,
+        allow_predict: false, // R8: Fail-closed default!
+        acked_state: ViewportState.empty(r, c),
+        sent_history: [],
+        emitted_gens: [],
+        raw_bytes_fed: 0u64,
+        feed_events: 0u64,
+    }
+}
+
+pub fn StateSyncServer.feed(mut s: StateSyncServer, bytes: [u8]) {
+    if bytes.is_empty() {
+        return
+    }
+    s.term.feed(bytes)
+    s.raw_bytes_fed += bytes.len()
+    s.feed_events += 1u64
+    s.current_gen += 1u64
+}
+
+pub fn StateSyncServer.set_allow_predict(mut s: StateSyncServer, allow: bool) {
+    let effective = allow && !s.term.is_alt_screen()
+    if effective != s.allow_predict {
+        s.allow_predict = effective
+        s.current_gen += 1u64
+    }
+}
+
+pub fn StateSyncServer.resize(mut s: StateSyncServer, rows: u64, cols: u64) {
+    let r = clamp_term_rows(rows)
+    let c = clamp_term_cols(cols)
+    if r == s.term.rows() && c == s.term.cols() {
+        return
+    }
+    s.term.resize(r, c)
+    s.current_gen += 1u64
+}
+
+pub fn StateSyncServer.has_unsynced_changes(s: StateSyncServer) -> bool {
+    s.current_gen > s.acked_gen
+}
+
+/// R15: Validates `ack_gen` strictly against actually emitted generations; rejects unsent or future ACKs!
+pub fn StateSyncServer.on_client_ack(mut s: StateSyncServer, ack_gen: u64) -> bool {
+    if ack_gen <= s.acked_gen || ack_gen > s.max_sent_gen {
+        return false
+    }
+    let was_emitted = for g in s.emitted_gens {
+        if g == ack_gen { break true }
+    } else {
+        false
+    }
+    if !was_emitted {
+        return false
+    }
+    s.acked_gen = ack_gen
+    let found_idx: Option<u64> = for i in 0u64..s.sent_history.len() {
+        if s.sent_history[i].gen == ack_gen {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    if found_idx is .Some(idx) {
+        s.acked_state = s.sent_history[idx].clone()
+        let kept: Vec<ViewportState> = []
+        for i in 0u64..s.sent_history.len() {
+            if s.sent_history[i].gen > ack_gen {
+                kept.push(s.sent_history[i].clone())
+            }
+        }
+        s.sent_history = move kept
+    }
+    // Prune emitted_gens <= ack_gen
+    let kept_g: Vec<u64> = []
+    for g in s.emitted_gens {
+        if g > ack_gen { kept_g.push(g) }
+    }
+    s.emitted_gens = move kept_g
+    true
+}
+
+/// Captures current server viewport and computes a minimal `StateDiff` against `acked_state`
+/// WITHOUT marking it ACK-eligible yet (caller calls `mark_emitted` ONLY after emission succeeds! R7/R15).
+pub fn StateSyncServer.prepare_diff(mut s: StateSyncServer, echo_input_seq: u64) -> (StateDiff, ViewportState) {
+    let cur = capture_viewport(s.term, s.current_gen, s.allow_predict, mut s.snap_scratch)
+    s.term.clear_dirty()
+    let force_full = s.acked_gen == 0u64 || s.acked_state.gen != s.acked_gen
+    let diff = compute_state_diff(s.acked_state, cur, echo_input_seq, force_full)
+    (move diff, move cur)
+}
+
+/// Records `cur` as an actually emitted generation eligible for client ACK (R15).
+pub fn StateSyncServer.mark_emitted(mut s: StateSyncServer, move cur: ViewportState) {
+    if cur.gen > s.max_sent_gen {
+        s.max_sent_gen = cur.gen
+    }
+    let in_emitted = for g in s.emitted_gens {
+        if g == cur.gen { break true }
+    } else {
+        false
+    }
+    if !in_emitted {
+        if s.emitted_gens.len() >= 64u64 {
+            let trimmed_g: Vec<u64> = []
+            for i in 1u64..s.emitted_gens.len() {
+                trimmed_g.push(s.emitted_gens[i])
+            }
+            s.emitted_gens = move trimmed_g
+        }
+        s.emitted_gens.push(cur.gen)
+    }
+    let already = for i in 0u64..s.sent_history.len() {
+        if s.sent_history[i].gen == cur.gen {
+            break true
+        }
+    } else {
+        false
+    }
+    if !already {
+        if s.sent_history.len() >= 8u64 {
+            let trimmed: Vec<ViewportState> = []
+            for i in 1u64..s.sent_history.len() {
+                trimmed.push(s.sent_history[i].clone())
+            }
+            s.sent_history = move trimmed
+        }
+        s.sent_history.push(move cur)
+    }
+}
+
+/// R9: Lazily serves up to `count` sanitized scrollback lines starting at `start_line`,
+/// redacting any cells carrying `vt.ATTR_HIDDEN` so concealed content never leaks via scrollback!
+pub fn StateSyncServer.fetch_scrollback(mut s: StateSyncServer, start_line: u64, count: u64) -> Vec<str> {
+    let total = s.term.scrollback_len()
+    if start_line >= total || count == 0u64 {
+        return []
+    }
+    let avail = total - start_line
+    let n = if count < avail { count } else { avail }
+    let capped = if n > MAX_SCROLLBACK_BATCH { MAX_SCROLLBACK_BATCH } else { n }
+    let out: Vec<str> = Vec.with_capacity(capped)
+    let vrows = s.term.rows()
+    let snap = vt.Snapshot.empty()
+    let fetched: u64 = 0u64
+    while fetched < capped {
+        let abs_row = start_line + fetched
+        let offset = total - abs_row
+        s.term.scroll(.Bottom)
+        s.term.scroll(.Delta(offset.to_i64()))
+        s.term.snapshot_into(mut snap)
+        let batch_max = if vrows < (capped - fetched) { vrows } else { capped - fetched }
+        let take_rows = if batch_max < snap.rows.len() { batch_max } else { snap.rows.len() }
+        if take_rows == 0u64 {
+            break
+        }
+        for r in 0u64..take_rows {
+            let sr = snap.rows[r]
+            let line_buf = std.bytes.Bytes.new()
+            let col: u64 = 0u64
+            for run in sr.runs {
+                while col < run.start_col {
+                    line_buf.push_byte(' ')
+                    col += 1u64
+                }
+                if (run.style.attrs & vt.ATTR_HIDDEN) != 0u16 {
+                    let w = run.end_col - run.start_col
+                    for _ in 0u64..w { line_buf.push_byte(' ') }
+                } else {
+                    line_buf.push_str(sanitize_cell_text(run.text))
+                }
+                col = run.end_col
+            }
+            out.push(line_buf.to_str() ?? "")
+            fetched += 1u64
+        }
+    }
+    s.term.scroll(.Bottom)
+    out
+}
+
+/// Drains VT reply bytes (e.g., DSR/DA/cursor position replies) for forwarding to the PTY.
+pub fn StateSyncServer.drain_vt_replies(mut s: StateSyncServer) -> Vec<Vec<u8>> {
+    let evs: Vec<vt.Event> = []
+    s.term.drain_events(mut evs)
+    let replies: Vec<Vec<u8>> = []
+    for ev in move evs {
+        if ev is .Reply(bs) {
+            if !bs.is_empty() {
+                replies.push(std.bytes.Bytes.into_vec(move bs))
+            }
+        }
+    }
+    replies
+}
+
+// ============================================================================
+// Client-side Bounded StateChunk Reassembler (R7 + N3: immutable transfer_id, up to 512 chunks)
+// ============================================================================
+
+pub struct ChunkAssembler {
+    pub transfer_id: u64,
+    pub target_gen: u64,
+    pub chunk_count: u16,
+    pub compressed: bool,
+    pub received_count: u16,
+    priv received_mask: [u64; 8],
+    priv slots: Vec<Vec<u8>>,
+    pub total_bytes: u64,
+}
+
+pub fn ChunkAssembler.new() -> ChunkAssembler {
+    ChunkAssembler {
+        transfer_id: 0u64,
+        target_gen: 0u64,
+        chunk_count: 0u16,
+        compressed: false,
+        received_count: 0u16,
+        received_mask: [0u64; 8],
+        slots: [],
+        total_bytes: 0u64,
+    }
+}
+
+pub fn ChunkAssembler.reset(mut a: ChunkAssembler) {
+    a.transfer_id = 0u64
+    a.target_gen = 0u64
+    a.chunk_count = 0u16
+    a.compressed = false
+    a.received_count = 0u16
+    a.received_mask = [0u64; 8]
+    a.slots.clear()
+    a.total_bytes = 0u64
+}
+
+/// Accepts one authenticated `StateChunk` keyed by immutable `transfer_id` (N3).
+/// Returns `Some((target_gen, assembled_bytes, compressed))` once all chunks arrive.
+pub fn ChunkAssembler.push(
+    mut a: ChunkAssembler,
+    ch: StateChunk,
+    current_viewport_gen: u64,
+) -> Option<(u64, Vec<u8>, bool)> {
+    if ch.transfer_id == 0u64
+        || ch.target_gen <= current_viewport_gen
+        || ch.chunk_count == 0u16
+        || ch.chunk_count.to_u64() > MAX_STATE_CHUNKS
+        || ch.chunk_idx >= ch.chunk_count
+    {
+        return .None
+    }
+    if ch.transfer_id < a.transfer_id {
+        return .None
+    }
+    if ch.transfer_id > a.transfer_id {
+        a.transfer_id = ch.transfer_id
+        a.target_gen = ch.target_gen
+        a.chunk_count = ch.chunk_count
+        a.compressed = ch.compressed
+        a.received_count = 0u16
+        a.received_mask = [0u64; 8]
+        a.total_bytes = 0u64
+        let slots: Vec<Vec<u8>> = Vec.with_capacity(ch.chunk_count.to_u64())
+        for _ in 0u64..ch.chunk_count.to_u64() {
+            slots.push([])
+        }
+        a.slots = move slots
+    } else if a.target_gen != ch.target_gen || a.chunk_count != ch.chunk_count || a.compressed != ch.compressed {
+        return .None
+    }
+
+    let word_idx = ch.chunk_idx.to_u64() / 64u64
+    let bit_off = ch.chunk_idx.to_u64() % 64u64
+    let bit = 1u64 << bit_off
+    if (a.received_mask[word_idx] & bit) == 0u64 {
+        if a.total_bytes + ch.data.len() > MAX_DECOMPRESSED_FRAME {
+            a.reset()
+            return .None
+        }
+        a.received_mask[word_idx] = a.received_mask[word_idx] | bit
+        a.received_count += 1u16
+        a.total_bytes += ch.data.len()
+        a.slots[ch.chunk_idx.to_u64()] = ch.data.clone()
+    }
+
+    if a.received_count == a.chunk_count {
+        let assembled = std.bytes.Bytes.with_capacity(a.total_bytes)
+        for i in 0u64..a.chunk_count.to_u64() {
+            assembled.push_bytes(a.slots[i].view_of())
+        }
+        let was_comp = a.compressed
+        let tgen = a.target_gen
+        a.reset()
+        return .Some((tgen, std.bytes.Bytes.into_vec(move assembled), was_comp))
+    }
+    .None
+}
+
+// ============================================================================
+// Client-side Predictive Local Echo (R8 + R18) & Safe Minimal ANSI Renderer (R9)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct PredictedChar {
+    pub input_seq: u64,
+    pub row: u64,
+    pub col: u64,
+    pub ch: u8,
+}
+
+@derive(Eq, Show)
+pub struct PredictiveEcho {
+    pub enabled: bool,
+    pub allow_predict: bool,
+    pub threshold_rtt_us: u64,
+    pub overlay_gen: u64,
+    pub pending: Vec<PredictedChar>,
+    pub predictions_made: u64,
+    pub predictions_confirmed: u64,
+    pub predictions_rolled_back: u64,
+}
+
+pub fn PredictiveEcho.new() -> PredictiveEcho {
+    PredictiveEcho {
+        enabled: false,
+        allow_predict: false, // R8: Fail-closed default until server positively authorizes!
+        threshold_rtt_us: 50_000u64,
+        overlay_gen: 0u64,
+        pending: [],
+        predictions_made: 0u64,
+        predictions_confirmed: 0u64,
+        predictions_rolled_back: 0u64,
+    }
+}
+
+pub fn PredictiveEcho.clear_pending(mut p: PredictiveEcho) {
+    if !p.pending.is_empty() {
+        p.pending.clear()
+        p.overlay_gen += 1u64
+    }
+}
+
+pub fn PredictiveEcho.update_rtt(mut p: PredictiveEcho, srtt_us: u64) {
+    let next = p.allow_predict && srtt_us >= p.threshold_rtt_us
+    p.enabled = next
+    if !next {
+        p.clear_pending()
+    }
+}
+
+pub fn PredictiveEcho.set_allow_predict(mut p: PredictiveEcho, allow: bool, srtt_us: u64) {
+    p.allow_predict = allow
+    p.enabled = allow && srtt_us >= p.threshold_rtt_us
+    if !p.enabled {
+        p.clear_pending()
+    }
+}
+
+/// Speculatively records printable ASCII keystrokes strictly within declared viewport bounds.
+pub fn PredictiveEcho.on_local_input(
+    mut p: PredictiveEcho,
+    input_seq: u64,
+    bytes: [u8],
+    viewport: ViewportState,
+) {
+    if !p.enabled || !viewport.allow_predict || viewport.alt_screen || !viewport.cursor_visible {
+        return
+    }
+    let cur_row = viewport.cursor_row
+    let cur_col = viewport.cursor_col + p.pending.len()
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b >= 0x20u8 && b <= 0x7Eu8 {
+            if cur_row < viewport.rows && cur_col < viewport.cols {
+                p.pending.push(PredictedChar { input_seq, row: cur_row, col: cur_col, ch: b })
+                p.predictions_made += 1u64
+                p.overlay_gen += 1u64
+                cur_col += 1u64
+            }
+        } else if b == 0x7Fu8 || b == 0x08u8 {
+            if !p.pending.is_empty() {
+                let _ = try {
+                    let _ = p.pending.pop()?
+                    true
+                } catch {
+                    NotFound => false
+                }
+                p.overlay_gen += 1u64
+                if cur_col > 0u64 { cur_col -= 1u64 }
+            }
+        } else {
+            p.clear_pending()
+            return
+        }
+    }
+}
+
+/// Retires confirmed predictions using grapheme/column-aware cell lookup and rolls back on mismatch.
+pub fn PredictiveEcho.on_server_state(
+    mut p: PredictiveEcho,
+    echo_input_seq: u64,
+    viewport: ViewportState,
+    srtt_us: u64,
+) {
+    p.set_allow_predict(viewport.allow_predict && !viewport.alt_screen, srtt_us)
+    if p.pending.is_empty() {
+        return
+    }
+    let remaining: Vec<PredictedChar> = []
+    let mismatch = false
+    let changed = false
+    for pred in p.pending {
+        if pred.row >= viewport.rows || pred.col >= viewport.cols {
+            mismatch = true
+            changed = true
+            p.predictions_rolled_back += 1u64
+        } else if pred.input_seq <= echo_input_seq {
+            changed = true
+            let ok = viewport.grid[pred.row].ascii_at_col(pred.col) == .Some(pred.ch)
+            if ok {
+                p.predictions_confirmed += 1u64
+            } else {
+                mismatch = true
+                p.predictions_rolled_back += 1u64
+            }
+        } else {
+            remaining.push(pred)
+        }
+    }
+    if mismatch {
+        p.predictions_rolled_back += remaining.len()
+        p.pending.clear()
+        p.overlay_gen += 1u64
+    } else {
+        p.pending = move remaining
+        if changed {
+            p.overlay_gen += 1u64
+        }
+    }
+}
+
+priv fn push_sgr_color(mut out: std.bytes.Bytes, raw: u32, is_bg: bool) {
+    let packed = ui.tokens.PackedColor.from_raw(raw)
+    let col = vt.Color.from_packed(packed)
+    match col {
+        .Default => {
+            out.push_str(if is_bg { ";49" } else { ";39" })
+        }
+        .Indexed(idx) => {
+            out.push_str(if is_bg { ";48;5;" } else { ";38;5;" })
+            out.push_u64(idx.to_u64())
+        }
+        .Rgb { r, g, b } => {
+            out.push_str(if is_bg { ";48;2;" } else { ";38;2;" })
+            out.push_u64(r.to_u64())
+            out.push_byte(';')
+            out.push_u64(g.to_u64())
+            out.push_byte(';')
+            out.push_u64(b.to_u64())
+        }
+    }
+}
+
+/// R9: Uses canonical `vt.ATTR_*` constants (fixing reverse/blink/hidden/strike).
+priv fn push_run_style(mut out: std.bytes.Bytes, st: RunStyle) {
+    out.push_str("\x1b[0")
+    if (st.attrs & vt.ATTR_BOLD) != 0u16 { out.push_str(";1") }
+    if (st.attrs & vt.ATTR_DIM) != 0u16 { out.push_str(";2") }
+    if (st.attrs & vt.ATTR_ITALIC) != 0u16 { out.push_str(";3") }
+    if (st.attrs & vt.ATTR_BLINK) != 0u16 { out.push_str(";5") }
+    if (st.attrs & vt.ATTR_REVERSE) != 0u16 { out.push_str(";7") }
+    if (st.attrs & vt.ATTR_HIDDEN) != 0u16 { out.push_str(";8") }
+    if (st.attrs & vt.ATTR_STRIKE) != 0u16 { out.push_str(";9") }
+    if (st.attrs & vt.ATTR_OVERLINE) != 0u16 { out.push_str(";53") }
+    if st.underline != 0u8 { out.push_str(";4") }
+    if st.fg_raw != 0u32 { push_sgr_color(mut out, st.fg_raw, false) }
+    if st.bg_raw != 0u32 { push_sgr_color(mut out, st.bg_raw, true) }
+    out.push_byte('m')
+}
+
+/// Renders the current `ViewportState` + speculative `PredictiveEcho` overlay to minimal ANSI bytes.
+/// Defensively suppresses `ATTR_HIDDEN` content and refuses to emit any control bytes from wire text.
+pub fn render_viewport_ansi(
+    state: ViewportState,
+    predict: PredictiveEcho,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("\x1b[?25l")
+    for r in 0u64..state.grid.len() {
+        // N7: Erase full row BEFORE drawing so writing into the last column is never erased!
+        out.push_str("\x1b[")
+        out.push_u64(r + 1u64)
+        out.push_str(";1H\x1b[0m\x1b[2K")
+        let row = state.grid[r]
+        let cur_col: u64 = 0u64
+        for run in row.runs {
+            if run.start_col >= state.cols || run.end_col > state.cols || run.start_col >= run.end_col {
+                continue
+            }
+            if run.start_col > cur_col {
+                out.push_str("\x1b[")
+                out.push_u64(r + 1u64)
+                out.push_byte(';')
+                out.push_u64(run.start_col + 1u64)
+                out.push_byte('H')
+            }
+            push_run_style(mut out, run.style)
+            if (run.style.attrs & vt.ATTR_HIDDEN) != 0u16 {
+                let width = run.end_col - run.start_col
+                for _ in 0u64..width {
+                    out.push_byte(' ')
+                }
+            } else {
+                out.push_str(sanitize_cell_text(run.text))
+            }
+            cur_col = run.end_col
+        }
+        out.push_str("\x1b[0m")
+    }
+    if !predict.pending.is_empty() && state.allow_predict && !state.alt_screen {
+        out.push_str("\x1b[0;4m")
+        for pred in predict.pending {
+            if pred.row < state.rows && pred.col < state.cols && pred.ch >= 0x20u8 && pred.ch <= 0x7Eu8 {
+                out.push_str("\x1b[")
+                out.push_u64(pred.row + 1u64)
+                out.push_byte(';')
+                out.push_u64(pred.col + 1u64)
+                out.push_byte('H')
+                out.push_byte(pred.ch)
+            }
+        }
+        out.push_str("\x1b[0m")
+    }
+    if state.cursor_visible && state.rows > 0u64 && state.cols > 0u64 {
+        let raw_col = if !predict.pending.is_empty() && state.allow_predict && !state.alt_screen {
+            let last = predict.pending[predict.pending.len() - 1u64]
+            last.col + 1u64
+        } else {
+            state.cursor_col
+        }
+        let final_row = if state.cursor_row < state.rows { state.cursor_row } else { state.rows - 1u64 }
+        let final_col = if raw_col < state.cols { raw_col } else { state.cols - 1u64 }
+        out.push_str("\x1b[")
+        out.push_u64(final_row + 1u64)
+        out.push_byte(';')
+        out.push_u64(final_col + 1u64)
+        out.push_str("H\x1b[?25h")
+    }
+}
+
+/// Renders a lazy scrollback page overlay (with status bar) onto the client terminal (R17).
+pub fn render_scrollback_overlay_ansi(
+    rows: u64,
+    cols: u64,
+    start_line: u64,
+    total_lines: u64,
+    lines: [str],
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("\x1b[?25l")
+    let body_rows = if rows > 1u64 { rows - 1u64 } else { 1u64 }
+    for r in 0u64..body_rows {
+        // N7: Erase full row BEFORE drawing!
+        out.push_str("\x1b[")
+        out.push_u64(r + 1u64)
+        out.push_str(";1H\x1b[0m\x1b[2K")
+        if r < lines.len() {
+            let safe = sanitize_cell_text(lines[r])
+            let emitted: u64 = 0u64
+            for cp in safe.chars() {
+                let w: u64 = ui.tokens.scalar_width(cp)
+                if emitted + w > cols { break }
+                if cp < 0x80u32 {
+                    out.push_byte(cp.to_u8())
+                } else {
+                    out.push_byte('?')
+                }
+                emitted += w
+            }
+        }
+    }
+    if rows > 1u64 {
+        out.push_str("\x1b[")
+        out.push_u64(rows)
+        out.push_str(";1H\x1b[2K\x1b[7m [SCROLLBACK lines ${start_line}..${start_line + lines.len()} / ${total_lines} — PgUp/PgDn to browse, Esc to return] \x1b[0m")
+    }
+}

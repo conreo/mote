@@ -1,0 +1,992 @@
+// MOTE/2 Next-Gen Features & Multi-Session Persistent Daemon Core:
+// - Extension frames: binary-clean `exec`, `-L/-R/-D` TCP forwarding, `mote cp` bulk transfer,
+//   lazy content-addressed `BlobStore`, Human <-> AI Agent dual-mode semantic stream & handoff, Rekey
+// - Multi-session CID-routed `Mote2DaemonHub` with persistent named sessions & multiplayer RBAC
+// - TCP/443 length-prefixed framing fallback (`TcpFrameBuffer`)
+namespace next_ssh
+
+pub const V2_FRAME_EXEC_REQ: u8 = 0x20u8
+pub const V2_FRAME_EXEC_DATA: u8 = 0x21u8
+pub const V2_FRAME_EXEC_EXIT: u8 = 0x22u8
+pub const V2_FRAME_CHAN_OPEN: u8 = 0x23u8
+pub const V2_FRAME_CHAN_DATA: u8 = 0x24u8
+pub const V2_FRAME_CHAN_CLOSE: u8 = 0x25u8
+pub const V2_FRAME_BLOB_NOTICE: u8 = 0x26u8
+pub const V2_FRAME_BLOB_FETCH: u8 = 0x27u8
+pub const V2_FRAME_BLOB_CHUNK: u8 = 0x28u8
+pub const V2_FRAME_AGENT_SYNC: u8 = 0x29u8
+pub const V2_FRAME_AGENT_HANDOFF: u8 = 0x2Au8
+pub const V2_FRAME_REKEY: u8 = 0x2Bu8
+
+pub const STREAM_STDIN: u8 = 0u8
+pub const STREAM_STDOUT: u8 = 1u8
+pub const STREAM_STDERR: u8 = 2u8
+
+pub const CHAN_KIND_TCP_FWD: u8 = 1u8
+pub const CHAN_KIND_BULK_CP: u8 = 2u8
+
+pub const OWNER_HUMAN: u8 = 0u8
+pub const OWNER_AGENT: u8 = 1u8
+pub const OWNER_SHARED: u8 = 2u8
+
+pub const MAX_V2_EXT_DATA: u64 = 1024u64
+pub const MAX_BLOB_STORE_ITEMS: u64 = 64u64
+pub const MAX_BLOB_SIZE: u64 = 4_194_304u64
+
+pub enum Mote2Frame {
+    ExecReq { req_id: u64, command: str },
+    ExecData { req_id: u64, stream: u8, eof: bool, data: Vec<u8> },
+    ExecExit { req_id: u64, exit_code: u32 },
+    ChanOpen { chan_id: u64, kind: u8, target_host: str, target_port: u16 },
+    ChanData { chan_id: u64, offset: u64, eof: bool, data: Vec<u8> },
+    ChanClose { chan_id: u64, code: u32 },
+    BlobNotice { hash: [u8; 32], total_len: u64, summary: str },
+    BlobFetch { hash: [u8; 32], offset: u64, max_len: u32 },
+    BlobChunk { hash: [u8; 32], offset: u64, eof: bool, data: Vec<u8> },
+    AgentSync { gen: u64, cwd: str, has_exit: bool, exit_code: u32, control_owner: u8, clean_text: str },
+    AgentHandoff { new_owner: u8 },
+    Rekey { new_epoch: u32 },
+}
+
+pub fn encode_mote2_frame(f: Mote2Frame, mut out: std.bytes.Bytes) {
+    match f {
+        .ExecReq { req_id, command } => {
+            out.push_byte(V2_FRAME_EXEC_REQ)
+            encode_varint(mut out, req_id)
+            let cb = std.bytes.of_str(command)
+            encode_varint(mut out, cb.len())
+            out.push_bytes(cb.view_of())
+        }
+        .ExecData { req_id, stream, eof, data } => {
+            out.push_byte(V2_FRAME_EXEC_DATA)
+            encode_varint(mut out, req_id)
+            out.push_byte(stream)
+            out.push_byte(if eof { 1u8 } else { 0u8 })
+            encode_varint(mut out, data.len())
+            out.push_bytes(data.view_of())
+        }
+        .ExecExit { req_id, exit_code } => {
+            out.push_byte(V2_FRAME_EXEC_EXIT)
+            encode_varint(mut out, req_id)
+            encode_varint(mut out, exit_code.to_u64())
+        }
+        .ChanOpen { chan_id, kind, target_host, target_port } => {
+            out.push_byte(V2_FRAME_CHAN_OPEN)
+            encode_varint(mut out, chan_id)
+            out.push_byte(kind)
+            let hb = std.bytes.of_str(target_host)
+            encode_varint(mut out, hb.len())
+            out.push_bytes(hb.view_of())
+            out.push_u16_le(target_port)
+        }
+        .ChanData { chan_id, offset, eof, data } => {
+            out.push_byte(V2_FRAME_CHAN_DATA)
+            encode_varint(mut out, chan_id)
+            encode_varint(mut out, offset)
+            out.push_byte(if eof { 1u8 } else { 0u8 })
+            encode_varint(mut out, data.len())
+            out.push_bytes(data.view_of())
+        }
+        .ChanClose { chan_id, code } => {
+            out.push_byte(V2_FRAME_CHAN_CLOSE)
+            encode_varint(mut out, chan_id)
+            encode_varint(mut out, code.to_u64())
+        }
+        .BlobNotice { hash, total_len, summary } => {
+            out.push_byte(V2_FRAME_BLOB_NOTICE)
+            out.push_bytes(hash[0u64..32u64])
+            encode_varint(mut out, total_len)
+            let sb = std.bytes.of_str(summary)
+            encode_varint(mut out, sb.len())
+            out.push_bytes(sb.view_of())
+        }
+        .BlobFetch { hash, offset, max_len } => {
+            out.push_byte(V2_FRAME_BLOB_FETCH)
+            out.push_bytes(hash[0u64..32u64])
+            encode_varint(mut out, offset)
+            encode_varint(mut out, max_len.to_u64())
+        }
+        .BlobChunk { hash, offset, eof, data } => {
+            out.push_byte(V2_FRAME_BLOB_CHUNK)
+            out.push_bytes(hash[0u64..32u64])
+            encode_varint(mut out, offset)
+            out.push_byte(if eof { 1u8 } else { 0u8 })
+            encode_varint(mut out, data.len())
+            out.push_bytes(data.view_of())
+        }
+        .AgentSync { gen, cwd, has_exit, exit_code, control_owner, clean_text } => {
+            out.push_byte(V2_FRAME_AGENT_SYNC)
+            encode_varint(mut out, gen)
+            let cwdb = std.bytes.of_str(cwd)
+            encode_varint(mut out, cwdb.len())
+            out.push_bytes(cwdb.view_of())
+            out.push_byte(if has_exit { 1u8 } else { 0u8 })
+            encode_varint(mut out, exit_code.to_u64())
+            out.push_byte(control_owner)
+            let tb = std.bytes.of_str(clean_text)
+            encode_varint(mut out, tb.len())
+            out.push_bytes(tb.view_of())
+        }
+        .AgentHandoff { new_owner } => {
+            out.push_byte(V2_FRAME_AGENT_HANDOFF)
+            out.push_byte(new_owner)
+        }
+        .Rekey { new_epoch } => {
+            out.push_byte(V2_FRAME_REKEY)
+            encode_varint(mut out, new_epoch.to_u64())
+        }
+    }
+}
+
+priv fn read_len_bytes(buf: [u8], mut pos: u64, max_len: u64) -> Vec<u8> fails { CodecError } {
+    let n = decode_varint(buf, mut pos)?
+    if n > max_len || pos + n > buf.len() { fail .LimitExceeded }
+    let b = std.bytes.Bytes.with_capacity(n)
+    b.push_bytes(buf[pos..(pos + n)])
+    pos += n
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn read_hash32(buf: [u8], mut pos: u64) -> [u8; 32] fails { CodecError } {
+    if pos + 32u64 > buf.len() { fail .UnexpectedEof }
+    let out = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = buf[pos + i] }
+    pos += 32u64
+    out
+}
+
+pub fn decode_mote2_frame(buf: [u8]) -> Mote2Frame fails { CodecError } {
+    if buf.is_empty() { fail .UnexpectedEof }
+    let tag = buf[0u64]
+    let pos: u64 = 1u64
+    let frame = if tag == V2_FRAME_EXEC_REQ {
+        let req_id = decode_varint(buf, mut pos)?
+        let cb = read_len_bytes(buf, mut pos, 4096u64)?
+        let cmd = std.text.from_utf8(cb) catch { _ => fail .MalformedUtf8 }
+        Mote2Frame.ExecReq { req_id: req_id, command: cmd }
+    } else if tag == V2_FRAME_EXEC_DATA {
+        let req_id = decode_varint(buf, mut pos)?
+        if pos + 2u64 > buf.len() { fail .UnexpectedEof }
+        let stream = buf[pos]
+        let eof_b = buf[pos + 1u64]
+        if stream > STREAM_STDERR || eof_b > 1u8 { fail .InvalidTag(tag) }
+        pos += 2u64
+        let data = read_len_bytes(buf, mut pos, MAX_V2_EXT_DATA)?
+        Mote2Frame.ExecData { req_id: req_id, stream: stream, eof: eof_b == 1u8, data: move data }
+    } else if tag == V2_FRAME_EXEC_EXIT {
+        let req_id = decode_varint(buf, mut pos)?
+        let code = decode_varint(buf, mut pos)?
+        if code > 0xFFFF_FFFFu64 { fail .LimitExceeded }
+        Mote2Frame.ExecExit { req_id: req_id, exit_code: code.to_u32() }
+    } else if tag == V2_FRAME_CHAN_OPEN {
+        let chan_id = decode_varint(buf, mut pos)?
+        if pos >= buf.len() { fail .UnexpectedEof }
+        let kind = buf[pos]
+        pos += 1u64
+        if kind != CHAN_KIND_TCP_FWD && kind != CHAN_KIND_BULK_CP { fail .InvalidTag(kind) }
+        let hb = read_len_bytes(buf, mut pos, 256u64)?
+        let host = std.text.from_utf8(hb) catch { _ => fail .MalformedUtf8 }
+        if pos + 2u64 > buf.len() { fail .UnexpectedEof }
+        let port = buf[pos].to_u16() | (buf[pos + 1u64].to_u16() << 8u16)
+        pos += 2u64
+        Mote2Frame.ChanOpen { chan_id: chan_id, kind: kind, target_host: host, target_port: port }
+    } else if tag == V2_FRAME_CHAN_DATA {
+        let chan_id = decode_varint(buf, mut pos)?
+        let offset = decode_varint(buf, mut pos)?
+        if pos >= buf.len() { fail .UnexpectedEof }
+        let eof_b = buf[pos]
+        if eof_b > 1u8 { fail .InvalidTag(tag) }
+        pos += 1u64
+        let data = read_len_bytes(buf, mut pos, MAX_V2_EXT_DATA)?
+        Mote2Frame.ChanData { chan_id: chan_id, offset: offset, eof: eof_b == 1u8, data: move data }
+    } else if tag == V2_FRAME_CHAN_CLOSE {
+        let chan_id = decode_varint(buf, mut pos)?
+        let code = decode_varint(buf, mut pos)?
+        if code > 0xFFFF_FFFFu64 { fail .LimitExceeded }
+        Mote2Frame.ChanClose { chan_id: chan_id, code: code.to_u32() }
+    } else if tag == V2_FRAME_BLOB_NOTICE {
+        let hash = read_hash32(buf, mut pos)?
+        let total_len = decode_varint(buf, mut pos)?
+        let sb = read_len_bytes(buf, mut pos, 512u64)?
+        let summary = std.text.from_utf8(sb) catch { _ => fail .MalformedUtf8 }
+        Mote2Frame.BlobNotice { hash: hash, total_len: total_len, summary: summary }
+    } else if tag == V2_FRAME_BLOB_FETCH {
+        let hash = read_hash32(buf, mut pos)?
+        let offset = decode_varint(buf, mut pos)?
+        let max_len = decode_varint(buf, mut pos)?
+        if max_len > MAX_V2_EXT_DATA { fail .LimitExceeded }
+        Mote2Frame.BlobFetch { hash: hash, offset: offset, max_len: max_len.to_u32() }
+    } else if tag == V2_FRAME_BLOB_CHUNK {
+        let hash = read_hash32(buf, mut pos)?
+        let offset = decode_varint(buf, mut pos)?
+        if pos >= buf.len() { fail .UnexpectedEof }
+        let eof_b = buf[pos]
+        if eof_b > 1u8 { fail .InvalidTag(tag) }
+        pos += 1u64
+        let data = read_len_bytes(buf, mut pos, MAX_V2_EXT_DATA)?
+        Mote2Frame.BlobChunk { hash: hash, offset: offset, eof: eof_b == 1u8, data: move data }
+    } else if tag == V2_FRAME_AGENT_SYNC {
+        let gen = decode_varint(buf, mut pos)?
+        let cwdb = read_len_bytes(buf, mut pos, 512u64)?
+        let cwd = std.text.from_utf8(cwdb) catch { _ => fail .MalformedUtf8 }
+        if pos >= buf.len() { fail .UnexpectedEof }
+        let he = buf[pos]
+        if he > 1u8 { fail .InvalidTag(tag) }
+        pos += 1u64
+        let exit_code = decode_varint(buf, mut pos)?
+        if exit_code > 0xFFFF_FFFFu64 { fail .LimitExceeded }
+        if pos >= buf.len() { fail .UnexpectedEof }
+        let owner = buf[pos]
+        if owner > OWNER_SHARED { fail .InvalidTag(owner) }
+        pos += 1u64
+        let tb = read_len_bytes(buf, mut pos, 8192u64)?
+        let clean = std.text.from_utf8(tb) catch { _ => fail .MalformedUtf8 }
+        Mote2Frame.AgentSync {
+            gen: gen,
+            cwd: cwd,
+            has_exit: he == 1u8,
+            exit_code: exit_code.to_u32(),
+            control_owner: owner,
+            clean_text: clean,
+        }
+    } else if tag == V2_FRAME_AGENT_HANDOFF {
+        if pos >= buf.len() { fail .UnexpectedEof }
+        let owner = buf[pos]
+        if owner > OWNER_SHARED { fail .InvalidTag(owner) }
+        pos += 1u64
+        Mote2Frame.AgentHandoff { new_owner: owner }
+    } else if tag == V2_FRAME_REKEY {
+        let ep = decode_varint(buf, mut pos)?
+        if ep > 0xFFFF_FFFFu64 { fail .LimitExceeded }
+        Mote2Frame.Rekey { new_epoch: ep.to_u32() }
+    } else {
+        fail .InvalidTag(tag)
+    }
+    if pos != buf.len() { fail .TrailingBytes }
+    frame
+}
+
+// ============================================================================
+// Content-Addressed Server Blob Store (`mote://blob/<sha256>`)
+// ============================================================================
+
+pub struct BlobEntry {
+    pub hash: [u8; 32],
+    pub summary: str,
+    pub data: Vec<u8>,
+}
+
+pub struct BlobStore {
+    pub items: Vec<BlobEntry>,
+}
+
+pub fn BlobStore.new() -> BlobStore {
+    BlobStore { items: [] }
+}
+
+pub fn BlobStore.put(mut s: BlobStore, summary: str, move data: Vec<u8>) -> [u8; 32] fails { CodecError } {
+    if data.len() > MAX_BLOB_SIZE { fail .LimitExceeded }
+    let hash = std.crypto.sha256(data.view_of())
+    for i in 0u64..s.items.len() {
+        if ct_eq_32(s.items[i].hash, hash) {
+            return hash
+        }
+    }
+    if s.items.len() >= MAX_BLOB_STORE_ITEMS {
+        let prev = std.mem.take(mut s.items)
+        let idx: u64 = 0u64
+        for item in move prev {
+            if idx > 0u64 { s.items.push(move item) }
+            idx += 1u64
+        }
+    }
+    s.items.push(BlobEntry { hash: hash, summary: summary.clone(), data: move data })
+    hash
+}
+
+pub fn BlobStore.fetch_slice(s: BlobStore, hash: [u8; 32], offset: u64, max_len: u64) -> Option<(Vec<u8>, bool)> {
+    for i in 0u64..s.items.len() {
+        if ct_eq_32(s.items[i].hash, hash) {
+            let total = s.items[i].data.len()
+            if offset >= total {
+                return .Some(([], true))
+            }
+            let take = std.num.min(total - offset, std.num.min(max_len, MAX_V2_EXT_DATA))
+            let b = std.bytes.Bytes.with_capacity(take)
+            b.push_bytes(s.items[i].data.view_of()[offset..(offset + take)])
+            let eof = offset + take >= total
+            return .Some((std.bytes.Bytes.into_vec(move b), eof))
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// TCP/443 Length-Prefixed Fallback Framing (Exact Same <= 1,200B Packets!)
+// ============================================================================
+
+pub fn encode_tcp_frame(pkt: [u8]) -> Vec<u8> fails { Mote2CryptoError } {
+    if pkt.is_empty() || pkt.len() > MAX_UDP_PACKET {
+        fail .PacketTooLarge
+    }
+    let out = std.bytes.Bytes.with_capacity(2u64 + pkt.len())
+    out.push_u16_be(pkt.len().to_u16())
+    out.push_bytes(pkt)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub struct TcpFrameBuffer {
+    pub pending: Vec<u8>,
+}
+
+pub fn TcpFrameBuffer.new() -> TcpFrameBuffer {
+    TcpFrameBuffer { pending: [] }
+}
+
+/// Pushes arbitrary TCP stream chunks and extracts complete validated MOTE/2 packets.
+pub fn TcpFrameBuffer.push_and_drain(mut tb: TcpFrameBuffer, chunk: [u8]) -> Vec<Vec<u8>> fails { Mote2CryptoError } {
+    if tb.pending.len() + chunk.len() > 65_536u64 {
+        fail .PacketTooLarge
+    }
+    let merged = std.bytes.Bytes.with_capacity(tb.pending.len() + chunk.len())
+    merged.push_bytes(tb.pending.view_of())
+    merged.push_bytes(chunk)
+    let buf = std.bytes.Bytes.into_vec(move merged)
+
+    let out: Vec<Vec<u8>> = []
+    let pos: u64 = 0u64
+    while pos + 2u64 <= buf.len() {
+        let flen = (buf[pos].to_u64() << 8u64) | buf[pos + 1u64].to_u64()
+        if flen == 0u64 || flen > MAX_UDP_PACKET {
+            fail .BadPacket
+        }
+        if pos + 2u64 + flen > buf.len() {
+            break
+        }
+        let pkt = std.bytes.Bytes.with_capacity(flen)
+        pkt.push_bytes(buf.view_of()[(pos + 2u64)..(pos + 2u64 + flen)])
+        out.push(std.bytes.Bytes.into_vec(move pkt))
+        pos += 2u64 + flen
+    }
+    let rem = std.bytes.Bytes.with_capacity(buf.len() - pos)
+    if pos < buf.len() {
+        rem.push_bytes(buf.view_of()[pos..buf.len()])
+    }
+    tb.pending = std.bytes.Bytes.into_vec(move rem)
+    out
+}
+
+// ============================================================================
+// Structured Human + AI Agent JSON-L / MCP Event Formatting
+// ============================================================================
+
+@derive(std.Json)
+pub struct AgentStreamRecord {
+    pub protocol: str,
+    pub session: str,
+    pub gen: u64,
+    pub owner: str,
+    pub cwd: str,
+    pub screen_text: str,
+}
+
+pub fn owner_label(owner: u8) -> str {
+    if owner == OWNER_AGENT { "agent" }
+    else if owner == OWNER_SHARED { "shared" }
+    else { "human" }
+}
+
+pub fn format_agent_record_json(session: str, gen: u64, owner: u8, cwd: str, screen_text: str) -> str {
+    let rec = AgentStreamRecord {
+        protocol: "mote/2",
+        session: session.clone(),
+        gen: gen,
+        owner: owner_label(owner),
+        cwd: cwd.clone(),
+        screen_text: screen_text.clone(),
+    }
+    std.json.encode(rec)
+}
+
+// ============================================================================
+// Multi-Session Persistent `Mote2DaemonHub` (CID Multiplexing + Multiplayer + RBAC + Audit)
+// ============================================================================
+
+pub const PROVISIONAL_V2_TTL_US: u64 = 5_000_000u64
+pub const PROVISIONAL_V2_MAX_RETRIES: u8 = 3u8
+
+pub linear struct ProvisionalV2 {
+    pub cid: u64,
+    pub hs_id: u64,
+    pub peer_tag: u64,
+    pub client_pub: [u8; 32],
+    pub client_nonce: [u8; 16],
+    pub ch_hash: [u8; 32],
+    pub session_name: str,
+    pub granted_caps: u32,
+    pub allowed_cmd_prefix: str,
+    pub cert_valid_before_s: Option<u64>,
+    pub confirm_mac: [u8; 32],
+    pub created_us: u64,
+    pub retry_count: u8,
+    pub cached_sh_frags: Vec<Vec<u8>>,
+    pub keys: SessionKeysV2,
+}
+
+pub fn ProvisionalV2.wipe(move p: ProvisionalV2) {
+    let ProvisionalV2 { keys, .. } = move p
+    SessionKeysV2.wipe(move keys)
+}
+
+@derive(Copy, Eq, Show)
+pub struct OpenChannelRec {
+    pub chan_id: u64,
+    pub kind: u8,
+}
+
+pub linear struct Mote2ClientLink {
+    pub cid: u64,
+    pub peer_tag: u64,
+    pub highest_valid_pkt: u64,
+    pub highest_valid_epoch: u32,
+    pub client_pub: [u8; 32],
+    pub session_name: str,
+    pub granted_caps: u32,
+    pub allowed_cmd_prefix: str,
+    pub is_agent: bool,
+    pub last_seen_us: u64,
+    pub open_channels: Vec<OpenChannelRec>,
+    pub open_execs: Vec<u64>,
+    pub keys: SessionKeysV2,
+}
+
+pub fn Mote2ClientLink.wipe(move c: Mote2ClientLink) {
+    let Mote2ClientLink { keys, .. } = move c
+    SessionKeysV2.wipe(move keys)
+}
+
+pub struct DurableSession {
+    pub name: str,
+    pub sync: StateSyncServer,
+    pub control_owner: u8,
+    pub cwd: str,
+    pub attached_cids: Vec<u64>,
+    pub blobs: BlobStore,
+}
+
+pub linear struct Mote2DaemonHub {
+    pub server_id: IdentityKey,
+    pub cookie_auth: CookieAuthority,
+    pub require_cookie: bool,
+    pub authorized_clients: Vec<[u8; 32]>,
+    pub trusted_cas: Vec<[u8; 32]>,
+    pub reassembler: HandshakeReassembler,
+    pub provisional: Vec<ProvisionalV2>,
+    pub seen_nonces: Vec<[u8; 16]>,
+    pub clients: Vec<Mote2ClientLink>,
+    pub sessions: Vec<DurableSession>,
+    pub audit: AuditLog,
+    pub dict: std.compress.zstd.Dict,
+    pub next_cid: u64,
+}
+
+pub fn Mote2DaemonHub.new(
+    move server_id: IdentityKey,
+    move cookie_secret: [u8; 32],
+    require_cookie: bool,
+    authorized_clients: Vec<[u8; 32]>,
+    trusted_cas: Vec<[u8; 32]>,
+) -> Mote2DaemonHub {
+    Mote2DaemonHub {
+        server_id: move server_id,
+        cookie_auth: CookieAuthority.new(move cookie_secret),
+        require_cookie: require_cookie,
+        authorized_clients: authorized_clients.clone(),
+        trusted_cas: trusted_cas.clone(),
+        reassembler: HandshakeReassembler.new(),
+        provisional: Vec.new_linear(),
+        seen_nonces: [],
+        clients: Vec.new_linear(),
+        sessions: [],
+        audit: AuditLog.new(),
+        dict: terminal_dict(),
+        next_cid: 100u64,
+    }
+}
+
+pub fn Mote2DaemonHub.wipe(move h: Mote2DaemonHub) {
+    let Mote2DaemonHub { server_id, cookie_auth, provisional, clients, .. } = move h
+    IdentityKey.wipe(move server_id)
+    CookieAuthority.wipe(move cookie_auth)
+    provisional.drain_with { move p => ProvisionalV2.wipe(move p) }
+    clients.drain_with { move c => Mote2ClientLink.wipe(move c) }
+}
+
+priv fn ensure_durable_session(mut hub: Mote2DaemonHub, name: str, cid: u64) {
+    let eff_name = if name.is_empty() { "main" } else { name }
+    for i in 0u64..hub.sessions.len() {
+        if hub.sessions[i].name == eff_name {
+            if !hub.sessions[i].attached_cids.contains(cid) {
+                hub.sessions[i].attached_cids.push(cid)
+            }
+            return
+        }
+    }
+    let cids: Vec<u64> = [cid]
+    hub.sessions.push(DurableSession {
+        name: eff_name.clone(),
+        sync: StateSyncServer.new(24u64, 80u64),
+        control_owner: OWNER_HUMAN,
+        cwd: "/",
+        attached_cids: move cids,
+        blobs: BlobStore.new(),
+    })
+}
+
+/// R3: Evicts and wipes all provisional handshakes older than `PROVISIONAL_V2_TTL_US` or whose cert expired.
+pub fn Mote2DaemonHub.expire_provisional(mut hub: Mote2DaemonHub, now_us: u64, now_s: u64) {
+    let old_p = std.mem.take(mut hub.provisional)
+    let keep_p: Vec<ProvisionalV2> = Vec.new_linear()
+    old_p.drain_with { move p =>
+        let ttl_expired = now_us >= p.created_us + PROVISIONAL_V2_TTL_US
+        let cert_expired = match p.cert_valid_before_s {
+            .Some(exp_s) => now_s >= exp_s,
+            .None => false,
+        }
+        if ttl_expired || cert_expired {
+            ProvisionalV2.wipe(move p)
+        } else {
+            keep_p.push_linear(move p)
+        }
+    }
+    let empty_p = std.mem.replace(mut hub.provisional, move keep_p)
+    empty_p.drain_with { move p => ProvisionalV2.wipe(move p) }
+}
+
+/// Processes a complete reassembled `ClientHello2`: enforces R5 server identity binding,
+/// cookie (if required), R3 TTL expiry, R12 idempotent provisional retry, anti-replay of
+/// consumed nonces, authorization (allowlist OR valid `MoteCert`), and ML-KEM-768 + X25519 KEX.
+pub fn Mote2DaemonHub.on_client_hello2(
+    mut hub: Mote2DaemonHub,
+    ch_bytes: [u8],
+    hs_id: u64,
+    peer_tag: u64,
+    srv_x25519_seed: [u8; 32],
+    mlkem_m: [u8; 32],
+    srv_nonce: [u8; 16],
+    now_us: u64,
+    now_s: u64,
+) -> Vec<Vec<u8>> fails { Mote2CryptoError } {
+    hub.expire_provisional(now_us, now_s)
+    let ch = decode_and_verify_client_hello2(ch_bytes)?
+
+    // R5: Verify client's signed intended server identity matches our server key!
+    if !ct_eq_32(ch.expected_server_pub, hub.server_id.public) {
+        fail .ServerIdentityMismatch
+    }
+
+    // 1. Stateless anti-DoS cookie gate (zero server state allocated on miss!)
+    if hub.require_cookie {
+        if !hub.cookie_auth.verify(peer_tag, ch.client_nonce, ch.cookie, now_us) {
+            let fresh = hub.cookie_auth.issue(peer_tag, ch.client_nonce, now_us)
+            let retry = encode_cookie_retry(ch.client_nonce, fresh)
+            let out: Vec<Vec<u8>> = [move retry]
+            return move out
+        }
+    }
+
+    let ch_hash = std.crypto.sha256(ch_bytes)
+
+    // R12: Check if this is an identical retransmission of a still-pending provisional handshake
+    for i in 0u64..hub.provisional.len() {
+        if ct_eq_16(hub.provisional[i].client_nonce, ch.client_nonce) {
+            if ct_eq_32(hub.provisional[i].ch_hash, ch_hash)
+                && ct_eq_32(hub.provisional[i].client_pub, ch.client_pub)
+                && hub.provisional[i].peer_tag == peer_tag
+                && hub.provisional[i].retry_count < PROVISIONAL_V2_MAX_RETRIES {
+                hub.provisional[i].retry_count += 1u8
+                return hub.provisional[i].cached_sh_frags.clone()
+            }
+            fail .HandshakeReplay
+        }
+    }
+
+    // 2. Consumed handshake nonce replay check
+    for i in 0u64..hub.seen_nonces.len() {
+        if ct_eq_16(hub.seen_nonces[i], ch.client_nonce) {
+            fail .HandshakeReplay
+        }
+    }
+
+    // 3. Fail-closed authorization: static allowlist OR valid signed short-lived `MoteCert`
+    let granted_caps: u32 = 0u32
+    let allowed_prefix = ""
+    let cert_exp_opt: Option<u64> = .None
+    let authorized = false
+    if !ch.cert_bytes.is_empty() {
+        let cert = MoteCert.decode(ch.cert_bytes.view_of())?
+        if !ct_eq_32(cert.subject_pub, ch.client_pub) {
+            fail .UnauthorizedPeer
+        }
+        cert.verify(hub.trusted_cas.view_of(), now_s)?
+        granted_caps = cert.caps_mask & ch.requested_caps
+        allowed_prefix = cert.allowed_cmd_prefix.clone()
+        cert_exp_opt = .Some(cert.valid_before_s)
+        authorized = true
+    } else {
+        for i in 0u64..hub.authorized_clients.len() {
+            if ct_eq_32(hub.authorized_clients[i], ch.client_pub) {
+                granted_caps = ch.requested_caps & (CAP_ALL_INTERACTIVE | CAP_READ_ONLY)
+                authorized = true
+                break
+            }
+        }
+    }
+    if !authorized {
+        hub.audit.append(hub.server_id, now_us, 0u64, "system", "auth_denied", "unauthorized client key")
+        fail .UnauthorizedPeer
+    }
+
+    // 4. Hybrid PQ KEX: X25519 + ML-KEM-768 Encaps
+    let srv_x_pub = std.crypto.x25519_public(srv_x25519_seed)
+    let x_ss = [0u8; 32]
+    let x_ok: bool = try {
+        std.crypto.x25519_shared_into(srv_x25519_seed, ch.client_x25519_pub, mut x_ss)?
+        true
+    } catch { std.crypto.X25519Error.LowOrderPoint => false }
+    let w_sx = std.crypto.Secret.new(move srv_x25519_seed)
+    std.crypto.Secret.wipe(move w_sx)
+    if !x_ok { fail .KeyExchangeFailed }
+
+    let (kem_ss, kem_ct) = mlkem768_encaps_internal(ch.mlkem_ek.view_of(), mlkem_m) catch { _ => fail .InvalidMlKemKey }
+
+    let cid = hub.next_cid
+    hub.next_cid += 1u64
+
+    let sh_bytes = encode_server_hello2(
+        hub.server_id,
+        ch_bytes,
+        cid,
+        srv_x_pub,
+        kem_ct.view_of(),
+        srv_nonce,
+        granted_caps,
+    )
+    let (keys, confirm_mac) = derive_v2_session_keys(
+        x_ss, kem_ss, ch_bytes, sh_bytes.view_of(), cid, now_us,
+    )?
+    let w_xss = std.crypto.Secret.new(move x_ss)
+    std.crypto.Secret.wipe(move w_xss)
+    let w_kss = std.crypto.Secret.new(move kem_ss)
+    std.crypto.Secret.wipe(move w_kss)
+    let frags_r: Result<Vec<Vec<u8>>, Mote2CryptoError> = try {
+        .Ok(fragment_handshake_msg(HS2_MSG_SERVER_HELLO, hs_id, sh_bytes.view_of())?)
+    } catch { e => .Err(e) }
+    let frags = match frags_r {
+        .Ok(v) => move v,
+        .Err(e) => {
+            SessionKeysV2.wipe(move keys)
+            fail e
+        }
+    }
+
+    // Bound provisional slots (max 16)
+    if hub.provisional.len() >= 16u64 {
+        let old_p = std.mem.take(mut hub.provisional)
+        let keep_p: Vec<ProvisionalV2> = Vec.new_linear()
+        let idx_p: u64 = 0u64
+        old_p.drain_with { move p =>
+            if idx_p == 0u64 { ProvisionalV2.wipe(move p) }
+            else { keep_p.push_linear(move p) }
+            idx_p += 1u64
+        }
+        let empty_p = std.mem.replace(mut hub.provisional, move keep_p)
+        empty_p.drain_with { move p => ProvisionalV2.wipe(move p) }
+    }
+    hub.provisional.push_linear(ProvisionalV2 {
+        cid: cid,
+        hs_id: hs_id,
+        peer_tag: peer_tag,
+        client_pub: ch.client_pub,
+        client_nonce: ch.client_nonce,
+        ch_hash: ch_hash,
+        session_name: if ch.session_name.is_empty() { "main" } else { ch.session_name },
+        granted_caps: granted_caps,
+        allowed_cmd_prefix: allowed_prefix,
+        cert_valid_before_s: cert_exp_opt,
+        confirm_mac: confirm_mac,
+        created_us: now_us,
+        retry_count: 0u8,
+        cached_sh_frags: frags.clone(),
+        keys: move keys,
+    })
+    move frags
+}
+
+/// R3: Confirms a provisional PQ handshake via `ClientConfirm2`, expiring stale entries,
+/// verifying certificate UTC expiry and cookie-bound `peer_tag`, recording the consumed nonce,
+/// and attaching the active CID link to its persistent `DurableSession`.
+pub fn Mote2DaemonHub.on_client_confirm2(
+    mut hub: Mote2DaemonHub,
+    cc_bytes: [u8],
+    peer_tag: u64,
+    now_us: u64,
+    now_s: u64,
+) -> u64 fails { Mote2CryptoError } {
+    hub.expire_provisional(now_us, now_s)
+    let (cid, mac) = decode_client_confirm2(cc_bytes)?
+    let old_p = std.mem.take(mut hub.provisional)
+    let keep_p: Vec<ProvisionalV2> = Vec.new_linear()
+    let confirmed = false
+    let sess_name = ""
+    let granted: u32 = 0u32
+    let consumed_nonce = [0u8; 16]
+
+    old_p.drain_with { move p =>
+        if !confirmed && p.cid == cid && p.peer_tag == peer_tag && ct_eq_32(p.confirm_mac, mac) {
+            confirmed = true
+            sess_name = p.session_name.clone()
+            granted = p.granted_caps
+            consumed_nonce = p.client_nonce
+            let is_agent = (p.granted_caps & CAP_AGENT_STREAM) != 0u32 && (p.granted_caps & CAP_PTY) == 0u32
+            let ProvisionalV2 { cid: pcid, client_pub, session_name, granted_caps, allowed_cmd_prefix, keys, .. } = move p
+            hub.clients.push_linear(Mote2ClientLink {
+                cid: pcid,
+                peer_tag: peer_tag,
+                highest_valid_pkt: 0u64,
+                highest_valid_epoch: 0u32,
+                client_pub: client_pub,
+                session_name: session_name,
+                granted_caps: granted_caps,
+                allowed_cmd_prefix: allowed_cmd_prefix,
+                is_agent: is_agent,
+                last_seen_us: now_us,
+                open_channels: [],
+                open_execs: [],
+                keys: move keys,
+            })
+        } else {
+            keep_p.push_linear(move p)
+        }
+    }
+    let empty_p = std.mem.replace(mut hub.provisional, move keep_p)
+    empty_p.drain_with { move p => ProvisionalV2.wipe(move p) }
+    if !confirmed {
+        fail .InvalidConfirmation
+    }
+    if hub.seen_nonces.len() >= 128u64 {
+        let old = std.mem.take(mut hub.seen_nonces)
+        let k: u64 = 0u64
+        for n in move old {
+            if k > 0u64 { hub.seen_nonces.push(n) }
+            k += 1u64
+        }
+    }
+    hub.seen_nonces.push(consumed_nonce)
+    ensure_durable_session(mut hub, sess_name, cid)
+    let actor = if (granted & CAP_AGENT_STREAM) != 0u32 && (granted & CAP_PTY) == 0u32 { "agent" } else { "human" }
+    hub.audit.append(hub.server_id, now_us, cid, actor, "auth_ok", "session=$sess_name caps=$granted")
+    cid
+}
+
+/// Detaches a client CID without destroying its persistent `DurableSession` (survives disconnect!).
+pub fn Mote2DaemonHub.detach_client(mut hub: Mote2DaemonHub, cid: u64, now_us: u64) {
+    let old_c = std.mem.take(mut hub.clients)
+    let keep_c: Vec<Mote2ClientLink> = Vec.new_linear()
+    old_c.drain_with { move c =>
+        if c.cid == cid { Mote2ClientLink.wipe(move c) }
+        else { keep_c.push_linear(move c) }
+    }
+    let empty_c = std.mem.replace(mut hub.clients, move keep_c)
+    empty_c.drain_with { move c => Mote2ClientLink.wipe(move c) }
+    for i in 0u64..hub.sessions.len() {
+        let old_a = std.mem.take(mut hub.sessions[i].attached_cids)
+        for a in old_a {
+            if a != cid { hub.sessions[i].attached_cids.push(a) }
+        }
+    }
+    hub.audit.append(hub.server_id, now_us, cid, "system", "detach", "session preserved")
+}
+
+/// Routes an encrypted `PKT_V2_DATA` packet by `cid`, validates AEAD + anti-replay + monotonic
+/// roaming, enforces capabilities on the decoded `Mote2Frame`, updates session/handoff state,
+/// and returns `(cid, decoded_frame)`.
+pub fn Mote2DaemonHub.on_data_packet(
+    mut hub: Mote2DaemonHub,
+    pkt: [u8],
+    peer_tag: u64,
+    now_us: u64,
+) -> (u64, Mote2Frame) fails { Mote2CryptoError, CodecError } {
+    if pkt.len() < V2_DATA_HEADER_LEN + AEAD_TAG_LEN || pkt[0u64] != PKT_V2_DATA {
+        fail .BadPacket
+    }
+    let cid = read_u64_le_at(pkt, 2u64)
+    let found_idx: Option<u64> = for i in 0u64..hub.clients.len() {
+        if hub.clients[i].cid == cid { break .Some(i) }
+    } else { .None }
+    let idx = match found_idx {
+        .Some(i) => i,
+        .None => fail .CidMismatch,
+    }
+    let opened = hub.clients[idx].keys.open_packet(true, pkt, now_us)?
+    // Monotonic roaming across (epoch, pkt_num)
+    let is_newer = opened.epoch > hub.clients[idx].highest_valid_epoch
+        || (opened.epoch == hub.clients[idx].highest_valid_epoch && opened.pkt_num > hub.clients[idx].highest_valid_pkt)
+    if is_newer {
+        hub.clients[idx].highest_valid_epoch = opened.epoch
+        hub.clients[idx].highest_valid_pkt = opened.pkt_num
+        hub.clients[idx].peer_tag = peer_tag
+    }
+    hub.clients[idx].last_seen_us = now_us
+
+    let plain = decompress_adaptive(opened.payload.view_of(), opened.compressed, hub.dict)?
+    let frame = decode_mote2_frame(plain.view_of())?
+
+    let caps = hub.clients[idx].granted_caps
+    let prefix = hub.clients[idx].allowed_cmd_prefix.clone()
+    let sess_name = hub.clients[idx].session_name.clone()
+    let actor = if hub.clients[idx].is_agent { "agent" } else { "human" }
+
+    // R4: Exhaustive client->server direction, capability, and channel/exec lifecycle policy!
+    match frame {
+        .ExecReq { req_id, command } => {
+            let auth_r: Result<(), Mote2CryptoError> = try {
+                authorize_capability(caps, CAP_EXEC, prefix, command)?
+                .Ok(())
+            } catch { e => .Err(e) }
+            if auth_r is .Err(e) {
+                hub.audit.append(hub.server_id, now_us, cid, actor, "cap_denied", "exec:$command")
+                fail e
+            }
+            if !hub.clients[idx].open_execs.contains(req_id) && hub.clients[idx].open_execs.len() < 64u64 {
+                hub.clients[idx].open_execs.push(req_id)
+            }
+            hub.audit.append(hub.server_id, now_us, cid, actor, "exec", command)
+        }
+        .ExecData { req_id, stream, .. } => {
+            if stream != STREAM_STDIN || (caps & CAP_EXEC) == 0u32 || !hub.clients[idx].open_execs.contains(req_id) {
+                hub.audit.append(hub.server_id, now_us, cid, actor, "cap_denied", "exec_data:$req_id")
+                fail .CapabilityDenied
+            }
+        }
+        .ChanOpen { chan_id, kind, target_host, target_port } => {
+            let req_cap = if kind == CHAN_KIND_TCP_FWD { CAP_PORT_FWD } else { CAP_BULK_CP }
+            let auth_r: Result<(), Mote2CryptoError> = try {
+                authorize_capability(caps, req_cap, prefix, "")?
+                .Ok(())
+            } catch { e => .Err(e) }
+            if auth_r is .Err(e) {
+                hub.audit.append(hub.server_id, now_us, cid, actor, "cap_denied", "chan:$target_host:$target_port")
+                fail e
+            }
+            let dup = for ci in 0u64..hub.clients[idx].open_channels.len() {
+                if hub.clients[idx].open_channels[ci].chan_id == chan_id { break true }
+            } else { false }
+            if dup || hub.clients[idx].open_channels.len() >= 64u64 {
+                fail .BadPacket
+            }
+            hub.clients[idx].open_channels.push(OpenChannelRec { chan_id: chan_id, kind: kind })
+            hub.audit.append(hub.server_id, now_us, cid, actor, "chan_open", "$target_host:$target_port")
+        }
+        .ChanData { chan_id, .. } => {
+            let found_kind: Option<u8> = for ci in 0u64..hub.clients[idx].open_channels.len() {
+                if hub.clients[idx].open_channels[ci].chan_id == chan_id {
+                    break .Some(hub.clients[idx].open_channels[ci].kind)
+                }
+            } else { .None }
+            let k = match found_kind {
+                .Some(kind) => kind,
+                .None => {
+                    hub.audit.append(hub.server_id, now_us, cid, actor, "cap_denied", "chan_data_unopened:$chan_id")
+                    fail .CapabilityDenied
+                }
+            }
+            let req_cap = if k == CHAN_KIND_TCP_FWD { CAP_PORT_FWD } else { CAP_BULK_CP }
+            if (caps & req_cap) == 0u32 { fail .CapabilityDenied }
+        }
+        .ChanClose { chan_id, .. } => {
+            let found_idx: Option<u64> = for ci in 0u64..hub.clients[idx].open_channels.len() {
+                if hub.clients[idx].open_channels[ci].chan_id == chan_id { break .Some(ci) }
+            } else { .None }
+            let ci_rm = match found_idx {
+                .Some(i) => i,
+                .None => {
+                    hub.audit.append(hub.server_id, now_us, cid, actor, "cap_denied", "chan_close_unopened:$chan_id")
+                    fail .CapabilityDenied
+                }
+            }
+            let prev_ch = std.mem.take(mut hub.clients[idx].open_channels)
+            let k_ch: u64 = 0u64
+            for rec in move prev_ch {
+                if k_ch != ci_rm { hub.clients[idx].open_channels.push(rec) }
+                k_ch += 1u64
+            }
+        }
+        .BlobFetch { .. } => {
+            if (caps & (CAP_READ_ONLY | CAP_PTY | CAP_AGENT_STREAM | CAP_BULK_CP)) == 0u32 {
+                fail .CapabilityDenied
+            }
+        }
+        .AgentHandoff { new_owner } => {
+            if (caps & CAP_COLLAB_WRITE) == 0u32 && (caps & CAP_PTY) == 0u32 {
+                hub.audit.append(hub.server_id, now_us, cid, actor, "cap_denied", "handoff")
+                fail .CapabilityDenied
+            }
+            for s_i in 0u64..hub.sessions.len() {
+                if hub.sessions[s_i].name == sess_name {
+                    hub.sessions[s_i].control_owner = new_owner
+                    break
+                }
+            }
+            hub.audit.append(hub.server_id, now_us, cid, actor, "handoff", owner_label(new_owner))
+        }
+        .Rekey { new_epoch } => {
+            if new_epoch != hub.clients[idx].keys.epoch {
+                fail .BadPacket
+            }
+        }
+        // Server->client-only frames MUST NEVER be accepted from a client!
+        .ExecExit { .. } => {
+            hub.audit.append(hub.server_id, now_us, cid, actor, "cap_denied", "unexpected_exec_exit")
+            fail .CapabilityDenied
+        }
+        .BlobNotice { .. } => {
+            hub.audit.append(hub.server_id, now_us, cid, actor, "cap_denied", "unexpected_blob_notice")
+            fail .CapabilityDenied
+        }
+        .BlobChunk { .. } => {
+            hub.audit.append(hub.server_id, now_us, cid, actor, "cap_denied", "unexpected_blob_chunk")
+            fail .CapabilityDenied
+        }
+        .AgentSync { .. } => {
+            hub.audit.append(hub.server_id, now_us, cid, actor, "cap_denied", "unexpected_agent_sync")
+            fail .CapabilityDenied
+        }
+    }
+    (cid, move frame)
+}
+
+/// R14: Seals a `Mote2Frame` to a specific attached `cid` through the shared rekey-aware send policy.
+pub fn Mote2DaemonHub.seal_to_client(
+    mut hub: Mote2DaemonHub,
+    cid: u64,
+    frame: Mote2Frame,
+    now_us: u64,
+) -> Vec<u8> fails { Mote2CryptoError } {
+    let found_idx: Option<u64> = for i in 0u64..hub.clients.len() {
+        if hub.clients[i].cid == cid { break .Some(i) }
+    } else { .None }
+    let idx = match found_idx {
+        .Some(i) => i,
+        .None => fail .CidMismatch,
+    }
+    let raw = std.bytes.Bytes.with_capacity(256u64)
+    encode_mote2_frame(frame, mut raw)
+    let (wire, compressed) = compress_adaptive(raw.view_of(), hub.dict)
+    let (_, _, pkt) = hub.clients[idx].keys.seal_packet_policy(
+        SealV2Flags { is_server: true, compressed: compressed },
+        wire.view_of(),
+        now_us,
+    )?
+    move pkt
+}

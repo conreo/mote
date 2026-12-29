@@ -1,0 +1,202 @@
+namespace next_ssh
+
+@derive(Copy, Eq, Show)
+pub enum CodecError {
+    UnexpectedEof,
+    VarintOverflow,
+    NonCanonicalVarint,
+    TrailingBytes,
+    InvalidTag(u8),
+    InvalidFlags(u8),
+    InvalidGeometry,
+    ControlCharInText,
+    MalformedUtf8,
+    LimitExceeded,
+    DecompressFailed,
+}
+
+/// Encodes an unsigned 64-bit integer as canonical minimal unsigned LEB128 varint.
+pub fn encode_varint(mut out: std.bytes.Bytes, value: u64) {
+    let v: u64 = value
+    loop {
+        let byte: u8 = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            out.push_byte(byte)
+            break
+        }
+        out.push_byte(byte | 0x80u8)
+    }
+}
+
+/// Decodes a canonical unsigned LEB128 varint from `buf` starting at `pos`, advancing `pos`.
+/// Rejects non-canonical overlong encodings (trailing zero payload byte with `shift > 0`) and overflow.
+pub fn decode_varint(buf: [u8], mut pos: u64) -> u64 fails { CodecError } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    loop {
+        if pos >= buf.len() {
+            fail .UnexpectedEof
+        }
+        let b: u8 = buf[pos]
+        pos += 1u64
+        let payload = b & 0x7Fu8
+        if shift >= 64u64 || (shift == 63u64 && payload > 1u8) {
+            fail .VarintOverflow
+        }
+        let is_last = (b & 0x80u8) == 0u8
+        if is_last && shift > 0u64 && payload == 0u8 {
+            fail .NonCanonicalVarint
+        }
+        result = result | (payload.to_u64() << shift)
+        if is_last {
+            break result
+        }
+        shift += 7u64
+    }
+}
+
+/// ZigZag encodes a signed 64-bit integer into an unsigned 64-bit integer.
+pub fn zigzag_encode(n: i64) -> u64 {
+    let shifted: i64 = n << 1i64
+    let sign: i64 = n >> 63i64
+    (shifted ^ sign).to_u64()
+}
+
+/// ZigZag decodes an unsigned 64-bit integer back into a signed 64-bit integer.
+pub fn zigzag_decode(u: u64) -> i64 {
+    let half: i64 = (u >> 1u64).to_i64()
+    let mask: i64 = -((u & 1u64).to_i64())
+    half ^ mask
+}
+
+pub fn read_u8(buf: [u8], mut pos: u64) -> u8 fails { CodecError } {
+    if pos >= buf.len() {
+        fail .UnexpectedEof
+    }
+    let b = buf[pos]
+    pos += 1u64
+    b
+}
+
+pub fn read_u16_le(buf: [u8], mut pos: u64) -> u16 fails { CodecError } {
+    if pos + 2u64 > buf.len() {
+        fail .UnexpectedEof
+    }
+    let lo = buf[pos].to_u16()
+    let hi = buf[pos + 1u64].to_u16()
+    pos += 2u64
+    lo | (hi << 8u16)
+}
+
+pub fn read_u32_le(buf: [u8], mut pos: u64) -> u32 fails { CodecError } {
+    if pos + 4u64 > buf.len() {
+        fail .UnexpectedEof
+    }
+    let b0 = buf[pos].to_u32()
+    let b1 = buf[pos + 1u64].to_u32()
+    let b2 = buf[pos + 2u64].to_u32()
+    let b3 = buf[pos + 3u64].to_u32()
+    pos += 4u64
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+pub fn read_u64_le(buf: [u8], mut pos: u64) -> u64 fails { CodecError } {
+    if pos + 8u64 > buf.len() {
+        fail .UnexpectedEof
+    }
+    let v: u64 = 0u64
+    for i in 0u64..8u64 {
+        v = v | (buf[pos + i].to_u64() << (i * 8u64))
+    }
+    pos += 8u64
+    v
+}
+
+pub fn read_bytes_vec(buf: [u8], mut pos: u64, len: u64, max_len: u64) -> Vec<u8> fails { CodecError } {
+    if len > max_len {
+        fail .LimitExceeded
+    }
+    if pos + len > buf.len() {
+        fail .UnexpectedEof
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(buf[pos + i])
+    }
+    pos += len
+    out
+}
+
+pub fn read_str(buf: [u8], mut pos: u64, max_len: u64) -> str fails { CodecError } {
+    let len = decode_varint(buf, mut pos)?
+    if len > max_len {
+        fail .LimitExceeded
+    }
+    if pos + len > buf.len() {
+        fail .UnexpectedEof
+    }
+    let s = try {
+        std.text.from_utf8_slice(buf[pos..pos + len])?
+    } catch {
+        std.Malformed { .. } => fail .MalformedUtf8
+    }
+    pos += len
+    s
+}
+
+/// Validates that `s` contains no terminal control characters (C0 < 0x20, DEL 0x7F, C1 U+0080..=U+009F).
+/// Guarantees peer wire text can never inject escape sequences into the local terminal.
+pub fn validate_safe_cell_text(s: str) -> bool {
+    for cp in s.chars() {
+        if cp < 0x20u32 || cp == 0x7Fu32 || (cp >= 0x80u32 && cp <= 0x9Fu32) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn read_safe_cell_str(buf: [u8], mut pos: u64, max_len: u64) -> str fails { CodecError } {
+    let s = read_str(buf, mut pos, max_len)?
+    if !validate_safe_cell_text(s) {
+        fail .ControlCharInText
+    }
+    s
+}
+
+pub fn hex_encode(bytes: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(hex.byte((b >> 4u8).to_u64()))
+        out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+pub fn hex_decode_32(s: str) -> [u8; 32] fails { CodecError } {
+    let trimmed = s.trim()
+    if trimmed.len() != 64u64 {
+        fail .MalformedUtf8
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        let .Some(hi) = hex_nibble(trimmed.byte(i * 2u64)) else { fail .MalformedUtf8 }
+        let .Some(lo) = hex_nibble(trimmed.byte(i * 2u64 + 1u64)) else { fail .MalformedUtf8 }
+        out[i] = (hi << 4u8) | lo
+    }
+    out
+}

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none" role="img" aria-label="Mote logo">
+  <!-- Carbon industrial chassis -->
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="#18181B" stroke="#323238" stroke-width="3"/>
+  <rect x="18" y="18" width="220" height="220" rx="39" stroke="#26262C" stroke-width="1.5"/>
+
+  <!-- Subtle architectural grid lines -->
+  <g stroke="#242429" stroke-width="1">
+    <line x1="64" y1="36" x2="64" y2="220"/>
+    <line x1="128" y1="36" x2="128" y2="220"/>
+    <line x1="192" y1="36" x2="192" y2="220"/>
+    <line x1="36" y1="64" x2="220" y2="64"/>
+    <line x1="36" y1="128" x2="220" y2="128"/>
+    <line x1="36" y1="192" x2="220" y2="192"/>
+  </g>
+
+  <!-- Corner Swiss precision ticks -->
+  <g stroke="#3F3F46" stroke-width="1.5" stroke-linecap="square">
+    <path d="M40 48 V40 H48"/>
+    <path d="M216 48 V40 H208"/>
+    <path d="M40 208 V216 H48"/>
+    <path d="M216 208 V216 H208"/>
+  </g>
+
+  <!-- Sharp terminal chevron -->
+  <path d="M64 80 L112 128 L64 176" stroke="#F4F4F5" stroke-width="22" stroke-linecap="square" stroke-linejoin="miter"/>
+
+  <!-- Architectural block cursor -->
+  <rect x="140" y="76" width="52" height="68" fill="#F4F4F5"/>
+
+  <!-- Signal Vermilion mote bar -->
+  <rect x="140" y="160" width="52" height="24" fill="#FF4D1C"/>
+</svg>

@@ -1,0 +1,829 @@
+// Hardened OpenSSH Retro-Compatibility Layer (Modern Ed25519 Only):
+// - R22: Strict RFC 4648 Base64 codec (rejects whitespace, accepts empty input; PEM unwrapping separate)
+// - R17: OpenSSH `ssh-ed25519` public keys & `authorized_keys` (horizontal whitespace + quote-aware options; hard-rejects RSA/DSA/ECDSA)
+// - R16: Strict `openssh-key-v1` private key parser per OpenSSH PROTOCOL.key (full armor, padding, triple pubkey check)
+// - R18: OpenSSH `ssh_config(5)` compliant parser (tabs/spaces/`=`, quotes, comments, `!` negation, accumulated IdentityFile)
+// - R10: Full `known_hosts` verifier (`@revoked` precedence, `[host]:port` for all non-22 ports, `|1|` HMAC-SHA1 hashed hosts, patterns & `!` negation)
+// - R19: Strict `[user@]host[:port]` / `[user@][ipv6]:port` target parser
+// - R20: Strict RFC 9987 `SSH_AUTH_SOCK` (`ssh-agent`) Ed25519 signing client (exact count & cursor checks)
+namespace next_ssh
+
+@derive(Copy, Eq, Show)
+pub enum OpenSshError {
+    MalformedBase64,
+    MalformedKey,
+    UnsupportedLegacyAlgorithm,
+    EncryptedKeyRequiresAgent,
+    UnsupportedAuthorizedKeyOption,
+    PublicKeyMismatch,
+    HostKeyMismatch,
+    HostKeyRevoked,
+    UnknownHostKey,
+    AgentUnavailable,
+    AgentProtocolError,
+    AgentKeyNotFound,
+    DnsResolutionFailed,
+    BadTargetSpec,
+}
+
+priv const B64_TABLE: [u8; 64] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+    'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+    'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+    'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '/',
+]
+
+priv fn b64_val(c: u8) -> u8 fails { OpenSshError } {
+    if c >= 'A' && c <= 'Z' { return c - 'A' }
+    if c >= 'a' && c <= 'z' { return 26u8 + (c - 'a') }
+    if c >= '0' && c <= '9' { return 52u8 + (c - '0') }
+    if c == '+' { return 62u8 }
+    if c == '/' { return 63u8 }
+    fail .MalformedBase64
+}
+
+pub fn base64_encode(src: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(((src.len() + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < src.len() {
+        let b0 = src[i].to_u32()
+        let has1 = i + 1u64 < src.len()
+        let has2 = i + 2u64 < src.len()
+        let b1 = if has1 { src[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { src[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(B64_TABLE[((triple >> 18u32) & 63u32).to_u64()])
+        out.push_byte(B64_TABLE[((triple >> 12u32) & 63u32).to_u64()])
+        if has1 { out.push_byte(B64_TABLE[((triple >> 6u32) & 63u32).to_u64()]) } else { out.push_byte('=') }
+        if has2 { out.push_byte(B64_TABLE[(triple & 63u32).to_u64()]) } else { out.push_byte('=') }
+        i += 3u64
+    }
+    out.to_str() catch { std.Malformed { .. } => "MALFORMED_B64" }
+}
+
+/// R22: Strict RFC 4648 Base64 decoder. Rejects ALL whitespace and non-canonical padding;
+/// accepts empty input (`"" -> []`).
+pub fn base64_decode(text: str) -> Vec<u8> fails { OpenSshError } {
+    let s = std.bytes.of_str(text)
+    if s.is_empty() {
+        return []
+    }
+    if (s.len() % 4u64) != 0u64 {
+        fail .MalformedBase64
+    }
+    let out = std.bytes.Bytes.with_capacity((s.len() / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c0 = s[i]
+        let c1 = s[i + 1u64]
+        let c2 = s[i + 2u64]
+        let c3 = s[i + 3u64]
+        let v0 = b64_val(c0)?.to_u32()
+        let v1 = b64_val(c1)?.to_u32()
+        let pad2 = c2 == '='
+        let pad3 = c3 == '='
+        if pad2 && !pad3 { fail .MalformedBase64 }
+        if (pad2 || pad3) && i + 4u64 != s.len() { fail .MalformedBase64 }
+        let v2 = if pad2 { 0u32 } else { b64_val(c2)?.to_u32() }
+        let v3 = if pad3 { 0u32 } else { b64_val(c3)?.to_u32() }
+        if pad2 && (v1 & 0x0Fu32) != 0u32 { fail .MalformedBase64 }
+        if pad3 && !pad2 && (v2 & 0x03u32) != 0u32 { fail .MalformedBase64 }
+        let triple = (v0 << 18u32) | (v1 << 12u32) | (v2 << 6u32) | v3
+        out.push_byte(((triple >> 16u32) & 0xFFu32).to_u8())
+        if !pad2 { out.push_byte(((triple >> 8u32) & 0xFFu32).to_u8()) }
+        if !pad3 { out.push_byte((triple & 0xFFu32).to_u8()) }
+        i += 4u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_ssh_string(buf: [u8], mut pos: u64) -> Vec<u8> fails { OpenSshError } {
+    if pos + 4u64 > buf.len() { fail .MalformedKey }
+    let len = (buf[pos].to_u64() << 24u64)
+        | (buf[pos + 1u64].to_u64() << 16u64)
+        | (buf[pos + 2u64].to_u64() << 8u64)
+        | buf[pos + 3u64].to_u64()
+    pos += 4u64
+    if len > 65536u64 || pos + len > buf.len() { fail .MalformedKey }
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(buf[pos..(pos + len)])
+    pos += len
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_ssh_string(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u32_be(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+priv fn reject_legacy_algo(algo: str) fails { OpenSshError } {
+    if algo == "ssh-ed25519" {
+        return
+    }
+    fail .UnsupportedLegacyAlgorithm
+}
+
+priv fn is_known_key_type(tok: str) -> bool {
+    tok == "ssh-ed25519"
+        || tok.starts_with("ssh-rsa")
+        || tok.starts_with("ssh-dss")
+        || tok.starts_with("ecdsa-sha2-")
+        || tok.starts_with("sk-ssh-ed25519")
+        || tok.starts_with("sk-ecdsa-")
+}
+
+/// R17: Tokenizes an `authorized_keys` line splitting on horizontal whitespace (`' '`, `'\t'`)
+/// while keeping quote-wrapped option strings intact.
+priv fn split_horiz_quote_aware(line: str) -> Vec<str> fails { OpenSshError } {
+    let raw = std.bytes.of_str(line)
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        while i < raw.len() && (raw[i] == ' ' || raw[i] == '\t') { i += 1u64 }
+        if i >= raw.len() { break }
+        let start = i
+        let in_quotes = false
+        while i < raw.len() {
+            let b = raw[i]
+            if b == '"' {
+                in_quotes = !in_quotes
+                i += 1u64
+            } else if b == '\\' && in_quotes && i + 1u64 < raw.len() {
+                i += 2u64
+            } else if !in_quotes && (b == ' ' || b == '\t') {
+                break
+            } else {
+                i += 1u64
+            }
+        }
+        if in_quotes { fail .MalformedKey }
+        out.push(line[start..i].clone())
+    }
+    out
+}
+
+pub fn encode_openssh_ed25519_blob(pub_key: [u8; 32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(51u64)
+    push_ssh_string(mut b, std.bytes.of_str("ssh-ed25519").view_of())
+    push_ssh_string(mut b, pub_key[0u64..32u64])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn format_openssh_ed25519_pub(pub_key: [u8; 32], comment: str) -> str {
+    let blob = encode_openssh_ed25519_blob(pub_key)
+    let b64 = base64_encode(blob.view_of())
+    if comment.is_empty() { "ssh-ed25519 $b64" } else { "ssh-ed25519 $b64 $comment" }
+}
+
+/// R17: Parses an OpenSSH `ssh-ed25519` public key line (supporting spaces/tabs and checking
+/// option prefixes explicitly). Hard-rejects legacy RSA/DSA/ECDSA keys!
+pub fn parse_openssh_ed25519_pub(line: str) -> [u8; 32] fails { OpenSshError } {
+    let trimmed = line.trim()
+    let toks = split_horiz_quote_aware(trimmed)?
+    if toks.len() < 2u64 { fail .MalformedKey }
+    let algo_idx: u64 = 0u64
+    if !is_known_key_type(toks[0u64]) {
+        // Check if token 0 is an OpenSSH authorized_keys options field followed by a key type
+        if toks.len() >= 3u64 && is_known_key_type(toks[1u64]) {
+            // Only accept pure `restrict` without arbitrary command/env options; reject others fail-closed
+            let opt = toks[0u64]
+            if opt != "restrict" {
+                fail .UnsupportedAuthorizedKeyOption
+            }
+            algo_idx = 1u64
+        } else {
+            fail .UnsupportedLegacyAlgorithm
+        }
+    }
+    if algo_idx + 1u64 >= toks.len() { fail .MalformedKey }
+    let algo = toks[algo_idx]
+    reject_legacy_algo(algo)?
+    let b64_str = toks[algo_idx + 1u64]
+    if b64_str.is_empty() { fail .MalformedKey }
+    let blob = base64_decode(b64_str)?
+    if blob.is_empty() { fail .MalformedKey }
+    let pos: u64 = 0u64
+    let inner_algo_b = read_ssh_string(blob.view_of(), mut pos)?
+    let inner_algo = std.text.from_utf8(inner_algo_b) catch { _ => fail .MalformedKey }
+    reject_legacy_algo(inner_algo)?
+    let pk_b = read_ssh_string(blob.view_of(), mut pos)?
+    if pk_b.len() != 32u64 || pos != blob.len() { fail .MalformedKey }
+    let out = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = pk_b[i] }
+    out
+}
+
+pub fn parse_authorized_keys_mixed(text: str) -> Vec<[u8; 32]> fails { OpenSshError } {
+    let out: Vec<[u8; 32]> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.len() == 64u64 && !t.contains(" ") && !t.contains("\t") {
+            let k = hex_decode_32(t) catch { _ => fail .MalformedKey }
+            out.push(k)
+        } else {
+            let k = parse_openssh_ed25519_pub(t)?
+            out.push(k)
+        }
+    }
+    out
+}
+
+pub fn format_openssh_ed25519_private_key(seed: [u8; 32], pub_key: [u8; 32], comment: str) -> str {
+    let pub_blob = encode_openssh_ed25519_blob(pub_key)
+    let priv_sec = std.bytes.Bytes.with_capacity(160u64)
+    priv_sec.push_u32_be(0x4D4F5445u32)
+    priv_sec.push_u32_be(0x4D4F5445u32)
+    push_ssh_string(mut priv_sec, std.bytes.of_str("ssh-ed25519").view_of())
+    push_ssh_string(mut priv_sec, pub_key[0u64..32u64])
+    let sk64 = [0u8; 64]
+    for i in 0u64..32u64 {
+        sk64[i] = seed[i]
+        sk64[32u64 + i] = pub_key[i]
+    }
+    push_ssh_string(mut priv_sec, sk64[0u64..64u64])
+    let w_sk = std.crypto.Secret.new(move sk64)
+    std.crypto.Secret.wipe(move w_sk)
+    push_ssh_string(mut priv_sec, std.bytes.of_str(comment).view_of())
+    let pad: u8 = 1u8
+    while (priv_sec.len() % 8u64) != 0u64 {
+        priv_sec.push_byte(pad)
+        pad += 1u8
+    }
+    let outer = std.bytes.Bytes.with_capacity(320u64)
+    outer.push_str("openssh-key-v1")
+    outer.push_byte(0u8)
+    push_ssh_string(mut outer, std.bytes.of_str("none").view_of())
+    push_ssh_string(mut outer, std.bytes.of_str("none").view_of())
+    push_ssh_string(mut outer, [])
+    outer.push_u32_be(1u32)
+    push_ssh_string(mut outer, pub_blob.view_of())
+    push_ssh_string(mut outer, priv_sec.view_of())
+    let b64 = base64_encode(outer.view_of())
+    std.bytes.Bytes.zeroize(mut priv_sec)
+    std.bytes.Bytes.zeroize(mut outer)
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n$b64\n-----END OPENSSH PRIVATE KEY-----\n"
+}
+
+/// R16: Strict OpenSSH `PROTOCOL.key` parser for unencrypted `ssh-ed25519` keys.
+/// Validates complete BEGIN/END armor, empty `none` KDF options, exact envelope consumption,
+/// 8-byte block alignment, sequential `1..N` padding, and equality of outer, inner, embedded,
+/// and derived public keys.
+pub fn parse_openssh_ed25519_private_key(pem: str) -> IdentityKey fails { OpenSshError } {
+    let b64 = std.bytes.Bytes.with_capacity(pem.len())
+    let saw_begin = false
+    let saw_end = false
+    for line in pem.lines() {
+        let t = line.trim()
+        if !saw_begin {
+            if t.is_empty() { continue }
+            if t == "-----BEGIN OPENSSH PRIVATE KEY-----" {
+                saw_begin = true
+                continue
+            }
+            fail .MalformedKey
+        }
+        if !saw_end {
+            if t == "-----END OPENSSH PRIVATE KEY-----" {
+                saw_end = true
+                continue
+            }
+            if t.is_empty() { fail .MalformedKey }
+            b64.push_str(t)
+        } else {
+            if !t.is_empty() { fail .MalformedKey }
+        }
+    }
+    if !saw_begin || !saw_end || b64.is_empty() { fail .MalformedKey }
+    let b64_str = b64.to_str() catch { _ => fail .MalformedKey }
+    let raw = base64_decode(b64_str)?
+    defer std.Vec.zeroize(mut raw)
+    let magic = std.bytes.of_str("openssh-key-v1")
+    if raw.len() < 16u64 { fail .MalformedKey }
+    for i in 0u64..14u64 {
+        if raw[i] != magic[i] { fail .MalformedKey }
+    }
+    if raw[14u64] != 0u8 { fail .MalformedKey }
+
+    let pos: u64 = 15u64
+    let cipher_b = read_ssh_string(raw.view_of(), mut pos)?
+    let cipher = std.text.from_utf8(cipher_b) catch { _ => fail .MalformedKey }
+    let kdf_b = read_ssh_string(raw.view_of(), mut pos)?
+    let kdf = std.text.from_utf8(kdf_b) catch { _ => fail .MalformedKey }
+    let kdf_opts = read_ssh_string(raw.view_of(), mut pos)?
+    if cipher != "none" || kdf != "none" {
+        fail .EncryptedKeyRequiresAgent
+    }
+    if !kdf_opts.is_empty() { fail .MalformedKey }
+    if pos + 4u64 > raw.len() { fail .MalformedKey }
+    let nkeys = (raw[pos].to_u32() << 24u32) | (raw[pos + 1u64].to_u32() << 16u32)
+        | (raw[pos + 2u64].to_u32() << 8u32) | raw[pos + 3u64].to_u32()
+    pos += 4u64
+    if nkeys != 1u32 { fail .MalformedKey }
+
+    // Validate outer public key blob
+    let outer_pub_blob = read_ssh_string(raw.view_of(), mut pos)?
+    let opos: u64 = 0u64
+    let outer_algo_b = read_ssh_string(outer_pub_blob.view_of(), mut opos)?
+    let outer_algo = std.text.from_utf8(outer_algo_b) catch { _ => fail .MalformedKey }
+    reject_legacy_algo(outer_algo)?
+    let outer_pk_b = read_ssh_string(outer_pub_blob.view_of(), mut opos)?
+    if outer_pk_b.len() != 32u64 || opos != outer_pub_blob.len() { fail .MalformedKey }
+    let outer_pk = [0u8; 32]
+    for i in 0u64..32u64 { outer_pk[i] = outer_pk_b[i] }
+
+    let priv_sec = read_ssh_string(raw.view_of(), mut pos)?
+    defer std.Vec.zeroize(mut priv_sec)
+    if pos != raw.len() { fail .MalformedKey }
+    if priv_sec.len() < 8u64 || (priv_sec.len() % 8u64) != 0u64 { fail .MalformedKey }
+
+    let c1 = (priv_sec[0u64].to_u32() << 24u32) | (priv_sec[1u64].to_u32() << 16u32)
+        | (priv_sec[2u64].to_u32() << 8u32) | priv_sec[3u64].to_u32()
+    let c2 = (priv_sec[4u64].to_u32() << 24u32) | (priv_sec[5u64].to_u32() << 16u32)
+        | (priv_sec[6u64].to_u32() << 8u32) | priv_sec[7u64].to_u32()
+    if c1 != c2 { fail .MalformedKey }
+    let p: u64 = 8u64
+
+    let algo_b = read_ssh_string(priv_sec.view_of(), mut p)?
+    let algo = std.text.from_utf8(algo_b) catch { _ => fail .MalformedKey }
+    reject_legacy_algo(algo)?
+    let pk_b = read_ssh_string(priv_sec.view_of(), mut p)?
+    let sk_b = read_ssh_string(priv_sec.view_of(), mut p)?
+    defer std.Vec.zeroize(mut sk_b)
+    let _comment = read_ssh_string(priv_sec.view_of(), mut p)?
+
+    // Validate sequential 1, 2, ..., k padding bytes (PROTOCOL.key)
+    let pad_len = priv_sec.len() - p
+    if pad_len >= 8u64 { fail .MalformedKey }
+    let pad_idx: u64 = 0u64
+    while pad_idx < pad_len {
+        if priv_sec[p + pad_idx] != (pad_idx + 1u64).to_u8() { fail .MalformedKey }
+        pad_idx += 1u64
+    }
+
+    if pk_b.len() != 32u64 || sk_b.len() != 64u64 { fail .MalformedKey }
+    let seed = [0u8; 32]
+    let inner_pk = [0u8; 32]
+    let embed_pk = [0u8; 32]
+    for i in 0u64..32u64 {
+        seed[i] = sk_b[i]
+        inner_pk[i] = pk_b[i]
+        embed_pk[i] = sk_b[32u64 + i]
+    }
+    let id = IdentityKey.from_seed(move seed)
+    if !ct_eq_32(id.public, outer_pk) || !ct_eq_32(id.public, inner_pk) || !ct_eq_32(id.public, embed_pk) {
+        IdentityKey.wipe(move id)
+        fail .PublicKeyMismatch
+    }
+    id
+}
+
+// ============================================================================
+// R18: OpenSSH `ssh_config(5)` Compliant Parser
+// ============================================================================
+
+pub struct SshHostConfig {
+    pub host_alias: str,
+    pub hostname: str,
+    pub user: str,
+    pub port: u16,
+    pub identity_file: str,
+    pub identity_files: Vec<str>,
+    pub proxy_jump: str,
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c >= 'A' && c <= 'Z' { b.push_byte(c + 32u8) } else { b.push_byte(c) }
+    }
+    b.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Full glob wildcard matcher (`*` and `?`) for OpenSSH Host & known_hosts patterns.
+priv fn glob_match_bytes(pat: [u8], pi: u64, txt: [u8], ti: u64) -> bool {
+    let p = pi
+    let t = ti
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0u64
+    while t < txt.len() {
+        if p < pat.len() && (pat[p] == '?' || pat[p] == txt[t]) {
+            p += 1u64
+            t += 1u64
+        } else if p < pat.len() && pat[p] == '*' {
+            star_p = .Some(p)
+            star_t = t
+            p += 1u64
+        } else if star_p is .Some(sp) {
+            p = sp + 1u64
+            star_t += 1u64
+            t = star_t
+        } else {
+            return false
+        }
+    }
+    while p < pat.len() && pat[p] == '*' { p += 1u64 }
+    p == pat.len()
+}
+
+priv fn wildcard_match(pattern: str, text: str) -> bool {
+    let pb = std.bytes.of_str(pattern)
+    let tb = std.bytes.of_str(text)
+    glob_match_bytes(pb.view_of(), 0u64, tb.view_of(), 0u64)
+}
+
+/// Evaluates an OpenSSH pattern list (with `!pattern` negation: negated match rejects entire list).
+priv fn match_pattern_list(patterns: [str], target: str) -> bool {
+    let positive = false
+    for i in 0u64..patterns.len() {
+        let p = patterns[i]
+        if p.is_empty() { continue }
+        if p.starts_with("!") {
+            let neg = p[1u64..p.len()]
+            if wildcard_match(neg, target) { return false }
+        } else if wildcard_match(p, target) {
+            positive = true
+        }
+    }
+    positive
+}
+
+/// Parses one `ssh_config(5)` directive line into `(lowercase_keyword, args_vec)`.
+/// Handles leading/internal tabs & spaces, optional `=` delimiter, double quotes, and `#` comments.
+priv fn parse_ssh_config_line(line: str) -> Option<(str, Vec<str>)> {
+    let raw = std.bytes.of_str(line)
+    let i: u64 = 0u64
+    while i < raw.len() && (raw[i] == ' ' || raw[i] == '\t') { i += 1u64 }
+    if i >= raw.len() || raw[i] == '#' { return .None }
+
+    // Read keyword until whitespace or '='
+    let k_start = i
+    while i < raw.len() && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '=' { i += 1u64 }
+    let kw = to_ascii_lower(line[k_start..i].clone())
+
+    // Skip whitespace and at most one '='
+    while i < raw.len() && (raw[i] == ' ' || raw[i] == '\t') { i += 1u64 }
+    if i < raw.len() && raw[i] == '=' {
+        i += 1u64
+        while i < raw.len() && (raw[i] == ' ' || raw[i] == '\t') { i += 1u64 }
+    }
+
+    // Parse remaining tokens (quote-aware)
+    let args: Vec<str> = []
+    while i < raw.len() {
+        while i < raw.len() && (raw[i] == ' ' || raw[i] == '\t') { i += 1u64 }
+        if i >= raw.len() { break }
+        if raw[i] == '#' { break }
+        let tok = std.bytes.Bytes.new()
+        if raw[i] == '"' {
+            i += 1u64
+            while i < raw.len() && raw[i] != '"' {
+                tok.push_byte(raw[i])
+                i += 1u64
+            }
+            if i < raw.len() && raw[i] == '"' { i += 1u64 }
+        } else {
+            while i < raw.len() && raw[i] != ' ' && raw[i] != '\t' {
+                tok.push_byte(raw[i])
+                i += 1u64
+            }
+        }
+        let s_r: Result<str, std.Malformed> = try { .Ok(tok.to_str()?) } catch { e => .Err(e) }
+        if s_r is .Ok(s) && !s.is_empty() { args.push(s) }
+    }
+    if args.is_empty() { return .None }
+    .Some((kw, move args))
+}
+
+pub fn resolve_ssh_config(config_text: str, alias: str) -> SshHostConfig {
+    let res = SshHostConfig {
+        host_alias: alias.clone(),
+        hostname: "",
+        user: "",
+        port: 0u16,
+        identity_file: "",
+        identity_files: [],
+        proxy_jump: "",
+    }
+    let active = true
+    for line in config_text.lines() {
+        let parsed = parse_ssh_config_line(line)
+        let (key, args) = match parsed {
+            .Some(pair) => move pair,
+            .None => continue,
+        }
+        if key == "host" {
+            active = match_pattern_list(args.view_of(), alias)
+            continue
+        }
+        if key == "match" {
+            // Unsupported Match blocks are deactivated fail-closed
+            active = false
+            continue
+        }
+        if !active { continue }
+        let val = args[0u64].clone()
+        if key == "hostname" && res.hostname.is_empty() {
+            res.hostname = val
+        } else if key == "user" && res.user.is_empty() {
+            res.user = val
+        } else if key == "port" && res.port == 0u16 {
+            let p = std.num.parse_u64(val) catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            if p > 0u64 && p <= 65535u64 { res.port = p.to_u16() }
+        } else if key == "identityfile" {
+            if res.identity_file.is_empty() { res.identity_file = val.clone() }
+            res.identity_files.push(val)
+        } else if key == "proxyjump" && res.proxy_jump.is_empty() {
+            res.proxy_jump = val
+        }
+    }
+    if res.hostname.is_empty() { res.hostname = alias.clone() }
+    if res.port == 0u16 { res.port = 4242u16 }
+    res
+}
+
+// ============================================================================
+// R10: Full OpenSSH `known_hosts` Verifier
+// ============================================================================
+
+priv fn match_hashed_known_host(entry: str, candidate: str) -> bool {
+    if !entry.starts_with("|1|") { return false }
+    let rest = entry[3u64..entry.len()]
+    let bar_r: Result<u64, NotFound> = try { .Ok(rest.find("|")?) } catch { e => .Err(e) }
+    let bar = match bar_r { .Ok(i) => i, .Err(_) => return false }
+    let salt_b64 = rest[0u64..bar]
+    let hash_b64 = rest[(bar + 1u64)..rest.len()]
+    let salt_r: Result<Vec<u8>, OpenSshError> = try { .Ok(base64_decode(salt_b64)?) } catch { e => .Err(e) }
+    let salt = match salt_r { .Ok(v) => move v, .Err(_) => return false }
+    let exp_r: Result<Vec<u8>, OpenSshError> = try { .Ok(base64_decode(hash_b64)?) } catch { e => .Err(e) }
+    let expected = match exp_r { .Ok(v) => move v, .Err(_) => return false }
+    if salt.is_empty() || expected.len() != 20u64 { return false }
+    let mac = std.crypto.hmac_sha1(salt.view_of(), std.bytes.of_str(candidate).view_of())
+    std.crypto.ct_eq(mac[0u64..20u64], expected.view_of())
+}
+
+priv fn known_host_field_matches(hosts_field: str, candidate: str) -> bool {
+    if hosts_field.starts_with("|1|") {
+        return match_hashed_known_host(hosts_field, candidate)
+    }
+    let pats: Vec<str> = []
+    for h in hosts_field.split(",") {
+        if !h.is_empty() { pats.push(h.clone()) }
+    }
+    match_pattern_list(pats.view_of(), candidate)
+}
+
+/// R10: OpenSSH `sshd(8)` / `check_host_key` compatible `known_hosts` verifier:
+/// - Evaluates ALL applicable lines before accepting; `@revoked` overrides any positive match!
+/// - Uses `[host]:port` for EVERY non-22 port (including 4242!), falling back to bare `host`
+///   only when no port-specific entry exists.
+/// - Supports `|1|<salt>|<hmac-sha1>` hashed entries, comma-separated patterns, and `!negations`.
+pub fn verify_known_hosts(known_hosts_text: str, host: str, port: u16, server_pub: [u8; 32]) fails { OpenSshError } {
+    let port_target = if port == 22u16 { host.clone() } else { "[$host]:$port" }
+    let port_revoked = false
+    let port_matched = false
+    let port_had_any = false
+    let bare_revoked = false
+    let bare_matched = false
+    let bare_had_any = false
+
+    for line in known_hosts_text.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let toks_r: Result<Vec<str>, OpenSshError> = try { .Ok(split_horiz_quote_aware(t)?) } catch { e => .Err(e) }
+        let toks = match toks_r { .Ok(v) => move v, .Err(_) => continue }
+        if toks.len() < 3u64 { continue }
+
+        let is_revoked = false
+        let is_ca = false
+        let idx: u64 = 0u64
+        if toks[0u64] == "@revoked" {
+            is_revoked = true
+            idx = 1u64
+        } else if toks[0u64] == "@cert-authority" {
+            is_ca = true
+            idx = 1u64
+        }
+        if is_ca || idx + 2u64 >= toks.len() { continue }
+
+        let hosts_field = toks[idx]
+        let key_line = "${toks[idx + 1u64]} ${toks[idx + 2u64]}"
+        let parsed: Result<[u8; 32], OpenSshError> = try { .Ok(parse_openssh_ed25519_pub(key_line)?) } catch { e => .Err(e) }
+        let pinned = match parsed {
+            .Ok(k) => k,
+            .Err(_) => continue,
+        }
+        let same_key = ct_eq_32(pinned, server_pub)
+
+        if known_host_field_matches(hosts_field, port_target) {
+            if is_revoked {
+                if same_key { port_revoked = true }
+            } else {
+                port_had_any = true
+                if same_key { port_matched = true }
+            }
+        }
+        if port != 22u16 && known_host_field_matches(hosts_field, host) {
+            if is_revoked {
+                if same_key { bare_revoked = true }
+            } else {
+                bare_had_any = true
+                if same_key { bare_matched = true }
+            }
+        }
+    }
+
+    // Revocation always overrides positive matches!
+    if port_revoked || bare_revoked {
+        fail .HostKeyRevoked
+    }
+    // Port-specific pins take precedence over bare host entries!
+    if port_had_any {
+        if port_matched { return }
+        fail .HostKeyMismatch
+    }
+    if bare_had_any {
+        if bare_matched { return }
+        fail .HostKeyMismatch
+    }
+    fail .UnknownHostKey
+}
+
+// ============================================================================
+// R19: Strict Target Spec Parser (`[user@]host[:port]` / `[user@][ipv6][:port]`) + DNS
+// ============================================================================
+
+pub struct ParsedTarget {
+    pub user: str,
+    pub host: str,
+    pub port: u16,
+}
+
+priv fn parse_decimal_port(s: str) -> u16 fails { OpenSshError } {
+    if s.is_empty() { fail .BadTargetSpec }
+    let raw = std.bytes.of_str(s)
+    for i in 0u64..raw.len() {
+        if raw[i] < '0' || raw[i] > '9' { fail .BadTargetSpec }
+    }
+    let p = std.num.parse_u64(s) catch { _ => fail .BadTargetSpec }
+    if p == 0u64 || p > 65535u64 { fail .BadTargetSpec }
+    p.to_u16()
+}
+
+pub fn parse_target_spec(spec: str, default_port: u16) -> ParsedTarget fails { OpenSshError } {
+    let t = spec.trim()
+    if t.is_empty() { fail .BadTargetSpec }
+    let user = ""
+    let rest = t
+    let at_res: Result<u64, NotFound> = try { .Ok(t.find("@")?) } catch { e => .Err(e) }
+    if at_res is .Ok(at_i) {
+        if at_i == 0u64 { fail .BadTargetSpec }
+        user = t[0u64..at_i]
+        rest = t[(at_i + 1u64)..t.len()]
+    }
+    let host = rest
+    let port = default_port
+    if rest.starts_with("[") {
+        let br: Result<u64, NotFound> = try { .Ok(rest.find("]")?) } catch { e => .Err(e) }
+        match br {
+            .Ok(bi) => {
+                host = rest[1u64..bi]
+                let after = bi + 1u64
+                if after == rest.len() {
+                    // Bare `[ipv6]` -> default port
+                } else if rest.byte(after) == ':' {
+                    port = parse_decimal_port(rest[(after + 1u64)..rest.len()])?
+                } else {
+                    // R19: Reject trailing junk after closing bracket!
+                    fail .BadTargetSpec
+                }
+            }
+            .Err(_) => fail .BadTargetSpec,
+        }
+    } else {
+        let col: Result<u64, NotFound> = try { .Ok(rest.find(":")?) } catch { e => .Err(e) }
+        if col is .Ok(ci) {
+            host = rest[0u64..ci]
+            port = parse_decimal_port(rest[(ci + 1u64)..rest.len()])?
+        }
+    }
+    if host.is_empty() { fail .BadTargetSpec }
+    ParsedTarget { user: user.clone(), host: host.clone(), port: port }
+}
+
+pub fn resolve_host_addr(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { OpenSshError } {
+    let direct: Result<std.sys.SocketAddr, std.Malformed> = try {
+        .Ok(std.sys.SocketAddr.parse("$host:$port")?)
+    } catch { e => .Err(e) }
+    if direct is .Ok(a) { return a }
+
+    let ips = std.sys.Dns.resolve(host) catch { _ => fail .DnsResolutionFailed }
+    if ips.is_empty() { fail .DnsResolutionFailed }
+    let ip = ips[0u64]
+    let addr_str = if ip.contains(":") { "[$ip]:$port" } else { "$ip:$port" }
+    std.sys.SocketAddr.parse(addr_str) catch { _ => fail .DnsResolutionFailed }
+}
+
+// ============================================================================
+// R20: Strict RFC 9987 `SSH_AUTH_SOCK` (`ssh-agent`) Ed25519 Signing Client
+// ============================================================================
+
+priv const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11u8
+priv const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12u8
+priv const SSH_AGENTC_SIGN_REQUEST: u8 = 13u8
+priv const SSH_AGENT_SIGN_RESPONSE: u8 = 14u8
+
+priv fn agent_roundtrip(sock_path: str, req_body: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Net } fails { OpenSshError } {
+    let fd = std.os.unix_connect(sock_path) catch { _ => fail .AgentUnavailable }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let frame = std.bytes.Bytes.with_capacity(4u64 + req_body.len())
+    frame.push_u32_be(req_body.len().to_u32())
+    frame.push_bytes(req_body)
+    std.sys.Net.send(fd, frame.view_of()) catch { _ => fail .AgentProtocolError }
+
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    while buf.len() < 4u64 {
+        let before = buf.len()
+        let n = std.sys.Net.recv(fd, mut buf) catch { _ => fail .AgentProtocolError }
+        if n == 0u64 || buf.len() == before { fail .AgentProtocolError }
+    }
+    let hv = buf.view_of()
+    let rlen = (hv[0u64].to_u64() << 24u64) | (hv[1u64].to_u64() << 16u64)
+        | (hv[2u64].to_u64() << 8u64) | hv[3u64].to_u64()
+    if rlen == 0u64 || rlen > 262_144u64 { fail .AgentProtocolError }
+    let want = 4u64 + rlen
+    while buf.len() < want {
+        let before = buf.len()
+        let n = std.sys.Net.recv(fd, mut buf) catch { _ => fail .AgentProtocolError }
+        if n == 0u64 || buf.len() == before { fail .AgentProtocolError }
+    }
+    let full = std.bytes.Bytes.into_vec(move buf)
+    full.slice(4u64, want)
+}
+
+/// R20: Lists all Ed25519 public keys in `ssh-agent`, validating exact RFC 9987 counts and
+/// full cursor consumption (rejecting truncated responses or counts > 256 up front!).
+pub fn ssh_agent_list_ed25519(sock_path: str) -> Vec<[u8; 32]> needs { std.os.Libc, std.sys.Net } fails { OpenSshError } {
+    let req = [SSH_AGENTC_REQUEST_IDENTITIES]
+    let resp = agent_roundtrip(sock_path, req[0u64..1u64])?
+    if resp.len() < 5u64 || resp[0u64] != SSH_AGENT_IDENTITIES_ANSWER {
+        fail .AgentProtocolError
+    }
+    let nkeys = (resp[1u64].to_u64() << 24u64) | (resp[2u64].to_u64() << 16u64)
+        | (resp[3u64].to_u64() << 8u64) | resp[4u64].to_u64()
+    if nkeys > 256u64 {
+        fail .AgentProtocolError
+    }
+    let pos: u64 = 5u64
+    let keys: Vec<[u8; 32]> = []
+    let i: u64 = 0u64
+    while i < nkeys {
+        let blob = read_ssh_string(resp.view_of(), mut pos) catch { _ => fail .AgentProtocolError }
+        let _comment = read_ssh_string(resp.view_of(), mut pos) catch { _ => fail .AgentProtocolError }
+        let bpos: u64 = 0u64
+        let algo_b = read_ssh_string(blob.view_of(), mut bpos) catch { _ => fail .AgentProtocolError }
+        let algo = std.text.from_utf8(algo_b) catch { _ => fail .AgentProtocolError }
+        if algo == "ssh-ed25519" {
+            let pk_b = read_ssh_string(blob.view_of(), mut bpos) catch { _ => fail .AgentProtocolError }
+            if pk_b.len() != 32u64 || bpos != blob.len() { fail .AgentProtocolError }
+            let k = [0u8; 32]
+            for j in 0u64..32u64 { k[j] = pk_b[j] }
+            keys.push(k)
+        }
+        i += 1u64
+    }
+    if pos != resp.len() {
+        fail .AgentProtocolError
+    }
+    keys
+}
+
+pub fn ssh_agent_sign_ed25519(sock_path: str, pub_key: [u8; 32], data: [u8]) -> [u8; 64] needs { std.os.Libc, std.sys.Net } fails { OpenSshError } {
+    let key_blob = encode_openssh_ed25519_blob(pub_key)
+    let req = std.bytes.Bytes.with_capacity(16u64 + key_blob.len() + data.len())
+    req.push_byte(SSH_AGENTC_SIGN_REQUEST)
+    push_ssh_string(mut req, key_blob.view_of())
+    push_ssh_string(mut req, data)
+    req.push_u32_be(0u32)
+    let resp = agent_roundtrip(sock_path, req.view_of())?
+    if resp.len() < 5u64 || resp[0u64] != SSH_AGENT_SIGN_RESPONSE {
+        fail .AgentKeyNotFound
+    }
+    let pos: u64 = 1u64
+    let sig_blob = read_ssh_string(resp.view_of(), mut pos) catch { _ => fail .AgentProtocolError }
+    if pos != resp.len() { fail .AgentProtocolError }
+    let spos: u64 = 0u64
+    let algo_b = read_ssh_string(sig_blob.view_of(), mut spos) catch { _ => fail .AgentProtocolError }
+    let algo = std.text.from_utf8(algo_b) catch { _ => fail .AgentProtocolError }
+    if algo != "ssh-ed25519" { fail .AgentProtocolError }
+    let sig_b = read_ssh_string(sig_blob.view_of(), mut spos) catch { _ => fail .AgentProtocolError }
+    if sig_b.len() != 64u64 || spos != sig_blob.len() { fail .AgentProtocolError }
+    let sig = [0u8; 64]
+    for i in 0u64..64u64 { sig[i] = sig_b[i] }
+    sig
+}

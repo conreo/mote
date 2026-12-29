@@ -1,0 +1,810 @@
+namespace next_ssh
+
+@derive(Copy)
+priv struct SimRng {
+    state: u64,
+}
+
+priv fn SimRng.new(seed: u64) -> SimRng {
+    SimRng { state: if seed == 0u64 { 0x9E3779B97F4A7C15u64 } else { seed } }
+}
+
+@overflow(wrap)
+priv fn SimRng.next_u64(mut r: SimRng) -> u64 {
+    let x = r.state
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    r.state = x
+    x * 0x2545F4914F6CDD1Du64
+}
+
+priv fn SimRng.chance_pct(mut r: SimRng, pct: u64) -> bool {
+    if pct == 0u64 { return false }
+    if pct >= 100u64 { return true }
+    (r.next_u64() % 100u64) < pct
+}
+
+priv struct InFlightPkt {
+    deliver_us: u64,
+    from_server: bool,
+    peer_tag: u64,
+    bytes: Vec<u8>,
+}
+
+pub struct SimLink {
+    pub one_way_delay_us: u64,
+    pub jitter_us: u64,
+    pub loss_pct: u64,
+    pub bw_kbps: u64,
+    pub client_peer_tag: u64,
+    pub dropped_pkts: u64,
+    pub delivered_pkts: u64,
+    priv next_c2s_free_us: u64,
+    priv next_s2c_free_us: u64,
+    priv queue: Vec<InFlightPkt>,
+    priv rng: SimRng,
+}
+
+pub fn SimLink.new(
+    one_way_delay_us: u64,
+    jitter_us: u64,
+    loss_pct: u64,
+    bw_kbps: u64,
+    seed: u64,
+) -> SimLink {
+    SimLink {
+        one_way_delay_us,
+        jitter_us,
+        loss_pct,
+        bw_kbps,
+        client_peer_tag: 1001u64,
+        dropped_pkts: 0u64,
+        delivered_pkts: 0u64,
+        next_c2s_free_us: 0u64,
+        next_s2c_free_us: 0u64,
+        queue: [],
+        rng: SimRng.new(seed),
+    }
+}
+
+pub fn SimLink.enqueue(mut l: SimLink, now_us: u64, from_server: bool, move pkt: Vec<u8>) {
+    // R7: Assert EVERY single emitted datagram obeys the 1200-byte MTU!
+    assert pkt.len() <= MAX_UDP_PACKET
+    if l.rng.chance_pct(l.loss_pct) {
+        l.dropped_pkts += 1u64
+        return
+    }
+    let ser_us: u64 = if l.bw_kbps > 0u64 {
+        (pkt.len() * 8000u64) / l.bw_kbps
+    } else {
+        0u64
+    }
+    let start_tx = if from_server {
+        let s = if now_us > l.next_s2c_free_us { now_us } else { l.next_s2c_free_us }
+        l.next_s2c_free_us = s + ser_us
+        s
+    } else {
+        let s = if now_us > l.next_c2s_free_us { now_us } else { l.next_c2s_free_us }
+        l.next_c2s_free_us = s + ser_us
+        s
+    }
+    let jitter = if l.jitter_us > 0u64 { l.rng.next_u64() % l.jitter_us } else { 0u64 }
+    let deliver_us = start_tx + ser_us + l.one_way_delay_us + jitter
+    l.queue.push(InFlightPkt {
+        deliver_us,
+        from_server,
+        peer_tag: l.client_peer_tag,
+        bytes: move pkt,
+    })
+}
+
+pub fn SimLink.drain_ready(mut l: SimLink, now_us: u64) -> Vec<InFlightPkt> {
+    let ready: Vec<InFlightPkt> = []
+    let remain: Vec<InFlightPkt> = []
+    for item in move std.mem.take(mut l.queue) {
+        if item.deliver_us <= now_us {
+            l.delivered_pkts += 1u64
+            ready.push(move item)
+        } else {
+            remain.push(move item)
+        }
+    }
+    l.queue = move remain
+    ready
+}
+
+priv fn make_test_seed(b: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { s[i] = b ^ i.to_u8() }
+    s
+}
+
+priv fn make_test_nonce(b: u8) -> [u8; 16] {
+    let n: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { n[i] = b ^ i.to_u8() }
+    n
+}
+
+priv fn setup_pair(rows: u64, cols: u64) -> (ClientSession, ServerSession) fails { CryptoError } {
+    let c_id = IdentityKey.from_seed(make_test_seed(0x11u8))
+    defer IdentityKey.wipe(move c_id)
+    let s_id = IdentityKey.from_seed(make_test_seed(0x22u8))
+    defer IdentityKey.wipe(move s_id)
+
+    let auth: Vec<[u8; 32]> = [c_id.public]
+    let gate = HandshakeGate.new()
+    defer HandshakeGate.wipe(move gate)
+
+    let (hs, ch_pkt) = ClientHandshake.start(
+        c_id,
+        s_id.public,
+        make_test_seed(0x33u8),
+        make_test_nonce(0x55u8),
+        rows,
+        cols,
+        1000u64,
+    )
+    let sh_res: Result<Vec<u8>, CryptoError> = try {
+        .Ok(gate.on_client_hello(
+            s_id,
+            auth.view_of(),
+            ch_pkt.view_of(),
+            0xCAFE_BABE_1234_5678u64,
+            make_test_seed(0x44u8),
+            make_test_nonce(0x66u8),
+            1001u64,
+            2000u64,
+        )?)
+    } catch { e => .Err(e) }
+    let sh_pkt = match sh_res {
+        .Ok(v) => move v,
+        .Err(e) => {
+            ClientHandshake.wipe(move hs)
+            fail e
+        }
+    }
+    let (cli, cc_pkt) = hs.finish(sh_pkt.view_of(), 3000u64)?
+    let srv_res: Result<ServerSession, CryptoError> = try {
+        .Ok(gate.on_client_confirm(cc_pkt.view_of(), 1001u64, rows, cols, 4000u64)?)
+    } catch { e => .Err(e) }
+    let srv = match move srv_res {
+        .Ok(s) => move s,
+        .Err(e) => {
+            ClientSession.close_and_wipe(move cli)
+            fail e
+        }
+    }
+    (move cli, move srv)
+}
+
+priv fn commit_all_server_pending(mut srv: ServerSession) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let inputs: Vec<Vec<u8>> = []
+    let signals: Vec<u8> = []
+    while srv.peek_next_signal() is .Some((seq, code)) {
+        if srv.commit_signal(seq) {
+            signals.push(code)
+        }
+    }
+    if srv.peek_pending_resize() is .Some((rseq, rows, cols)) {
+        srv.commit_resize(rseq, rows, cols)
+    }
+    while srv.peek_next_input() is .Some((seq, bytes)) {
+        let len = bytes.len()
+        if srv.commit_input_partial(seq, len) {
+            inputs.push(move bytes)
+        }
+    }
+    (move inputs, move signals)
+}
+
+priv fn pump_until_quiet(
+    mut cli: ClientSession,
+    mut srv: ServerSession,
+    mut link: SimLink,
+    mut now_us: u64,
+    steps: u64,
+    step_us: u64,
+) -> (Vec<Vec<u8>>, Vec<u8>, Vec<ClientEvent>) fails { CryptoError, CodecError } {
+    let committed_inputs: Vec<Vec<u8>> = []
+    let committed_signals: Vec<u8> = []
+    let cli_events: Vec<ClientEvent> = []
+    for _ in 0u64..steps {
+        let ready = link.drain_ready(now_us)
+        for p in move ready {
+            if p.from_server {
+                let evs = cli.on_packet(p.bytes.view_of(), now_us)?
+                for e in move evs { cli_events.push(move e) }
+            } else {
+                let _ = srv.on_packet(p.bytes.view_of(), p.peer_tag, now_us)?
+                let (ins, sigs) = commit_all_server_pending(mut srv)
+                for b in move ins { committed_inputs.push(move b) }
+                for sg in move sigs { committed_signals.push(sg) }
+            }
+        }
+        let s_tx = srv.poll_tx(now_us)?
+        for pkt in move s_tx {
+            link.enqueue(now_us, true, move pkt)
+        }
+        let c_tx = cli.poll_tx(now_us)?
+        for pkt in move c_tx {
+            link.enqueue(now_us, false, move pkt)
+        }
+        now_us += step_us
+    }
+    (move committed_inputs, move committed_signals, move cli_events)
+}
+
+// ============================================================================
+// Tests & Regression Proofs Covering R1..R24
+// ============================================================================
+
+test "varint canonical encoding and zigzag property roundtrip" {
+    verify.property(seed: 1337u64, trials: 400u64) { mut t =>
+        let v = t.draw<u64>()
+        let buf = std.bytes.Bytes.new()
+        encode_varint(mut buf, v)
+        let pos: u64 = 0u64
+        let dec_r: Result<u64, CodecError> = try {
+            .Ok(decode_varint(buf.view_of(), mut pos)?)
+        } catch { e => .Err(e) }
+        let dec = match dec_r {
+            .Ok(val) => val,
+            .Err(_) => return false,
+        }
+        let signed = v.to_i64()
+        dec == v && pos == buf.len() && zigzag_decode(zigzag_encode(signed)) == signed
+    }
+    // R19: Non-canonical overlong varint (0x80, 0x00) must be rejected!
+    let bad: [u8; 2] = [0x80u8, 0x00u8]
+    let pos: u64 = 0u64
+    let r: Result<u64, CodecError> = try { .Ok(decode_varint(bad, mut pos)?) } catch { e => .Err(e) }
+    assert r is .Err(CodecError.NonCanonicalVarint)
+}
+
+test "R1/R2/R3: fail-closed client auth, server key pinning, provisional gate, and handshake replay" {
+    let c_id = IdentityKey.from_seed(make_test_seed(0x11u8))
+    defer IdentityKey.wipe(move c_id)
+    let rogue_c = IdentityKey.from_seed(make_test_seed(0x99u8))
+    defer IdentityKey.wipe(move rogue_c)
+    let s_id = IdentityKey.from_seed(make_test_seed(0x22u8))
+    defer IdentityKey.wipe(move s_id)
+    let wrong_s = IdentityKey.from_seed(make_test_seed(0x88u8))
+    defer IdentityKey.wipe(move wrong_s)
+
+    let auth: Vec<[u8; 32]> = [c_id.public]
+    let gate = HandshakeGate.new()
+    defer HandshakeGate.wipe(move gate)
+
+    // 1. Rogue unauthorized client rejected fail-closed!
+    let (rhs, rch) = ClientHandshake.start(rogue_c, s_id.public, make_test_seed(0x31u8), make_test_nonce(0x51u8), 24u64, 80u64, 100u64)
+    defer ClientHandshake.wipe(move rhs)
+    let r1: Result<Vec<u8>, CryptoError> = try {
+        .Ok(gate.on_client_hello(s_id, auth.view_of(), rch.view_of(), 1u64, make_test_seed(0x41u8), make_test_nonce(0x61u8), 1u64, 100u64)?)
+    } catch { e => .Err(e) }
+    assert r1 is .Err(CryptoError.UnauthorizedPeer)
+    assert gate_provisional_count(gate) == 0u64
+
+    // 2. Authorized client completes provisional handshake, duplicate ClientHello hits cache & budget (max 3)
+    let (hs, ch) = ClientHandshake.start(c_id, s_id.public, make_test_seed(0x32u8), make_test_nonce(0x52u8), 24u64, 80u64, 200u64)
+    let sh1_r: Result<Vec<u8>, CryptoError> = try {
+        .Ok(gate.on_client_hello(s_id, auth.view_of(), ch.view_of(), 77u64, make_test_seed(0x42u8), make_test_nonce(0x62u8), 10u64, 200u64)?)
+    } catch { e => .Err(e) }
+    let sh1 = match sh1_r {
+        .Ok(v) => move v,
+        .Err(e) => { ClientHandshake.wipe(move hs); fail e }
+    }
+    let sh2_r: Result<Vec<u8>, CryptoError> = try {
+        .Ok(gate.on_client_hello(s_id, auth.view_of(), ch.view_of(), 78u64, make_test_seed(0x43u8), make_test_nonce(0x63u8), 10u64, 300u64)?)
+    } catch { e => .Err(e) }
+    let sh2 = match sh2_r {
+        .Ok(v) => move v,
+        .Err(e) => { ClientHandshake.wipe(move hs); fail e }
+    }
+    let sh3_r: Result<Vec<u8>, CryptoError> = try {
+        .Ok(gate.on_client_hello(s_id, auth.view_of(), ch.view_of(), 79u64, make_test_seed(0x44u8), make_test_nonce(0x64u8), 10u64, 400u64)?)
+    } catch { e => .Err(e) }
+    if sh3_r is .Err(e) { ClientHandshake.wipe(move hs); fail e }
+    assert sh1 == sh2
+    assert gate_provisional_count(gate) == 1u64
+    // 4th duplicate exceeds pre-validation response budget!
+    let over: Result<Vec<u8>, CryptoError> = try {
+        .Ok(gate.on_client_hello(s_id, auth.view_of(), ch.view_of(), 80u64, make_test_seed(0x45u8), make_test_nonce(0x65u8), 10u64, 500u64)?)
+    } catch { e => .Err(e) }
+    assert over is .Err(CryptoError.HandshakeReplay)
+
+    // 3. Wrong pinned server key rejected by client
+    let (whs, _) = ClientHandshake.start(c_id, wrong_s.public, make_test_seed(0x32u8), make_test_nonce(0x52u8), 24u64, 80u64, 200u64)
+    let bad_sh: Result<bool, CryptoError> = try {
+        let (c_bad, _) = whs.finish(sh1.view_of(), 600u64)?
+        ClientSession.close_and_wipe(move c_bad)
+        .Ok(true)
+    } catch { e => .Err(e) }
+    assert bad_sh is .Err(CryptoError.ServerIdentityMismatch)
+
+    // 4. Legitimate client finishes & sends ClientConfirm -> server promotes & blocks replay!
+    let (cli, cc) = hs.finish(sh1.view_of(), 600u64)?
+    defer ClientSession.close_and_wipe(move cli)
+    let srv = gate.on_client_confirm(cc.view_of(), 10u64, 24u64, 80u64, 700u64)?
+    defer ServerSession.close_and_wipe(move srv)
+    assert gate_provisional_count(gate) == 0u64
+
+    // Replaying the exact same ClientHello after confirmation must be rejected!
+    let replay_ch: Result<Vec<u8>, CryptoError> = try {
+        .Ok(gate.on_client_hello(s_id, auth.view_of(), ch.view_of(), 99u64, make_test_seed(0x46u8), make_test_nonce(0x66u8), 10u64, 800u64)?)
+    } catch { e => .Err(e) }
+    assert replay_ch is .Err(CryptoError.HandshakeReplay)
+}
+
+test "anti-replay property never accepts same pkt_num twice" {
+    verify.property(seed: 4242u64, trials: 200u64) { mut t =>
+        let w = ReplayWindow.new()
+        let ok = true
+        for _ in 0u64..40u64 {
+            let p = (t.pick(120u64)) + 1u64
+            let was_acceptable = w.would_accept(p)
+            let acc_r: Result<bool, CryptoError> = try {
+                w.accept(p)?
+                .Ok(true)
+            } catch { e => .Err(e) }
+            let accepted = acc_r is .Ok(true)
+            if accepted != was_acceptable || w.would_accept(p) {
+                ok = false
+            }
+        }
+        ok
+    }
+}
+
+test "R4/R5: ordered contiguous input never skips lost prefix and unrelated ACK never drops Ctrl+C" {
+    let (cli, srv) = setup_pair(24u64, 80u64)?
+    defer ClientSession.close_and_wipe(move cli)
+    defer ServerSession.close_and_wipe(move srv)
+
+    // Client sends input #1 ("abc") and input #2 ("def")
+    assert cli.send_input(std.bytes.of_str("abc"), 1000u64)
+    let _p1 = cli.poll_tx(1000u64)?
+    assert cli.send_input(std.bytes.of_str("def"), 2000u64)
+    let p2 = cli.poll_tx(2000u64)?
+
+    // Drop p1 ("abc") and deliver ONLY p2 ("def") out-of-order!
+    let _ = srv.on_packet(p2[0u64].view_of(), 1001u64, 3000u64)?
+    // Server MUST NOT deliver "def" before "abc" arrives!
+    assert srv.peek_next_input() is .None
+    assert srv.committed_input_seq == 0u64
+
+    // Server sends ACK (ack_input_seq=0, ack_sig_seq=0)
+    let s_ack = srv.poll_tx(3000u64)?
+
+    // Meanwhile client hits Ctrl+C (sig_seq=1) and its packet is DROPPED!
+    assert cli.send_signal(SIG_INT, 3500u64)
+    let _dropped_sig = cli.poll_tx(3500u64)?
+
+    // Now the earlier unrelated s_ack arrives at client -> MUST NOT retire Ctrl+C!
+    let _ = cli.on_packet(s_ack[0u64].view_of(), 4000u64)?
+    assert cli.acked_sig_seq == 0u64
+
+    // Advance past RTO: client retransmits BOTH lost "abc" AND lost Ctrl+C!
+    let retx = cli.poll_tx(300_000u64)?
+    assert !retx.is_empty()
+    for pkt in move retx {
+        let _ = srv.on_packet(pkt.view_of(), 1001u64, 310_000u64)?
+    }
+    let (ins, sigs) = commit_all_server_pending(mut srv)
+    // Contiguous prefix "abc" THEN "def" delivered in exact order, AND SIG_INT delivered!
+    assert ins.len() == 2u64
+    assert std.text.from_utf8(ins[0u64].clone())? == "abc"
+    assert std.text.from_utf8(ins[1u64].clone())? == "def"
+    assert sigs.len() == 1u64
+    assert sigs[0u64] == SIG_INT
+    assert srv.committed_input_seq == 2u64
+    assert srv.committed_sig_seq == 1u64
+}
+
+test "R7: large terminal paste > 2KB fragments strictly within 1200B MTU and converges" {
+    let (cli, srv) = setup_pair(42u64, 130u64)?
+    defer ClientSession.close_and_wipe(move cli)
+    defer ServerSession.close_and_wipe(move srv)
+    let link = SimLink.new(30_000u64, 5_000u64, 5u64, 512u64, 888u64)
+    let now_us: u64 = 10_000u64
+
+    // Produce > 4 KB of high-entropy non-repetitive screen content across 40 rows
+    let rng = SimRng.new(987654321u64)
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]"
+    for r in 0u64..40u64 {
+        let line = std.bytes.Bytes.with_capacity(125u64)
+        for _ in 0u64..110u64 {
+            let idx = rng.next_u64() % alpha.len()
+            line.push_byte(alpha.byte(idx))
+        }
+        line.push_str("\r\n")
+        srv.feed_pty_output(line.view_of())
+    }
+    srv.feed_pty_output(std.bytes.of_str("END_MARKER_MTU_OK").view_of())
+
+    // SimLink.enqueue asserts EVERY single UDP packet is <= 1200 bytes!
+    let _ = pump_until_quiet(mut cli, mut srv, mut link, mut now_us, 300u64, 15_000u64)?
+    assert srv.stats.chunks_sent >= 2u64
+    for r in 0u64..42u64 {
+        assert cli.viewport.row_text(r) == srv.sync.term.row_text(r)
+    }
+}
+
+test "R9: control-char wire text rejected and SGR hidden/reverse/strike use canonical vt.ATTR bits" {
+    // Wire text containing ESC injection must fail canonical decode!
+    let evil = StateDiff {
+        base_gen: 0u64,
+        target_gen: 1u64,
+        echo_input_seq: 0u64,
+        rows: 24u64,
+        cols: 80u64,
+        alt_screen: false,
+        full_sync: true,
+        cursor_visible: true,
+        allow_predict: false,
+        cursor_row: 0u64,
+        cursor_col: 0u64,
+        cursor_shape: 0u8,
+        scrollback_len: 0u64,
+        scroll_delta: 0i64,
+        dirty_rows: [RowDiff {
+            row_idx: 0u64,
+            wrapped: false,
+            runs: [RunDiff {
+                start_col: 0u64,
+                end_col: 5u64,
+                style: RunStyle {},
+                text: "a\x1b[2J",
+            }],
+        }],
+    }
+    let body = std.bytes.Bytes.new()
+    encode_state_diff_body(evil, mut body)
+    let dec_r: Result<StateDiff, CodecError> = try {
+        .Ok(decode_state_diff_body(body.view_of())?)
+    } catch { e => .Err(e) }
+    assert dec_r is .Err(CodecError.ControlCharInText)
+
+    // Verify SGR hidden (conceal) suppresses secret text and reverse/strike render correctly
+    let st = ViewportState.empty(4u64, 40u64)
+    st.grid[0u64].runs.push(RunDiff {
+        start_col: 0u64,
+        end_col: 6u64,
+        style: RunStyle { fg_raw: 0u32, bg_raw: 0u32, attrs: vt.ATTR_HIDDEN, underline: 0u8 },
+        text: "SECRET",
+    })
+    st.grid[1u64].runs.push(RunDiff {
+        start_col: 0u64,
+        end_col: 3u64,
+        style: RunStyle { fg_raw: 0u32, bg_raw: 0u32, attrs: vt.ATTR_REVERSE | vt.ATTR_STRIKE, underline: 0u8 },
+        text: "REV",
+    })
+    let out = std.bytes.Bytes.new()
+    render_viewport_ansi(st, PredictiveEcho.new(), mut out)
+    let rendered = out.to_str()?
+    assert !rendered.contains("SECRET")
+    assert rendered.contains(";7;9mREV")
+}
+
+test "R13: reordered authenticated packet cannot migrate session backwards" {
+    let (cli, srv) = setup_pair(24u64, 80u64)?
+    defer ClientSession.close_and_wipe(move cli)
+    defer ServerSession.close_and_wipe(move srv)
+
+    assert cli.send_input(std.bytes.of_str("1"), 1000u64)
+    let p1 = cli.poll_tx(1000u64)?
+    assert cli.send_input(std.bytes.of_str("2"), 2000u64)
+    let p2 = cli.poll_tx(2000u64)?
+
+    // Newer packet p2 arrives first from new 5G IP (2002) -> migrates cleanly
+    let _ = srv.on_packet(p2[0u64].view_of(), 2002u64, 3000u64)?
+    assert srv.peer_tag == 2002u64
+    assert srv.stats.roam_migrations == 1u64
+
+    // Delayed older packet p1 arrives from old Wi-Fi IP (1001) -> MUST NOT revert peer_tag!
+    let _ = srv.on_packet(p1[0u64].view_of(), 1001u64, 4000u64)?
+    assert srv.peer_tag == 2002u64
+    assert srv.stats.roam_migrations == 1u64
+}
+
+test "log flood coalescing saves >95% wire bytes and converges under 15% loss + 400ms RTT" {
+    let (cli, srv) = setup_pair(24u64, 80u64)?
+    defer ClientSession.close_and_wipe(move cli)
+    defer ServerSession.close_and_wipe(move srv)
+    let link = SimLink.new(200_000u64, 30_000u64, 15u64, 64u64, 777u64)
+    let now_us: u64 = 10_000u64
+
+    for i in 0u64..1000u64 {
+        let line = "INFO [worker] compiling module_${i} status=200 latency_ms=${i % 97u64}\r\n"
+        srv.feed_pty_output(std.bytes.of_str(line).view_of())
+        if i % 50u64 == 0u64 {
+            let _ = pump_until_quiet(mut cli, mut srv, mut link, mut now_us, 1u64, 20_000u64)?
+        }
+    }
+    link.client_peer_tag = 5555u64
+    let _ = pump_until_quiet(mut cli, mut srv, mut link, mut now_us, 450u64, 20_000u64)?
+
+    for r in 0u64..24u64 {
+        assert cli.viewport.row_text(r) == srv.sync.term.row_text(r)
+    }
+    // Assert genuine >95% savings (wire_bytes_tx < 5% of raw_bytes_fed)!
+    assert srv.sync.raw_bytes_fed > 60_000u64
+    assert srv.stats.wire_bytes_tx * 20u64 < srv.sync.raw_bytes_fed
+    assert srv.stats.roam_migrations >= 1u64
+}
+
+test "R8/R18: predictive echo defaults OFF, activates only when server authorizes, and repaints on clear" {
+    let (cli, srv) = setup_pair(24u64, 80u64)?
+    defer ClientSession.close_and_wipe(move cli)
+    defer ServerSession.close_and_wipe(move srv)
+    let link = SimLink.new(250_000u64, 0u64, 0u64, 256u64, 321u64)
+    let now_us: u64 = 1000u64
+
+    // R8: Fail-closed default! Even at 500ms RTT, prediction stays OFF until server authorizes
+    srv.feed_pty_output(std.bytes.of_str("$ ").view_of())
+    let _ = pump_until_quiet(mut cli, mut srv, mut link, mut now_us, 80u64, 20_000u64)?
+    assert cli.stats.srtt_us >= 400_000u64
+    assert !cli.predict.enabled
+
+    // Server positively authorizes canonical echo -> prediction activates!
+    srv.set_echo_predict_allowed(true)
+    let _ = pump_until_quiet(mut cli, mut srv, mut link, mut now_us, 60u64, 20_000u64)?
+    assert cli.predict.enabled
+
+    let gen_before = cli.predict.overlay_gen
+    assert cli.send_input(std.bytes.of_str("hi"), now_us)
+    assert cli.predict.pending.len() == 2u64
+    assert cli.predict.overlay_gen > gen_before
+
+    // Server receives "hi" and echoes it
+    let (ins, _, _) = pump_until_quiet(mut cli, mut srv, mut link, mut now_us, 40u64, 20_000u64)?
+    for bs in move ins {
+        srv.feed_pty_output(bs.view_of())
+    }
+    let _ = pump_until_quiet(mut cli, mut srv, mut link, mut now_us, 60u64, 20_000u64)?
+    assert cli.predict.pending.is_empty()
+    assert cli.predict.predictions_confirmed == 2u64
+    assert cli.viewport.row_text(0u64) == "$ hi"
+
+    // Disabling echo (password mode) immediately revokes prediction and bumps overlay_gen
+    srv.set_echo_predict_allowed(false)
+    let _ = pump_until_quiet(mut cli, mut srv, mut link, mut now_us, 60u64, 20_000u64)?
+    assert !cli.predict.enabled
+    assert cli.send_input(std.bytes.of_str("secret"), now_us)
+    assert cli.predict.pending.is_empty()
+}
+
+test "R11/R17: lazy scrollback + orderly close + live UDP loopback + real POSIX PTY" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let srv_sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move srv_sock)
+        let srv_port = std.sys.Net.local_port(srv_sock)?
+        let srv_addr = std.sys.SocketAddr.localhost(srv_port)
+
+        let cli_sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move cli_sock)
+
+        let c_id = IdentityKey.from_seed(make_test_seed(0xA1u8))
+        defer IdentityKey.wipe(move c_id)
+        let s_id = IdentityKey.from_seed(make_test_seed(0xB2u8))
+        defer IdentityKey.wipe(move s_id)
+        let auth: Vec<[u8; 32]> = [c_id.public]
+        let gate = HandshakeGate.new()
+        defer HandshakeGate.wipe(move gate)
+
+        let t0 = std.sys.Clock.now() / 1000u64
+        let (hs, ch_pkt) = ClientHandshake.start(c_id, s_id.public, make_test_seed(0xC3u8), make_test_nonce(0xD4u8), 24u64, 80u64, t0)
+        let rx = std.bytes.Bytes.with_capacity(2048u64)
+        let hs_step: Result<(std.sys.SocketAddr, Vec<u8>), std.sys.IoError> = try {
+            let _ = std.sys.Net.send_to(cli_sock, srv_addr, ch_pkt.view_of())?
+            let dinfo = std.sys.Net.recv_from(srv_sock, mut rx, 2048u64)?
+            .Ok((dinfo.addr, rx.view_of().to_vec()))
+        } catch { e => .Err(e) }
+        let (cli_addr, ch_rx) = match hs_step {
+            .Ok(v) => move v,
+            .Err(e) => { ClientHandshake.wipe(move hs); fail e }
+        }
+        let sh_res: Result<Vec<u8>, CryptoError> = try {
+            .Ok(gate.on_client_hello(s_id, auth.view_of(), ch_rx.view_of(), 0x4D4F_5445_0000_0099u64, make_test_seed(0xE5u8), make_test_nonce(0xF6u8), 1u64, t0)?)
+        } catch { e => .Err(e) }
+        let sh_pkt = match sh_res {
+            .Ok(v) => move v,
+            .Err(e) => { ClientHandshake.wipe(move hs); fail e }
+        }
+        let sh_io: Result<Vec<u8>, std.sys.IoError> = try {
+            let _ = std.sys.Net.send_to(srv_sock, cli_addr, sh_pkt.view_of())?
+            rx.clear()
+            let _ = std.sys.Net.recv_from(cli_sock, mut rx, 2048u64)?
+            .Ok(rx.view_of().to_vec())
+        } catch { e => .Err(e) }
+        let sh_rx = match sh_io {
+            .Ok(v) => move v,
+            .Err(e) => { ClientHandshake.wipe(move hs); fail e }
+        }
+        let (cli, cc_pkt) = hs.finish(sh_rx.view_of(), t0)?
+        defer ClientSession.close_and_wipe(move cli)
+        let _ = std.sys.Net.send_to(cli_sock, srv_addr, cc_pkt.view_of())?
+
+        rx.clear()
+        let _ = std.sys.Net.recv_from(srv_sock, mut rx, 2048u64)?
+        let srv = gate.on_client_confirm(rx.view_of(), 1u64, 24u64, 80u64, t0)?
+        defer ServerSession.close_and_wipe(move srv)
+
+        std.sys.Net.set_nonblocking(srv_sock, true)?
+        std.sys.Net.set_nonblocking(cli_sock, true)?
+
+        let spawn_opts = pty.SpawnOptions.new(pty.WinSize.new(24u16, 80u16))
+        let args: Vec<str> = ["-c", "echo MOTE_HARDENED_E2E_OK; exit 0"]
+        let proc = pty.Pty.spawn("/bin/sh", args.view_of(), spawn_opts)?
+        defer { let _ = proc.kill_and_close() }
+
+        let pty_buf = std.bytes.Bytes.with_capacity(4096u64)
+        let found = false
+        let peer_closed = false
+        for _ in 0u64..120u64 {
+            let now_us = std.sys.Clock.now() / 1000u64
+            pty_buf.clear()
+            let r: Result<u64, std.sys.IoError> = try {
+                .Ok(proc.read_within(mut pty_buf, std.time.millis(10i64))?)
+            } catch { e => .Err(e) }
+            if r is .Ok(n) && n > 0u64 {
+                srv.feed_pty_output(pty_buf.view_of())
+            }
+            if srv.lifecycle is .Active && (proc.try_wait() is .Some(_) || proc.is_eof()) {
+                srv.begin_close(CLOSE_PTY_EXIT, 0u32, now_us)
+            }
+            let stx = srv.poll_tx(now_us)?
+            for pkt in move stx {
+                let _ = std.sys.Net.send_to(srv_sock, cli_addr, pkt.view_of())?
+            }
+            loop {
+                rx.clear()
+                let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+                    .Ok(std.sys.Net.recv_from(cli_sock, mut rx, 2048u64)?)
+                } catch { e => .Err(e) }
+                if got is .Err(_) { break }
+                let cevs = cli.on_packet(rx.view_of(), now_us)?
+                for ce in move cevs {
+                    if ce is .Closed { .. } { peer_closed = true }
+                }
+            }
+            let ctx = cli.poll_tx(now_us)?
+            for pkt in move ctx {
+                let _ = std.sys.Net.send_to(cli_sock, srv_addr, pkt.view_of())?
+            }
+            loop {
+                rx.clear()
+                let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+                    .Ok(std.sys.Net.recv_from(srv_sock, mut rx, 2048u64)?)
+                } catch { e => .Err(e) }
+                if got is .Err(_) { break }
+                let _ = srv.on_packet(rx.view_of(), 1u64, now_us)?
+            }
+            for r_idx in 0u64..24u64 {
+                if cli.viewport.row_text(r_idx).contains("MOTE_HARDENED_E2E_OK") {
+                    found = true
+                }
+            }
+            if found && peer_closed { break }
+        }
+        assert found
+        assert peer_closed
+        assert cli.is_closed()
+    }
+}
+
+priv fn feed_random_rows(mut srv: ServerSession, rows: u64, cols: u64, seed: u64) {
+    let rng = SimRng.new(seed)
+    let buf = std.bytes.Bytes.new()
+    for _ in 0u64..rows {
+        for _ in 0u64..cols { buf.push_byte(33u8 + (rng.next_u64() % 90u64).to_u8()) }
+        buf.push_str("\r\n")
+    }
+    srv.feed_pty_output(buf.view_of())
+}
+
+test "N3/R7: transfer_id avoids chunk deadlock on base change and handles 120x800 viewport" {
+    // 1. Base change mid-transfer (N3)
+    let (cli, srv) = setup_pair(55u64, 130u64)?
+    defer ClientSession.close_and_wipe(move cli)
+    defer ServerSession.close_and_wipe(move srv)
+    feed_random_rows(mut srv, 25u64, 110u64, 765u64)
+    for pkt in move srv.poll_tx(10_000u64)? { let _ = cli.on_packet(pkt.view_of(), 20_000u64)? }
+    assert cli.viewport.gen == srv.sync.current_gen
+    let first_ack = cli.poll_tx(30_000u64)?
+    feed_random_rows(mut srv, 24u64, 110u64, 987u64)
+    let more = srv.poll_tx(270_000u64)?
+    assert more.len() > 1u64
+    let _ = cli.on_packet(more[0u64].view_of(), 280_000u64)?
+    for pkt in move first_ack { let _ = srv.on_packet(pkt.view_of(), 1001u64, 300_000u64)? }
+    let link = SimLink.new(1000u64, 0u64, 0u64, 0u64, 888u64)
+    let now_us = 310_000u64
+    let _ = pump_until_quiet(mut cli, mut srv, mut link, mut now_us, 400u64, 10_000u64)?
+    assert cli.viewport.gen == srv.sync.current_gen
+
+    // 2. Large 120x800 viewport (R7)
+    let (cli2, srv2) = setup_pair(120u64, 800u64)?
+    defer ClientSession.close_and_wipe(move cli2)
+    defer ServerSession.close_and_wipe(move srv2)
+    feed_random_rows(mut srv2, 110u64, 790u64, 765u64)
+    let link2 = SimLink.new(1000u64, 0u64, 0u64, 0u64, 888u64)
+    let now2 = 10_000u64
+    let _ = pump_until_quiet(mut cli2, mut srv2, mut link2, mut now2, 200u64, 10_000u64)?
+    assert cli2.viewport.gen == srv2.sync.current_gen
+}
+
+test "N4/N7/R5/R9/R13/R15/R16/R17/R19: Round 2 invariants permanently guarded" {
+    // N7: Last column never erased on 5-col terminal
+    let s1 = StateSyncServer.new(3u64, 5u64)
+    s1.feed(std.bytes.of_str("ABCDE").view_of())
+    let (d1, c1) = s1.prepare_diff(0u64)
+    s1.mark_emitted(move c1)
+    let vp1 = ViewportState.empty(3u64, 5u64)
+    assert apply_state_diff(mut vp1, d1)
+    let rendered = std.bytes.Bytes.new()
+    render_viewport_ansi(vp1, PredictiveEcho.new(), mut rendered)
+    let local = vt.Terminal.new(3u64, 5u64)
+    local.feed(rendered.view_of())
+    assert local.row_text(0u64) == "ABCDE"
+
+    // R9: Hidden scrollback redacted
+    let s2 = StateSyncServer.new(2u64, 40u64)
+    s2.feed(std.bytes.of_str("\x1b[8mHIDDEN\x1b[0m\r\n1\r\n2\r\n").view_of())
+    let sb = s2.fetch_scrollback(0u64, 2u64)
+    assert !sb.is_empty()
+    assert !sb[0u64].contains("HIDDEN")
+
+    // R15: Unsent generation rejected
+    let s3 = StateSyncServer.new(3u64, 40u64)
+    s3.feed(std.bytes.of_str("1").view_of())
+    s3.feed(std.bytes.of_str("2").view_of())
+    let (d3, c3) = s3.prepare_diff(0u64)
+    s3.mark_emitted(move c3)
+    assert d3.target_gen == 3u64
+    assert !s3.on_client_ack(2u64)
+
+    // R19: Oversized run text width rejected
+    let (d4, c4) = s1.prepare_diff(0u64)
+    s1.mark_emitted(move c4)
+    d4.dirty_rows[0u64].runs[0u64].start_col = 0u64
+    d4.dirty_rows[0u64].runs[0u64].end_col = 1u64
+    d4.dirty_rows[0u64].runs[0u64].text = "ABCDEFGH"
+    let b4 = std.bytes.Bytes.new()
+    encode_state_diff_body(d4, mut b4)
+    let r4: Result<StateDiff, CodecError> = try { .Ok(decode_state_diff_body(b4.view_of())?) } catch { e => .Err(e) }
+    assert r4 is .Err(CodecError.InvalidGeometry)
+
+    // R5 + R10 + N4 + R13 + R16 + R17
+    let (cli, srv) = setup_pair(24u64, 80u64)?
+    defer ClientSession.close_and_wipe(move cli)
+    defer ServerSession.close_and_wipe(move srv)
+    // Invalid signal rejected before sequencing
+    assert !cli.send_signal(50u8, 1000u64)
+    assert cli.next_sig_seq == 0u64
+    // Signal window full cleanly backpressures 33rd signal without blocking subsequent ones
+    for _ in 0u64..32u64 { assert cli.send_signal(SIG_INT, 1000u64) }
+    assert !cli.send_signal(SIG_INT, 1000u64)
+    let link = SimLink.new(1000u64, 0u64, 0u64, 0u64, 888u64)
+    let now_us = 10_000u64
+    let _ = pump_until_quiet(mut cli, mut srv, mut link, mut now_us, 60u64, 10_000u64)?
+    assert cli.acked_sig_seq == 32u64
+    assert cli.send_signal(SIG_QUIT, now_us)
+    let _ = pump_until_quiet(mut cli, mut srv, mut link, mut now_us, 60u64, 10_000u64)?
+    assert cli.acked_sig_seq == 33u64
+
+    // R16: 1600B bulk splits cleanly across MTU chunks
+    let bulk: Vec<u8> = Vec.filled(1600u64, 0x42u8)
+    assert srv.queue_bulk(1u64, 0u64, move bulk)
+    let (_, _, bevs) = pump_until_quiet(mut cli, mut srv, mut link, mut now_us, 60u64, 10_000u64)?
+    let total_bulk: u64 = 0u64
+    for e in move bevs { if e is .BulkReceived { data, .. } { total_bulk += data.len() } }
+    assert total_bulk == 1600u64
+
+    // N4: Final output flushed before Close
+    srv.feed_pty_output(std.bytes.of_str("FINAL_LINE_OK").view_of())
+    srv.begin_close(CLOSE_PTY_EXIT, 17u32, now_us)
+    let final_pkts = srv.poll_tx(now_us)?
+    for pkt in move final_pkts { let _ = cli.on_packet(pkt.view_of(), now_us + 1000u64)? }
+    assert cli.is_closed()
+    assert cli.viewport.row_text(0u64).contains("FINAL_LINE_OK")
+}

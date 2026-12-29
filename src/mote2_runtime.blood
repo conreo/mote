@@ -1,0 +1,444 @@
+// Live MOTE/2 Multi-Session Daemon (`moted` over UDP + TCP/443 fallback)
+// and OpenSSH-Compatible Client (DNS, ~/.ssh/config, known_hosts, OpenSSH keys,
+// SSH_AUTH_SOCK ssh-agent, non-interactive `exec`, `cp`, `agent-json`, `cert-issue`).
+namespace next_ssh
+
+/// R1 + R8: Runs a binary-clean non-interactive command (no PTY).
+/// When `restricted` is true, executes the program directly with validated argv (never `/bin/sh -c`).
+/// Uses a 16 MiB capture limit and explicitly fails with `IoKind.Invalid` if output was truncated!
+pub fn run_noninteractive_exec(command: str, restricted: bool) -> (u32, Vec<u8>, Vec<u8>) needs { std.sys.Process } fails { std.sys.IoError, Mote2CryptoError } {
+    let cmd = if restricted {
+        let argv = split_safe_argv(command)?
+        let c = std.sys.command(argv[0u64].clone())
+        for i in 1u64..argv.len() {
+            c.args.push(argv[i].clone())
+        }
+        c
+    } else {
+        let c = std.sys.command("/bin/sh")
+        c.args.push("-c")
+        c.args.push(command.clone())
+        c
+    }
+    let out = std.sys.run_bytes(cmd, 16_777_216u64)?
+    if out.truncated {
+        fail std.sys.io(std.sys.IoKind.Invalid, "exec output exceeded capture limit")
+    }
+    let code: u32 = match out.status {
+        .Code { code: c } => c.to_u32(),
+        .Signal { number: s } => 128u32 + s.to_u32(),
+        .Unknown => 1u32,
+    }
+    (code, move out.stdout, move out.stderr)
+}
+
+/// R2: Returns checked nonnegative UTC wall-clock Unix seconds from `std.sys.Clock.wall()`.
+priv fn wall_unix_seconds() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0i64 { 0u64 } else { (ts.ns / 1_000_000_000i64).to_u64() }
+}
+
+/// R7: Shared chunk writer for both stdout and stderr binary streams.
+priv fn stream_exec_bytes(
+    mut hub: Mote2DaemonHub,
+    ecid: u64,
+    req_id: u64,
+    stream: u8,
+    bytes: [u8],
+    conn: std.os.Fd,
+    now_us: u64,
+) -> () needs { std.sys.Net } fails { std.sys.IoError, Mote2CryptoError } {
+    let off: u64 = 0u64
+    while off < bytes.len() {
+        let take = std.num.min(bytes.len() - off, MAX_V2_EXT_DATA)
+        let chunk = std.bytes.Bytes.with_capacity(take)
+        chunk.push_bytes(bytes[off..(off + take)])
+        let eof = off + take >= bytes.len()
+        let pkt = hub.seal_to_client(
+            ecid,
+            Mote2Frame.ExecData { req_id: req_id, stream: stream, eof: eof, data: std.bytes.Bytes.into_vec(move chunk) },
+            now_us,
+        )?
+        let tf = encode_tcp_frame(pkt.view_of())?
+        std.sys.Net.send(conn, tf.view_of())?
+        off += take
+    }
+}
+
+/// Loads an identity key from EITHER Mote 64-hex format OR OpenSSH `-----BEGIN OPENSSH PRIVATE KEY-----`.
+pub fn load_identity_any(path: str) -> IdentityKey needs { std.sys.Fs } fails { std.sys.IoError, CodecError, OpenSshError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail OpenSshError.MalformedKey
+        _ => ?
+    }
+    if text.contains("BEGIN OPENSSH PRIVATE KEY") {
+        return parse_openssh_ed25519_private_key(text)?
+    }
+    let seed = hex_decode_32(text)?
+    IdentityKey.from_seed(move seed)
+}
+
+/// Loads `authorized_keys` supporting both OpenSSH `ssh-ed25519` lines and Mote 64-hex keys.
+/// Hard-rejects legacy RSA/DSA/ECDSA keys!
+pub fn load_authorized_keys_any(path: str) -> Vec<[u8; 32]> needs { std.sys.Fs } fails { std.sys.IoError, OpenSshError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail OpenSshError.MalformedKey
+        _ => ?
+    }
+    parse_authorized_keys_mixed(text)?
+}
+
+/// Runs a self-contained MOTE/2 benchmark & end-to-end verification report (ML-KEM-768 + X25519 +
+/// stateless cookie + rekey + MoteCert + BlobStore + TCP/443 fallback + AuditLog).
+pub fn run_mote2_benchmark_report() -> () needs { std.sys.Stdio } fails { std.sys.IoError, Mote2CryptoError, CodecError, OpenSshError } {
+    std.sys.Stdio.write_out("MOTE/2 Post-Quantum + OpenSSH-Compatible Report [Blood]\n")?
+    std.sys.Stdio.write_out("=======================================================\n")?
+
+    let ca_id = IdentityKey.from_seed([0x31u8; 32])
+    let cli_id = IdentityKey.from_seed([0x41u8; 32])
+    defer IdentityKey.wipe(move ca_id)
+    defer IdentityKey.wipe(move cli_id)
+    let ca_pub = ca_id.public
+
+    // Exercise OpenSSH key + config + known_hosts compatibility
+    let pub_line = format_openssh_ed25519_pub(cli_id.public, "mote2@host")
+    let pem = format_openssh_ed25519_private_key([0x41u8; 32], cli_id.public, "mote2@host")
+    let cli_from_pem = parse_openssh_ed25519_private_key(pem)?
+    defer IdentityKey.wipe(move cli_from_pem)
+    let parsed_auth = parse_authorized_keys_mixed("$pub_line\n")?
+    let cfg = resolve_ssh_config("Host prod\n HostName 127.0.0.1\n Port 4242\n", "prod")
+    let srv_id_tmp = IdentityKey.from_seed([0x21u8; 32])
+    let srv_pub = srv_id_tmp.public
+    let kh_line = "127.0.0.1 ${format_openssh_ed25519_pub(srv_pub, "")}\n"
+    let kh_ok: Result<(), OpenSshError> = try { verify_known_hosts(kh_line, cfg.hostname, cfg.port, srv_pub)?; .Ok(()) } catch { e => .Err(e) }
+    if kh_ok is .Err(e) { IdentityKey.wipe(move srv_id_tmp); fail e }
+    let pt_r: Result<ParsedTarget, OpenSshError> = try { .Ok(parse_target_spec("deploy@prod:4242", 4242u16)?) } catch { e => .Err(e) }
+    let pt = match pt_r {
+        .Ok(v) => v,
+        .Err(e) => { IdentityKey.wipe(move srv_id_tmp); fail e }
+    }
+
+    let hub = Mote2DaemonHub.new(move srv_id_tmp, [0x99u8; 32], true, parsed_auth, [ca_pub])
+    defer Mote2DaemonHub.wipe(move hub)
+
+    // Stateless cookie roundtrip
+    let cert = MoteCert.issue(ca_id, cli_id.public, 1u64, 0u64, 9999u64, CAP_ALL_INTERACTIVE, "")?
+    let cert_bytes = cert.encode()?
+    let (hs0, frags0) = ClientHandshakeV2.start(
+        cli_from_pem, srv_pub, [0xA1u8; 32], [0xA2u8; 32], [0xA3u8; 32], [0xB1u8; 16], [0u8; 16],
+        CAP_ALL_INTERACTIVE, pt.host, cert_bytes.view_of(),
+    )?
+    defer ClientHandshakeV2.wipe(move hs0)
+    let ch0_m: Option<(u8, u64, Vec<u8>)> = .None
+    for f in frags0 {
+        let r = hub.reassembler.push(1u64, f.view_of(), 1000u64)?
+        if r is .Some(_) { ch0_m = move r }
+    }
+    let (_, hsid0, ch0_b) = match ch0_m { .Some(t) => move t, .None => fail Mote2CryptoError.BadPacket }
+    let retry = hub.on_client_hello2(ch0_b.view_of(), hsid0, 1u64, [0xC1u8; 32], [0xC2u8; 32], [0xC3u8; 16], 1000u64, 500u64)?
+    let (_, cookie) = decode_cookie_retry(retry[0u64].view_of())?
+
+    // Hybrid ML-KEM-768 + X25519 handshake
+    let (hs1, frags1) = ClientHandshakeV2.start(
+        cli_from_pem, srv_pub, [0xA4u8; 32], [0xA5u8; 32], [0xA6u8; 32], [0xB1u8; 16], cookie,
+        CAP_ALL_INTERACTIVE, "main", cert_bytes.view_of(),
+    )?
+    let hs_bytes: u64 = 0u64
+    let sh_res: Result<(Vec<u8>, u64), Mote2CryptoError> = try {
+        let total: u64 = 0u64
+        let ch1_m: Option<(u8, u64, Vec<u8>)> = .None
+        for f in frags1 {
+            total += f.len()
+            let r = hub.reassembler.push(1u64, f.view_of(), 2000u64)?
+            if r is .Some(_) { ch1_m = move r }
+        }
+        let (_, hsid1, ch1_b) = match ch1_m { .Some(t) => move t, .None => fail .BadPacket }
+        let shf = hub.on_client_hello2(ch1_b.view_of(), hsid1, 1u64, [0xC4u8; 32], [0xC5u8; 32], [0xC6u8; 16], 2000u64, 500u64)?
+        let cr = HandshakeReassembler.new()
+        let shm: Option<(u8, u64, Vec<u8>)> = .None
+        for f in shf {
+            total += f.len()
+            let r = cr.push(1u64, f.view_of(), 2500u64)?
+            if r is .Some(_) { shm = move r }
+        }
+        let (_, _, shb) = match shm { .Some(t) => move t, .None => fail .BadPacket }
+        .Ok((move shb, total))
+    } catch { e => .Err(e) }
+    let (sh_b, b_cnt) = match sh_res {
+        .Ok(pair) => move pair,
+        .Err(e) => { ClientHandshakeV2.wipe(move hs1); fail e }
+    }
+    hs_bytes += b_cnt
+    let (cli_keys, _, ccf) = hs1.finish(sh_b.view_of(), 3000u64)?
+    defer SessionKeysV2.wipe(move cli_keys)
+    hs_bytes += ccf[0u64].len()
+    let ccm = hub.reassembler.push(1u64, ccf[0u64].view_of(), 3100u64)?
+    let (_, _, ccb) = match ccm { .Some(t) => move t, .None => fail Mote2CryptoError.BadPacket }
+    let cid = hub.on_client_confirm2(ccb.view_of(), 1u64, 3100u64, 500u64)?
+
+    // Exercise TCP/443 framing, rekey, BlobStore, Agent JSON, and AuditLog verification
+    cli_keys.rekey_advance(false, 4000u64)?
+    let raw_f = std.bytes.Bytes.new()
+    encode_mote2_frame(Mote2Frame.ExecReq { req_id: 1u64, command: "uname -a" }, mut raw_f)
+    let (_, _, dpkt) = cli_keys.seal_packet_policy(SealV2Flags { is_server: false, compressed: false }, raw_f.view_of(), 4000u64)?
+    let tcp_wire = encode_tcp_frame(dpkt.view_of())?
+    let tb = TcpFrameBuffer.new()
+    let drained = tb.push_and_drain(tcp_wire.view_of())?
+    let _ = hub.on_data_packet(drained[0u64].view_of(), 1u64, 4100u64)?
+
+    let s_pkt = hub.seal_to_client(cid, Mote2Frame.ExecExit { req_id: 1u64, exit_code: 0u32 }, 4150u64)?
+    let _ = cli_keys.open_packet(false, s_pkt.view_of(), 4200u64)?
+
+    let blob_hash = hub.sessions[0u64].blobs.put("summary", Vec.filled(64u64, 0x4Du8))?
+    let _ = hub.sessions[0u64].blobs.fetch_slice(blob_hash, 0u64, 64u64)
+    let agent_js = format_agent_record_json("main", 1u64, OWNER_HUMAN, "/", "ready")
+    let audit_ok = hub.audit.verify(srv_pub)
+    hub.detach_client(cid, 4300u64)
+
+    let kp_smoke = mlkem768_keygen_internal([0x11u8; 32], [0x22u8; 32])
+    kp_smoke.wipe()
+    std.sys.Stdio.write_out("  ML-KEM-768 + X25519 PQ handshake: ${hs_bytes} bytes (<=1200B MTU frags)\n")?
+    std.sys.Stdio.write_out("  Stateless cookie retry size:      ${retry[0u64].len()} bytes\n")?
+    std.sys.Stdio.write_out("  Rekey epoch verified:             epoch=${cli_keys.epoch}\n")?
+    std.sys.Stdio.write_out("  Agent stream JSON bytes:          ${agent_js.len()} bytes\n")?
+    std.sys.Stdio.write_out("  Signed AuditLog verified?:        ${audit_ok}\n")?
+}
+
+/// Live MOTE/2 TCP/443 single-shot `exec` server (accepts one authenticated PQ client, executes
+/// its authorized `ExecReq`, streams binary-clean stdout/stderr/exit back over MOTE/2 AEAD).
+pub fn run_mote2_tcp_exec_server(
+    bind_addr: std.sys.SocketAddr,
+    move server_id: IdentityKey,
+    authorized_clients: Vec<[u8; 32]>,
+    trusted_cas: Vec<[u8; 32]>,
+) -> () needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { std.sys.IoError, Mote2CryptoError, CodecError } {
+    let cs_r: Result<[u8; 32], Mote2CryptoError> = try { .Ok(random_bytes_32_v2()?) } catch { e => .Err(e) }
+    let cookie_sec = match cs_r {
+        .Ok(c) => c,
+        .Err(e) => { IdentityKey.wipe(move server_id); fail e }
+    }
+    let hub = Mote2DaemonHub.new(move server_id, move cookie_sec, false, authorized_clients, trusted_cas)
+    defer Mote2DaemonHub.wipe(move hub)
+
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32, v6_only: .None }
+    let listener = std.sys.Net.listen(bind_addr, opts)?
+    defer std.sys.Net.close_quiet(move listener)
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+
+    let tb = TcpFrameBuffer.new()
+    let rx = std.bytes.Bytes.with_capacity(2048u64)
+    let established_cid: Option<u64> = .None
+    loop {
+        rx.clear()
+        let n = std.sys.Net.recv(conn, mut rx)?
+        if n == 0u64 { return }
+        let pkts = tb.push_and_drain(rx.view_of())?
+        let now_us = std.sys.Clock.now() / 1000u64
+        // R2: Use wall-clock UTC seconds for certificate verification!
+        let now_s = wall_unix_seconds()
+        for p in pkts {
+            if p.is_empty() { continue }
+            if p[0u64] == PKT_V2_HANDSHAKE_FRAG && established_cid is .None {
+                let reasm = hub.reassembler.push(1u64, p.view_of(), now_us)?
+                if reasm is .Some((mtype, hsid, full)) {
+                    if mtype == HS2_MSG_CLIENT_HELLO {
+                        let sx = random_bytes_32_v2()?
+                        let km = random_bytes_32_v2()?
+                        let sn = random_bytes_16_v2()?
+                        let shf = hub.on_client_hello2(full.view_of(), hsid, 1u64, sx, km, sn, now_us, now_s)?
+                        for sf in shf {
+                            let tf = encode_tcp_frame(sf.view_of())?
+                            std.sys.Net.send(conn, tf.view_of())?
+                        }
+                    } else if mtype == HS2_MSG_CLIENT_CONFIRM {
+                        let cid = hub.on_client_confirm2(full.view_of(), 1u64, now_us, now_s)?
+                        established_cid = .Some(cid)
+                    }
+                }
+            } else if p[0u64] == PKT_V2_DATA && established_cid is .Some(ecid) {
+                let (rcid, frame) = hub.on_data_packet(p.view_of(), 1u64, now_us)?
+                if rcid == ecid {
+                    match frame {
+                        .ExecReq { req_id, command } => {
+                            let restricted = for ci in 0u64..hub.clients.len() {
+                                if hub.clients[ci].cid == ecid {
+                                    break !hub.clients[ci].allowed_cmd_prefix.is_empty()
+                                }
+                            } else { true }
+                            let (code, stdout_b, stderr_b) = run_noninteractive_exec(command, restricted)?
+                            // R7: Shared chunk writer for BOTH stdout and stderr!
+                            stream_exec_bytes(mut hub, ecid, req_id, STREAM_STDOUT, stdout_b.view_of(), conn, now_us)?
+                            stream_exec_bytes(mut hub, ecid, req_id, STREAM_STDERR, stderr_b.view_of(), conn, now_us)?
+                            let epkt = hub.seal_to_client(ecid, Mote2Frame.ExecExit { req_id: req_id, exit_code: code }, now_us)?
+                            let etf = encode_tcp_frame(epkt.view_of())?
+                            std.sys.Net.send(conn, etf.view_of())?
+                            // R9: Return immediately after serving the single request!
+                            return
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Live MOTE/2 TCP/443 `exec` client (supports DNS hostnames, OpenSSH keys, or `SSH_AUTH_SOCK`).
+pub fn run_mote2_tcp_exec_client(
+    target_spec: str,
+    key_path: str,
+    expected_server_pub: [u8; 32],
+    command: str,
+) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.sys.IoError, Mote2CryptoError, CodecError, OpenSshError } {
+    let pt = parse_target_spec(target_spec, 4242u16)?
+    let addr = resolve_host_addr(pt.host, pt.port)?
+    let conn = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move conn)
+
+    let x_seed = random_bytes_32_v2()?
+    let kd = random_bytes_32_v2()?
+    let kz = random_bytes_32_v2()?
+    let cnonce = random_bytes_16_v2()?
+
+    let (hs, ch_frags) = if key_path == "agent" {
+        let sock_opt = std.sys.Env.var("SSH_AUTH_SOCK")
+        let sock_path = match sock_opt { .Some(s) => s, .None => fail OpenSshError.AgentUnavailable }
+        let keys_in_agent = ssh_agent_list_ed25519(sock_path)?
+        if keys_in_agent.is_empty() { fail OpenSshError.AgentKeyNotFound }
+        let pub_k = keys_in_agent[0u64]
+        let (h_tmp, sign_in) = ClientHandshakeV2.prepare_external(
+            pub_k, expected_server_pub, move x_seed, kd, kz, cnonce, [0u8; 16], CAP_EXEC, "exec", [],
+        )?
+        let sig_res: Result<[u8; 64], OpenSshError> = try {
+            .Ok(ssh_agent_sign_ed25519(sock_path, pub_k, sign_in.view_of())?)
+        } catch { e => .Err(e) }
+        let sig = match sig_res {
+            .Ok(s) => s,
+            .Err(e) => { ClientHandshakeV2.wipe(move h_tmp); fail e }
+        }
+        let fr_res: Result<Vec<Vec<u8>>, Mote2CryptoError> = try {
+            .Ok(h_tmp.attach_external_sig(sig)?)
+        } catch { e => .Err(e) }
+        let fr = match fr_res {
+            .Ok(v) => move v,
+            .Err(e) => { ClientHandshakeV2.wipe(move h_tmp); fail e }
+        }
+        (move h_tmp, move fr)
+    } else {
+        let cli_id = load_identity_any(key_path)?
+        defer IdentityKey.wipe(move cli_id)
+        ClientHandshakeV2.start(
+            cli_id, expected_server_pub, move x_seed, kd, kz, cnonce, [0u8; 16], CAP_EXEC, "exec", [],
+        )?
+    }
+
+    let send_r: Result<(), std.sys.IoError> = try {
+        for f in ch_frags {
+            let tf = encode_tcp_frame(f.view_of()) catch { _ => fail std.sys.io_of(std.os.EINVAL, "tcp frame") }
+            std.sys.Net.send(conn, tf.view_of())?
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    if send_r is .Err(e) {
+        ClientHandshakeV2.wipe(move hs)
+        fail e
+    }
+
+    let tb = TcpFrameBuffer.new()
+    let reasm = HandshakeReassembler.new()
+    let rx = std.bytes.Bytes.with_capacity(2048u64)
+    let sh_res: Result<Vec<u8>, Mote2CryptoError> = try {
+        let out_sh: Option<Vec<u8>> = .None
+        while out_sh is .None {
+            rx.clear()
+            let n = std.sys.Net.recv(conn, mut rx) catch { _ => fail .BadPacket }
+            if n == 0u64 { fail .BadPacket }
+            let pkts = tb.push_and_drain(rx.view_of())?
+            let now_us = std.sys.Clock.now() / 1000u64
+            for p in pkts {
+                let m = reasm.push(1u64, p.view_of(), now_us)?
+                if m is .Some((mtype, _, body)) && mtype == HS2_MSG_SERVER_HELLO {
+                    out_sh = .Some(move body)
+                    break
+                }
+            }
+        }
+        match out_sh { .Some(b) => .Ok(move b), .None => fail .BadPacket }
+    } catch { e => .Err(e) }
+    let sh_bytes = match sh_res {
+        .Ok(b) => move b,
+        .Err(e) => { ClientHandshakeV2.wipe(move hs); fail e }
+    }
+
+    let now_est = std.sys.Clock.now() / 1000u64
+    let (keys, _, cc_frags) = hs.finish(sh_bytes.view_of(), now_est)?
+    defer SessionKeysV2.wipe(move keys)
+    for cf in cc_frags {
+        let tf = encode_tcp_frame(cf.view_of())?
+        std.sys.Net.send(conn, tf.view_of())?
+    }
+
+    // Send ExecReq
+    let req_raw = std.bytes.Bytes.new()
+    encode_mote2_frame(Mote2Frame.ExecReq { req_id: 1u64, command: command.clone() }, mut req_raw)
+    let dict = terminal_dict()
+    let (wire, comp) = compress_adaptive(req_raw.view_of(), dict)
+    let (_, _, dpkt) = keys.seal_packet_policy(SealV2Flags { is_server: false, compressed: comp }, wire.view_of(), now_est)?
+    let dtf = encode_tcp_frame(dpkt.view_of())?
+    std.sys.Net.send(conn, dtf.view_of())?
+
+    // R7 + R9: Receive binary-clean stdout/stderr/exit correlated by req_id == 1; fail on early EOF!
+    let exit_code: u8 = 1u8
+    let finished = false
+    while !finished {
+        rx.clear()
+        let n = std.sys.Net.recv(conn, mut rx)?
+        if n == 0u64 {
+            fail Mote2CryptoError.BadPacket
+        }
+        let pkts = tb.push_and_drain(rx.view_of())?
+        let now_us = std.sys.Clock.now() / 1000u64
+        for p in pkts {
+            let opened = keys.open_packet(false, p.view_of(), now_us)?
+            let plain = decompress_adaptive(opened.payload.view_of(), opened.compressed, dict)?
+            let frame = decode_mote2_frame(plain.view_of())?
+            match frame {
+                .ExecData { req_id, stream, data, .. } => {
+                    if req_id != 1u64 { fail Mote2CryptoError.BadPacket }
+                    if stream == STREAM_STDOUT {
+                        std.sys.Stdio.write_out(data.view_of())?
+                    } else if stream == STREAM_STDERR {
+                        std.sys.Stdio.write_err_bytes(data.view_of())?
+                    } else {
+                        fail Mote2CryptoError.BadPacket
+                    }
+                }
+                .ExecExit { req_id, exit_code: ec } => {
+                    if req_id != 1u64 { fail Mote2CryptoError.BadPacket }
+                    exit_code = if ec > 255u32 { 255u8 } else { ec.to_u8() }
+                    finished = true
+                    break
+                }
+                _ => { fail Mote2CryptoError.BadPacket }
+            }
+        }
+    }
+    exit_code
+}
+
+priv fn random_bytes_32_v2() -> [u8; 32] needs { std.sys.Random } fails { Mote2CryptoError } {
+    let raw = std.sys.Random.bytes(32u64) catch { std.os.Errno { .. } => fail .KeyExchangeFailed }
+    if raw.len() != 32u64 { fail .KeyExchangeFailed }
+    let out = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = raw[i] }
+    out
+}
+
+priv fn random_bytes_16_v2() -> [u8; 16] needs { std.sys.Random } fails { Mote2CryptoError } {
+    let raw = std.sys.Random.bytes(16u64) catch { std.os.Errno { .. } => fail .KeyExchangeFailed }
+    if raw.len() != 16u64 { fail .KeyExchangeFailed }
+    let out = [0u8; 16]
+    for i in 0u64..16u64 { out[i] = raw[i] }
+    out
+}

@@ -1,0 +1,1599 @@
+namespace next_ssh
+
+pub const DEFAULT_COALESCE_US: u64 = 16_000u64       // 16 ms (~60 Hz max on fast links)
+pub const CONGESTED_COALESCE_US: u64 = 120_000u64    // 120 ms when a diff is already in flight
+pub const MIN_RETRANSMIT_US: u64 = 150_000u64        // 150 ms minimum RTO
+pub const PING_INTERVAL_US: u64 = 1_000_000u64       // 1 s keepalive / RTT probe
+pub const IDLE_TIMEOUT_US: u64 = 30_000_000u64       // 30 s idle peer timeout
+pub const DRAIN_TIMEOUT_US: u64 = 500_000u64         // 500 ms orderly close drain window
+pub const PROVISIONAL_TTL_US: u64 = 5_000_000u64     // 5 s provisional handshake expiry
+pub const MAX_PROVISIONAL_SESSIONS: u64 = 16u64
+pub const MAX_PROVISIONAL_RESPONSES: u64 = 3u64
+pub const MAX_REPLAY_CACHE: u64 = 64u64
+pub const MAX_REORDER_INPUTS: u64 = 64u64
+pub const MAX_REORDER_SIGNALS: u64 = 32u64
+pub const MAX_PENDING_INPUTS: u64 = 64u64
+pub const MAX_PENDING_INPUT_BYTES: u64 = 65_536u64
+pub const MAX_PENDING_P2: u64 = 32u64
+pub const MAX_PENDING_P3: u64 = 64u64
+pub const STATE_CHUNK_SIZE: u64 = 960u64             // Fits well inside 1200B MTU with headers+AEAD
+
+@derive(Eq, Show)
+pub struct SessionStats {
+    pub packets_tx: u64 = 0u64,
+    pub packets_rx: u64 = 0u64,
+    pub wire_bytes_tx: u64 = 0u64,
+    pub wire_bytes_rx: u64 = 0u64,
+    pub payload_bytes_uncompressed: u64 = 0u64,
+    pub payload_bytes_compressed: u64 = 0u64,
+    pub diffs_sent: u64 = 0u64,
+    pub chunks_sent: u64 = 0u64,
+    pub coalesced_updates: u64 = 0u64,
+    pub retransmits: u64 = 0u64,
+    pub roam_migrations: u64 = 0u64,
+    pub srtt_us: u64 = 0u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Lifecycle {
+    Active,
+    Closing { reason: u8, exit_code: u32, started_us: u64 },
+    Closed { reason: u8, exit_code: u32 },
+}
+
+@derive(Eq, Show)
+pub struct PendingInput {
+    pub seq: u64,
+    pub bytes: Vec<u8>,
+    pub last_sent_us: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PendingSignal {
+    pub seq: u64,
+    pub code: u8,
+    pub last_sent_us: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PendingResize {
+    pub seq: u64,
+    pub rows: u64,
+    pub cols: u64,
+    pub last_sent_us: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ServerEvent {
+    InputReady,
+    SignalReady,
+    ResizeReady { seq: u64, rows: u64, cols: u64 },
+    Closed { reason: u8, exit_code: u32 },
+    Roamed { old_peer: u64, new_peer: u64 },
+}
+
+@derive(Eq, Show)
+pub enum ClientEvent {
+    ViewportUpdated(u64),
+    ScrollbackReceived { req_id: u64, start_line: u64, total_scrollback: u64, lines: Vec<str> },
+    BulkReceived { channel_id: u64, offset: u64, data: Vec<u8> },
+    Closed { reason: u8, exit_code: u32 },
+}
+
+priv fn update_srtt(current: u64, sample_us: u64) -> u64 {
+    if sample_us == 0u64 {
+        return current
+    }
+    if current == 0u64 {
+        return sample_us
+    }
+    (current * 7u64 + sample_us) / 8u64
+}
+
+priv fn compute_rto_us(srtt_us: u64) -> u64 {
+    let doubled = srtt_us * 2u64
+    if doubled < MIN_RETRANSMIT_US { MIN_RETRANSMIT_US } else { doubled }
+}
+
+pub fn adaptive_coalesce_us(srtt_us: u64, unacked_diff: bool) -> u64 {
+    if unacked_diff {
+        let base = if srtt_us > CONGESTED_COALESCE_US { srtt_us } else { CONGESTED_COALESCE_US }
+        if base > 500_000u64 { 500_000u64 } else { base }
+    } else if srtt_us >= 100_000u64 {
+        40_000u64
+    } else {
+        DEFAULT_COALESCE_US
+    }
+}
+
+priv fn try_seal_wire_packet(
+    mut keys: SessionKeys,
+    dict: std.compress.zstd.Dict,
+    mut stats: SessionStats,
+    raw_payload: [u8],
+) -> Option<Vec<u8>> fails { CryptoError } {
+    if raw_payload.is_empty() {
+        return .None
+    }
+    let (wire_payload, compressed) = compress_adaptive(raw_payload, dict)
+    if wire_payload.len() > MAX_WIRE_PAYLOAD {
+        return .None
+    }
+    stats.payload_bytes_uncompressed += raw_payload.len()
+    stats.payload_bytes_compressed += wire_payload.len()
+    let pkt = std.bytes.Bytes.with_capacity(DATA_HEADER_LEN + wire_payload.len() + AEAD_TAG_LEN)
+    let _ = keys.seal_packet(compressed, wire_payload.view_of(), mut pkt)?
+    stats.packets_tx += 1u64
+    stats.wire_bytes_tx += pkt.len()
+    .Some(std.bytes.Bytes.into_vec(move pkt))
+}
+
+priv struct ActiveTransfer {
+    transfer_id: u64,
+    base_gen: u64,
+    target_gen: u64,
+    compressed: bool,
+    payload: Vec<u8>,
+    chunk_count: u64,
+}
+
+/// Emits `StateChunk` frames from a cached `ActiveTransfer` (reusing exact `transfer_id` & bytes on retry! N3).
+priv fn emit_active_transfer_chunks(tr: ActiveTransfer, mut out_frames: Vec<Frame>) -> u64 {
+    let total_len = tr.payload.len()
+    for idx in 0u64..tr.chunk_count {
+        let start = idx * STATE_CHUNK_SIZE
+        let end = if start + STATE_CHUNK_SIZE < total_len { start + STATE_CHUNK_SIZE } else { total_len }
+        let slice_vec: Vec<u8> = Vec.with_capacity(end - start)
+        for i in start..end {
+            slice_vec.push(tr.payload[i])
+        }
+        out_frames.push(Frame.StateChunk(StateChunk {
+            transfer_id: tr.transfer_id,
+            target_gen: tr.target_gen,
+            chunk_idx: idx.to_u16(),
+            chunk_count: tr.chunk_count.to_u16(),
+            compressed: tr.compressed,
+            data: move slice_vec,
+        }))
+    }
+    tr.chunk_count
+}
+
+/// Encodes a `StateDiff` either as a single inline `StateDiff` frame (if it fits MTU)
+/// or into a cached `ActiveTransfer` of MTU-bounded authenticated `StateChunk` frames (R7 + N3).
+/// Returns `(emitted_ok, chunk_count, optional_cached_transfer)`.
+priv fn frame_state_diff_for_mtu(
+    diff: StateDiff,
+    transfer_id: u64,
+    dict: std.compress.zstd.Dict,
+    mut out_frames: Vec<Frame>,
+) -> (bool, u64, Option<ActiveTransfer>) {
+    let base_gen = diff.base_gen
+    let target_gen = diff.target_gen
+    let body = std.bytes.Bytes.new()
+    encode_state_diff_body(diff, mut body)
+    let (comp, was_comp) = compress_adaptive(body.view_of(), dict)
+    if comp.len() + 32u64 <= MAX_WIRE_PAYLOAD {
+        let inline_frame: Option<Frame> = try {
+            let parsed = decode_state_diff_body(body.view_of())?
+            .Some(Frame.StateDiff(move parsed))
+        } catch {
+            e => {
+                let _ = e
+                .None
+            }
+        }
+        if inline_frame is .Some(f) {
+            out_frames.push(move f)
+            return (true, 0u64, .None)
+        }
+    }
+    let total_len = comp.len()
+    let chunk_count = (total_len + STATE_CHUNK_SIZE - 1u64) / STATE_CHUNK_SIZE
+    if chunk_count == 0u64 || chunk_count > MAX_STATE_CHUNKS {
+        return (false, 0u64, .None)
+    }
+    let tr = ActiveTransfer {
+        transfer_id,
+        base_gen,
+        target_gen,
+        compressed: was_comp,
+        payload: move comp,
+        chunk_count,
+    }
+    let emitted = emit_active_transfer_chunks(tr, mut out_frames)
+    (true, emitted, .Some(move tr))
+}
+
+/// Packs queued frames into one or more strictly <= 1200-byte UDP packets without dropping
+/// unsent frames (R7 + R16). Returns remaining unsent frames in `p0`/`p1`/`p2`/`p3`.
+priv fn pack_mtu_packets(
+    mut keys: SessionKeys,
+    dict: std.compress.zstd.Dict,
+    mut stats: SessionStats,
+    mut p0: Vec<Frame>,
+    mut p1: Vec<Frame>,
+    mut p2: Vec<Frame>,
+    mut p3: Vec<Frame>,
+    max_packets: u64,
+) -> Vec<Vec<u8>> fails { CryptoError } {
+    let out: Vec<Vec<u8>> = []
+    let rem0: Vec<Frame> = []
+    let rem1: Vec<Frame> = []
+    let rem2: Vec<Frame> = []
+    let rem3: Vec<Frame> = []
+
+    // Flatten priority queues into ordered worklist, keeping leftover frames cleanly
+    let work: Vec<(u8, Frame)> = []
+    for f in move std.mem.take(mut p0) { work.push((0u8, move f)) }
+    for f in move std.mem.take(mut p1) { work.push((1u8, move f)) }
+    for f in move std.mem.take(mut p2) { work.push((2u8, move f)) }
+    for f in move std.mem.take(mut p3) { work.push((3u8, move f)) }
+
+    let batch = std.bytes.Bytes.with_capacity(MAX_WIRE_PAYLOAD)
+    let work_idx: u64 = 0u64
+    let n_work = work.len()
+    let encoded_cache: Vec<Vec<u8>> = Vec.with_capacity(n_work)
+    for i in 0u64..n_work {
+        let fb = std.bytes.Bytes.new()
+        encode_frame(work[i].1, mut fb)
+        encoded_cache.push(std.bytes.Bytes.into_vec(move fb))
+    }
+
+    while work_idx < n_work && out.len() < max_packets {
+        let fbytes = encoded_cache[work_idx].view_of()
+        // Try appending to current batch
+        let candidate = std.bytes.Bytes.with_capacity(batch.len() + fbytes.len())
+        candidate.push_bytes(batch.view_of())
+        candidate.push_bytes(fbytes)
+        let (comp_cand, _) = compress_adaptive(candidate.view_of(), dict)
+        if comp_cand.len() <= MAX_WIRE_PAYLOAD {
+            batch.push_bytes(fbytes)
+            work_idx += 1u64
+        } else if !batch.is_empty() {
+            // Flush current batch first, then retry this frame in a fresh packet
+            if try_seal_wire_packet(mut keys, dict, mut stats, batch.view_of())? is .Some(pkt) {
+                out.push(move pkt)
+            }
+            batch.clear()
+        } else {
+            // Single frame exceeds MTU even alone: skip it defensively (should never happen with chunking)
+            work_idx += 1u64
+        }
+    }
+
+    if !batch.is_empty() && out.len() < max_packets {
+        if try_seal_wire_packet(mut keys, dict, mut stats, batch.view_of())? is .Some(pkt) {
+            out.push(move pkt)
+        }
+        batch.clear()
+    }
+
+    // Preserve any unsent frames back into their respective priority queues (R16!)
+    let idx: u64 = 0u64
+    for item in move work {
+        if idx >= work_idx {
+            let (prio, fr) = item
+            if prio == 0u8 { rem0.push(move fr) }
+            else if prio == 1u8 { rem1.push(move fr) }
+            else if prio == 2u8 { rem2.push(move fr) }
+            else { rem3.push(move fr) }
+        }
+        idx += 1u64
+    }
+    p0 = move rem0
+    p1 = move rem1
+    p2 = move rem2
+    p3 = move rem3
+    out
+}
+
+// ============================================================================
+// Provisional Handshake Gate (R1 + R2 + R3 + R6)
+// Server NEVER spawns a PTY or emits data until ClientConfirm verifies!
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct SeenHandshakeNonce {
+    client_pub: [u8; 32],
+    nonce: [u8; 16],
+}
+
+pub linear struct ProvisionalEntry {
+    pub cid: u64,
+    pub peer_tag: u64,
+    pub client_identity: [u8; 32],
+    pub client_nonce: [u8; 16],
+    pub created_us: u64,
+    pub responses_sent: u64,
+    pub cached_server_hello: Vec<u8>,
+    pub keys: SessionKeys,
+}
+
+pub fn ProvisionalEntry.wipe(move e: ProvisionalEntry) {
+    let ProvisionalEntry { keys, .. } = move e
+    SessionKeys.wipe(move keys)
+}
+
+pub linear struct HandshakeGate {
+    priv provisional: Vec<ProvisionalEntry>,
+    priv consumed_nonces: Vec<SeenHandshakeNonce>,
+}
+
+pub fn HandshakeGate.new() -> HandshakeGate {
+    HandshakeGate {
+        provisional: Vec.new_linear<ProvisionalEntry>(),
+        consumed_nonces: [],
+    }
+}
+
+pub fn HandshakeGate.wipe(move g: HandshakeGate) {
+    let HandshakeGate { provisional, .. } = move g
+    std.Vec.drain_with(move provisional) { move e => ProvisionalEntry.wipe(move e) }
+}
+
+priv fn gate_provisional_count(g: HandshakeGate) -> u64 {
+    g.provisional.len()
+}
+
+/// Evicts expired provisional handshakes (releasing and wiping their keys).
+pub fn HandshakeGate.expire(mut g: HandshakeGate, now_us: u64) {
+    let kept = Vec.new_linear<ProvisionalEntry>()
+    let old = std.mem.replace(mut g.provisional, move kept)
+    let survivors = Vec.new_linear<ProvisionalEntry>()
+    std.Vec.drain_with(move old) { move e =>
+        if now_us >= e.created_us + PROVISIONAL_TTL_US {
+            ProvisionalEntry.wipe(move e)
+        } else {
+            survivors.push_linear(move e)
+        }
+    }
+    let empty_discard = std.mem.replace(mut g.provisional, move survivors)
+    std.Vec.drain_with(move empty_discard) { move e => ProvisionalEntry.wipe(move e) }
+}
+
+priv fn nonce_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    let diff: u8 = 0u8
+    for i in 0u64..16u64 { diff = diff | (a[i] ^ b[i]) }
+    diff == 0u8
+}
+
+/// Handles an incoming `ClientHello` without allocating a PTY or emitting session traffic.
+/// Enforces client authorization, server identity match, nonce replay exclusion,
+/// bounded provisional slots, and pre-validation response budget (max 3 per handshake).
+pub fn HandshakeGate.on_client_hello(
+    mut g: HandshakeGate,
+    server_id: IdentityKey,
+    authorized_clients: [[u8; 32]],
+    pkt: [u8],
+    cid: u64,
+    move server_ephem_sk: [u8; 32],
+    server_nonce: [u8; 16],
+    peer_tag: u64,
+    now_us: u64,
+) -> Vec<u8> fails { CryptoError } {
+    g.expire(now_us)
+    let ch = decode_client_hello(pkt, server_id.public, authorized_clients)?
+
+    // Reject replayed handshake nonces from already-confirmed sessions
+    for seen in g.consumed_nonces {
+        if ct_eq_32(seen.client_pub, ch.identity_pub) && nonce_eq(seen.nonce, ch.nonce) {
+            fail .HandshakeReplay
+        }
+    }
+
+    // Duplicate ClientHello for an active provisional entry: resend cached ServerHello up to budget!
+    for i in 0u64..g.provisional.len() {
+        if ct_eq_32(g.provisional[i].client_identity, ch.identity_pub)
+            && nonce_eq(g.provisional[i].client_nonce, ch.nonce)
+        {
+            if g.provisional[i].responses_sent >= MAX_PROVISIONAL_RESPONSES {
+                fail .HandshakeReplay
+            }
+            g.provisional[i].responses_sent += 1u64
+            g.provisional[i].peer_tag = peer_tag
+            return g.provisional[i].cached_server_hello.clone()
+        }
+    }
+
+    if g.provisional.len() >= MAX_PROVISIONAL_SESSIONS {
+        fail .HandshakeReplay
+    }
+
+    let sh = build_server_hello(server_id, cid, ch, server_ephem_sk, server_nonce)
+    let th = compute_handshake_transcript_hash(
+        PROTO_VERSION,
+        CIPHER_SUITE_CHACHA20_X25519_ED25519,
+        cid,
+        ch.identity_pub,
+        server_id.public,
+        ch.ephem_pub,
+        sh.ephem_pub,
+        ch.nonce,
+        sh.nonce,
+    )
+    let keys = derive_session_keys(cid, move server_ephem_sk, ch.ephem_pub, th, true)?
+    let sh_bytes = std.bytes.Bytes.with_capacity(SERVER_HELLO_LEN)
+    encode_server_hello(sh, mut sh_bytes)
+    let sh_vec = std.bytes.Bytes.into_vec(move sh_bytes)
+
+    let entry = ProvisionalEntry {
+        cid,
+        peer_tag,
+        client_identity: ch.identity_pub,
+        client_nonce: ch.nonce,
+        created_us: now_us,
+        responses_sent: 1u64,
+        cached_server_hello: sh_vec.clone(),
+        keys: move keys,
+    }
+    g.provisional.push_linear(move entry)
+    sh_vec
+}
+
+/// Validates `ClientConfirm`, promotes the matching provisional entry to a confirmed
+/// `ServerSession`, and records its nonce to prevent handshake replay (R2).
+pub fn HandshakeGate.on_client_confirm(
+    mut g: HandshakeGate,
+    pkt: [u8],
+    peer_tag: u64,
+    rows: u64,
+    cols: u64,
+    now_us: u64,
+) -> ServerSession fails { CryptoError } {
+    g.expire(now_us)
+    let cc = decode_client_confirm(pkt)?
+
+    let kept = Vec.new_linear<ProvisionalEntry>()
+    let old = std.mem.replace(mut g.provisional, move kept)
+    let matched_list = Vec.new_linear<ProvisionalEntry>()
+    let survivors = Vec.new_linear<ProvisionalEntry>()
+
+    std.Vec.drain_with(move old) { move e =>
+        if matched_list.is_empty() && e.cid == cc.cid && e.keys.verify_confirm_tag(cc.confirm_tag) {
+            matched_list.push_linear(move e)
+        } else {
+            survivors.push_linear(move e)
+        }
+    }
+    let discard = std.mem.replace(mut g.provisional, move survivors)
+    std.Vec.drain_with(move discard) { move e => ProvisionalEntry.wipe(move e) }
+
+    let entry_res: Result<ProvisionalEntry, NotFound> = try {
+        .Ok(matched_list.pop_linear()?)
+    } catch { e => .Err(e) }
+    std.Vec.drain_with(move matched_list) { move e => ProvisionalEntry.wipe(move e) }
+    let entry = match move entry_res {
+        .Ok(e) => move e,
+        .Err(_) => fail .InvalidConfirmation,
+    }
+    let ProvisionalEntry { client_identity, client_nonce, keys, .. } = move entry
+
+    // Record consumed nonce in bounded replay cache
+    if g.consumed_nonces.len() >= MAX_REPLAY_CACHE {
+        let trimmed: Vec<SeenHandshakeNonce> = []
+        for i in 1u64..g.consumed_nonces.len() {
+            trimmed.push(g.consumed_nonces[i])
+        }
+        g.consumed_nonces = move trimmed
+    }
+    g.consumed_nonces.push(SeenHandshakeNonce {
+        client_pub: client_identity,
+        nonce: client_nonce,
+    })
+
+    let sess = ServerSession {
+        keys: move keys,
+        sync: StateSyncServer.new(rows, cols),
+        peer_tag,
+        peer_identity: client_identity,
+        dict: terminal_dict(),
+        stats: SessionStats {},
+        lifecycle: .Active,
+        committed_input_seq: 0u64,
+        committed_sig_seq: 0u64,
+        committed_resize_seq: 0u64,
+        last_rx_pkt_num: 0u64,
+        highest_valid_pkt_num: 0u64,
+        last_peer_activity_us: now_us,
+        last_diff_sent_us: 0u64,
+        last_close_sent_us: 0u64,
+        last_sent_gen: 0u64,
+        next_transfer_id: 0u64,
+        active_transfer: .None,
+        last_sent_pkt_num: 0u64,
+        last_sent_pkt_us: 0u64,
+        unacked_streak: 0u64,
+        need_ack_tx: true,
+        pending_echo_ts: 0u64,
+        input_reorder: [],
+        sig_reorder: [],
+        pending_resize: .None,
+        pending_p0: [],
+        pending_p1: [],
+        pending_p2: [],
+        pending_p3: [],
+    }
+    sess
+}
+
+// ============================================================================
+// ServerSession — linear, deterministic, pending->committed effect protocol
+// ============================================================================
+
+@derive(Eq, Show)
+priv struct BufferedInput {
+    seq: u64,
+    bytes: Vec<u8>,
+}
+
+@derive(Copy, Eq, Show)
+priv struct BufferedSignal {
+    seq: u64,
+    code: u8,
+}
+
+pub linear struct ServerSession {
+    pub keys: SessionKeys,
+    pub sync: StateSyncServer,
+    pub peer_tag: u64,
+    pub peer_identity: [u8; 32],
+    pub dict: std.compress.zstd.Dict,
+    pub stats: SessionStats,
+    pub lifecycle: Lifecycle,
+    pub committed_input_seq: u64,
+    pub committed_sig_seq: u64,
+    pub committed_resize_seq: u64,
+    pub last_rx_pkt_num: u64,
+    pub highest_valid_pkt_num: u64,
+    pub last_peer_activity_us: u64,
+    pub last_diff_sent_us: u64,
+    pub last_close_sent_us: u64,
+    pub last_sent_gen: u64,
+    pub next_transfer_id: u64,
+    priv active_transfer: Option<ActiveTransfer>,
+    pub last_sent_pkt_num: u64,
+    pub last_sent_pkt_us: u64,
+    pub unacked_streak: u64,
+    priv need_ack_tx: bool,
+    priv pending_echo_ts: u64,
+    priv input_reorder: Vec<BufferedInput>,
+    priv sig_reorder: Vec<BufferedSignal>,
+    priv pending_resize: Option<PendingResize>,
+    priv pending_p0: Vec<Frame>,
+    priv pending_p1: Vec<Frame>,
+    priv pending_p2: Vec<Frame>,
+    priv pending_p3: Vec<Frame>,
+}
+
+pub fn ServerSession.close_and_wipe(move s: ServerSession) {
+    let ServerSession { keys, .. } = move s
+    SessionKeys.wipe(move keys)
+}
+
+pub fn ServerSession.is_closed(s: ServerSession) -> bool {
+    s.lifecycle is .Closed { .. }
+}
+
+/// N4/R11: Enters Closing state, dropping stale older-generation backlog so the FINAL
+/// generation is built, flushed, and tied to `Frame.Close.final_state_gen`!
+pub fn ServerSession.begin_close(mut s: ServerSession, reason: u8, exit_code: u32, now_us: u64) {
+    if s.lifecycle is .Active {
+        s.lifecycle = .Closing { reason, exit_code, started_us: now_us }
+        s.last_close_sent_us = 0u64
+        if s.sync.current_gen > s.last_sent_gen {
+            s.pending_p1.clear()
+            s.active_transfer = .None
+        }
+    }
+}
+
+pub fn ServerSession.feed_pty_output(mut s: ServerSession, bytes: [u8]) {
+    let had_unsynced = s.sync.current_gen > s.last_sent_gen
+    s.sync.feed(bytes)
+    if had_unsynced {
+        s.stats.coalesced_updates += 1u64
+    }
+}
+
+pub fn ServerSession.set_echo_predict_allowed(mut s: ServerSession, allow: bool) {
+    s.sync.set_allow_predict(allow)
+}
+
+/// R16: Auto-splits bulk payloads into MTU-safe `<= MAX_BULK_FRAME_BYTES` chunks and respects queue bounds.
+pub fn ServerSession.queue_bulk(mut s: ServerSession, channel_id: u64, offset: u64, move data: Vec<u8>) -> bool {
+    if data.is_empty() {
+        return true
+    }
+    let chunks_needed = (data.len() + MAX_BULK_FRAME_BYTES - 1u64) / MAX_BULK_FRAME_BYTES
+    if s.pending_p3.len() + chunks_needed > MAX_PENDING_P3 {
+        return false
+    }
+    let pos: u64 = 0u64
+    let cur_off = offset
+    while pos < data.len() {
+        let end = if pos + MAX_BULK_FRAME_BYTES < data.len() { pos + MAX_BULK_FRAME_BYTES } else { data.len() }
+        let slice: Vec<u8> = Vec.with_capacity(end - pos)
+        for i in pos..end { slice.push(data[i]) }
+        s.pending_p3.push(Frame.BulkChunk { channel_id, offset: cur_off, data: move slice })
+        cur_off += end - pos
+        pos = end
+    }
+    true
+}
+
+/// R4 + R10: Returns the next contiguous uncommitted input (`seq == committed_input_seq + 1`).
+/// The runtime MUST write these bytes to the PTY and call `commit_input(seq)` only on success.
+pub fn ServerSession.peek_next_input(s: ServerSession) -> Option<(u64, Vec<u8>)> {
+    let want = s.committed_input_seq + 1u64
+    for i in 0u64..s.input_reorder.len() {
+        if s.input_reorder[i].seq == want {
+            return .Some((want, s.input_reorder[i].bytes.clone()))
+        }
+    }
+    .None
+}
+
+/// R10: Commits contiguous input `seq` after PTY write succeeds (supporting partial writes
+/// if `consumed < bytes.len()` by keeping the unwritten tail in place!).
+pub fn ServerSession.commit_input_partial(mut s: ServerSession, seq: u64, consumed: u64) -> bool {
+    let want = s.committed_input_seq + 1u64
+    if seq != want {
+        return false
+    }
+    let idx: Option<u64> = for i in 0u64..s.input_reorder.len() {
+        if s.input_reorder[i].seq == want {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(pos) = idx else { return false }
+    let total = s.input_reorder[pos].bytes.len()
+    if consumed < total {
+        let tail: Vec<u8> = Vec.with_capacity(total - consumed)
+        for i in consumed..total {
+            tail.push(s.input_reorder[pos].bytes[i])
+        }
+        s.input_reorder[pos].bytes = move tail
+        return false
+    }
+    // Fully written: remove from reorder buffer and advance committed frontier!
+    let kept: Vec<BufferedInput> = []
+    for item in move std.mem.take(mut s.input_reorder) {
+        if item.seq != want {
+            kept.push(move item)
+        }
+    }
+    s.input_reorder = move kept
+    s.committed_input_seq = want
+    s.need_ack_tx = true
+    true
+}
+
+/// R5 + R10: Returns the next contiguous uncommitted signal (`seq == committed_sig_seq + 1`).
+pub fn ServerSession.peek_next_signal(s: ServerSession) -> Option<(u64, u8)> {
+    let want = s.committed_sig_seq + 1u64
+    for i in 0u64..s.sig_reorder.len() {
+        if s.sig_reorder[i].seq == want {
+            return .Some((want, s.sig_reorder[i].code))
+        }
+    }
+    .None
+}
+
+/// R5 + R10: Commits signal `seq` after PTY signal delivery succeeds.
+pub fn ServerSession.commit_signal(mut s: ServerSession, seq: u64) -> bool {
+    let want = s.committed_sig_seq + 1u64
+    if seq != want {
+        return false
+    }
+    let found = false
+    let kept: Vec<BufferedSignal> = []
+    for item in move std.mem.take(mut s.sig_reorder) {
+        if item.seq == want {
+            found = true
+        } else {
+            kept.push(item)
+        }
+    }
+    s.sig_reorder = move kept
+    if found {
+        s.committed_sig_seq = want
+        s.need_ack_tx = true
+    }
+    found
+}
+
+/// R12 + R10: Returns pending latest resize if newer than `committed_resize_seq`.
+pub fn ServerSession.peek_pending_resize(s: ServerSession) -> Option<(u64, u64, u64)> {
+    if s.pending_resize is .Some(r) && r.seq > s.committed_resize_seq {
+        .Some((r.seq, r.rows, r.cols))
+    } else {
+        .None
+    }
+}
+
+/// R12 + R10: Commits resize AFTER both PTY and VT have been resized.
+pub fn ServerSession.commit_resize(mut s: ServerSession, seq: u64, rows: u64, cols: u64) {
+    if seq > s.committed_resize_seq {
+        let r = clamp_term_rows(rows)
+        let c = clamp_term_cols(cols)
+        s.sync.resize(r, c)
+        s.committed_resize_seq = seq
+        s.pending_resize = .None
+        s.need_ack_tx = true
+    }
+}
+
+/// Processes one incoming UDP packet from `peer_tag` at `now_us`.
+/// R13: Authenticates AEAD, checks replay, decompresses, and decodes ALL frames BEFORE
+/// committing a roaming peer address change (and requires `pkt_num > last_migration_pkt_num`).
+pub fn ServerSession.on_packet(
+    mut s: ServerSession,
+    pkt: [u8],
+    peer_tag: u64,
+    now_us: u64,
+) -> Vec<ServerEvent> fails { CryptoError, CodecError } {
+    // Idempotent duplicate ClientConfirm while server's first data/ACK packet is still in flight
+    if pkt.len() == CLIENT_CONFIRM_LEN && pkt[0u64] == PKT_CLIENT_CONFIRM {
+        let cc = decode_client_confirm(pkt)?
+        if cc.cid == s.keys.cid && s.keys.verify_confirm_tag(cc.confirm_tag) {
+            s.need_ack_tx = true
+            s.last_peer_activity_us = now_us
+            return []
+        }
+        fail .InvalidConfirmation
+    }
+    let opened = s.keys.open_packet(pkt)?
+    let plain = decompress_adaptive(opened.payload.view_of(), opened.compressed, s.dict)?
+    let frames = decode_frames(plain.view_of())?
+
+    // All cryptographic and structural checks succeeded!
+    s.stats.packets_rx += 1u64
+    s.stats.wire_bytes_rx += pkt.len()
+    s.last_rx_pkt_num = opened.pkt_num
+    s.last_peer_activity_us = now_us
+
+    // R13: Compare against highest successfully decoded packet from ANY address,
+    // and always raise `highest_valid_pkt_num` even when the peer address stays the same!
+    let events: Vec<ServerEvent> = []
+    if opened.pkt_num > s.highest_valid_pkt_num {
+        s.highest_valid_pkt_num = opened.pkt_num
+        if peer_tag != s.peer_tag {
+            let old = s.peer_tag
+            s.peer_tag = peer_tag
+            s.stats.roam_migrations += 1u64
+            events.push(ServerEvent.Roamed { old_peer: old, new_peer: peer_tag })
+        }
+    }
+
+    for f in move frames {
+        match f {
+            .Ack { ack_pkt_num, ack_state_gen, rtt_echo_ts_us, .. } => {
+                if s.sync.on_client_ack(ack_state_gen) {
+                    s.unacked_streak = 0u64
+                }
+                if rtt_echo_ts_us > 0u64 && now_us >= rtt_echo_ts_us {
+                    s.stats.srtt_us = update_srtt(s.stats.srtt_us, now_us - rtt_echo_ts_us)
+                } else if ack_pkt_num > 0u64 && ack_pkt_num == s.last_sent_pkt_num && now_us >= s.last_sent_pkt_us {
+                    s.stats.srtt_us = update_srtt(s.stats.srtt_us, now_us - s.last_sent_pkt_us)
+                }
+            }
+            .Input { input_seq, bytes } => {
+                if input_seq <= s.committed_input_seq {
+                    // Already committed: re-ACK committed frontier
+                    s.need_ack_tx = true
+                } else if input_seq <= s.committed_input_seq + MAX_REORDER_INPUTS
+                    && s.input_reorder.len() < MAX_REORDER_INPUTS
+                {
+                    let exists = for item in s.input_reorder {
+                        if item.seq == input_seq { break true }
+                    } else {
+                        false
+                    }
+                    if !exists {
+                        s.input_reorder.push(BufferedInput { seq: input_seq, bytes: move bytes })
+                    }
+                    if input_seq == s.committed_input_seq + 1u64 {
+                        events.push(ServerEvent.InputReady)
+                    } else {
+                        // Out-of-order arrival: nudge client with current committed frontier
+                        s.need_ack_tx = true
+                    }
+                }
+            }
+            .Signal { sig_seq, sig_code } => {
+                if sig_seq <= s.committed_sig_seq {
+                    s.need_ack_tx = true
+                } else if sig_seq <= s.committed_sig_seq + MAX_REORDER_SIGNALS
+                    && s.sig_reorder.len() < MAX_REORDER_SIGNALS
+                {
+                    let exists = for item in s.sig_reorder {
+                        if item.seq == sig_seq { break true }
+                    } else {
+                        false
+                    }
+                    if !exists {
+                        s.sig_reorder.push(BufferedSignal { seq: sig_seq, code: sig_code })
+                    }
+                    if sig_seq == s.committed_sig_seq + 1u64 {
+                        events.push(ServerEvent.SignalReady)
+                    } else {
+                        s.need_ack_tx = true
+                    }
+                }
+            }
+            .Resize { resize_seq, rows, cols } => {
+                if resize_seq <= s.committed_resize_seq {
+                    s.need_ack_tx = true
+                } else {
+                    let newer = match s.pending_resize {
+                        .None => true,
+                        .Some(prev) => resize_seq > prev.seq,
+                    }
+                    if newer {
+                        s.pending_resize = .Some(PendingResize {
+                            seq: resize_seq,
+                            rows,
+                            cols,
+                            last_sent_us: now_us,
+                        })
+                        events.push(ServerEvent.ResizeReady { seq: resize_seq, rows, cols })
+                    }
+                }
+            }
+            .Ping { ts_us } => {
+                s.pending_echo_ts = ts_us
+                s.pending_p0.push(Frame.Pong { ts_us })
+            }
+            .Pong { ts_us } => {
+                if ts_us > 0u64 && now_us >= ts_us {
+                    s.stats.srtt_us = update_srtt(s.stats.srtt_us, now_us - ts_us)
+                }
+            }
+            .ScrollbackReq { req_id, start_line, count } => {
+                // R17: Split scrollback responses into MTU-safe sub-pages (<= 800 bytes of line text each)
+                let total_sb = s.sync.term.scrollback_len()
+                let lines = s.sync.fetch_scrollback(start_line, count)
+                if lines.is_empty() {
+                    if s.pending_p2.len() < MAX_PENDING_P2 {
+                        s.pending_p2.push(Frame.ScrollbackResp {
+                            req_id,
+                            start_line,
+                            total_scrollback: total_sb,
+                            lines: [],
+                        })
+                    }
+                } else {
+                    let batch_start = start_line
+                    let batch_lines: Vec<str> = []
+                    let batch_bytes: u64 = 0u64
+                    for line in move lines {
+                        let line_cost = line.len() + 4u64
+                        if !batch_lines.is_empty() && batch_bytes + line_cost > 800u64 {
+                            if s.pending_p2.len() < MAX_PENDING_P2 {
+                                let count_sent = batch_lines.len()
+                                s.pending_p2.push(Frame.ScrollbackResp {
+                                    req_id,
+                                    start_line: batch_start,
+                                    total_scrollback: total_sb,
+                                    lines: std.mem.take(mut batch_lines),
+                                })
+                                batch_start += count_sent
+                                batch_bytes = 0u64
+                            }
+                        }
+                        batch_bytes += line_cost
+                        batch_lines.push(line)
+                    }
+                    if !batch_lines.is_empty() && s.pending_p2.len() < MAX_PENDING_P2 {
+                        s.pending_p2.push(Frame.ScrollbackResp {
+                            req_id,
+                            start_line: batch_start,
+                            total_scrollback: total_sb,
+                            lines: move batch_lines,
+                        })
+                    }
+                }
+            }
+            .Close { reason, exit_code, .. } => {
+                s.lifecycle = .Closed { reason, exit_code }
+                s.pending_p0.push(Frame.Close { reason, exit_code, final_state_gen: s.sync.current_gen })
+                events.push(ServerEvent.Closed { reason, exit_code })
+            }
+            _ => ()
+        }
+    }
+    events
+}
+
+/// Emits zero or more strictly <= 1200-byte outgoing UDP packets at `now_us`.
+pub fn ServerSession.poll_tx(mut s: ServerSession, now_us: u64) -> Vec<Vec<u8>> fails { CryptoError } {
+    let is_closing = s.lifecycle is .Closing { .. }
+    // Check idle timeout & closing drain deadline (R11 + N4 + R20)
+    match s.lifecycle {
+        .Active => {
+            if s.last_peer_activity_us > 0u64 && now_us >= s.last_peer_activity_us + IDLE_TIMEOUT_US {
+                s.begin_close(CLOSE_IDLE_TIMEOUT, 1u32, now_us)
+                is_closing = true
+            }
+        }
+        .Closing { reason, exit_code, started_us } => {
+            if now_us >= started_us + DRAIN_TIMEOUT_US {
+                s.lifecycle = .Closed { reason, exit_code }
+                is_closing = false
+            }
+        }
+        .Closed { .. } => {
+            if s.pending_p0.is_empty() {
+                return []
+            }
+        }
+    }
+
+    if s.need_ack_tx {
+        s.need_ack_tx = false
+        s.pending_p0.push(Frame.Ack {
+            ack_pkt_num: s.last_rx_pkt_num,
+            ack_state_gen: s.sync.current_gen,
+            ack_input_seq: s.committed_input_seq,
+            ack_sig_seq: s.committed_sig_seq,
+            ack_resize_seq: s.committed_resize_seq,
+            rtt_echo_ts_us: s.pending_echo_ts,
+        })
+        s.pending_echo_ts = 0u64
+    }
+
+    // Build coalesced viewport diff (reusing exact transfer_id + bytes on unchanged retry! N3 + R7 + R15)
+    if s.pending_p1.is_empty() && !(s.lifecycle is .Closed { .. }) {
+        let unacked_diff = s.last_sent_gen > s.sync.acked_gen
+        let base_coalesce = adaptive_coalesce_us(s.stats.srtt_us, unacked_diff)
+        let backoff_shift = if s.unacked_streak > 3u64 { 3u64 } else { s.unacked_streak }
+        let coalesce_us = if unacked_diff {
+            let b = base_coalesce << backoff_shift
+            if b > 1_000_000u64 { 1_000_000u64 } else { b }
+        } else {
+            base_coalesce
+        }
+        let rto_us = compute_rto_us(s.stats.srtt_us) << backoff_shift
+        let has_new_state = s.sync.current_gen > s.last_sent_gen
+        let need_state_retransmit = s.sync.has_unsynced_changes()
+            && s.last_diff_sent_us > 0u64
+            && now_us >= s.last_diff_sent_us + rto_us
+
+        let force_closing_flush = is_closing && has_new_state
+        let should_send_diff = force_closing_flush
+            || (has_new_state && (s.last_diff_sent_us == 0u64 || now_us >= s.last_diff_sent_us + coalesce_us))
+            || need_state_retransmit
+
+        if should_send_diff {
+            let expected_base = if s.sync.acked_gen == 0u64 { 0u64 } else { s.sync.acked_gen }
+            let reused = match s.active_transfer {
+                .Some(tr) if tr.target_gen == s.sync.current_gen && tr.base_gen == expected_base => {
+                    let chunks = emit_active_transfer_chunks(tr, mut s.pending_p1)
+                    s.last_diff_sent_us = now_us
+                    s.unacked_streak += 1u64
+                    s.stats.diffs_sent += 1u64
+                    s.stats.chunks_sent += chunks
+                    if need_state_retransmit && !has_new_state {
+                        s.stats.retransmits += 1u64
+                    }
+                    true
+                }
+                _ => false,
+            }
+            if !reused {
+                let (diff, cur_snap) = s.sync.prepare_diff(s.committed_input_seq)
+                let diff_target = diff.target_gen
+                s.next_transfer_id += 1u64
+                let (emitted, chunks, cached_tr) = frame_state_diff_for_mtu(
+                    diff,
+                    s.next_transfer_id,
+                    s.dict,
+                    mut s.pending_p1,
+                )
+                if emitted {
+                    // R7/R15: Mark generation ACK-eligible ONLY AFTER successful MTU emission!
+                    s.sync.mark_emitted(move cur_snap)
+                    s.active_transfer = move cached_tr
+                    s.last_sent_gen = diff_target
+                    s.last_diff_sent_us = now_us
+                    s.unacked_streak += 1u64
+                    s.stats.diffs_sent += 1u64
+                    s.stats.chunks_sent += chunks
+                    if need_state_retransmit && !has_new_state {
+                        s.stats.retransmits += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    // N4/R11: In Closing state, emit Close tagged with `final_state_gen` ONLY when final gen is built/acked!
+    if s.lifecycle is .Closing { reason, exit_code, .. } {
+        let should_send_close = s.last_sent_gen == s.sync.current_gen
+            && (s.last_close_sent_us == 0u64 || now_us >= s.last_close_sent_us + MIN_RETRANSMIT_US)
+        if should_send_close {
+            s.last_close_sent_us = now_us
+            s.pending_p1.push(Frame.Close {
+                reason,
+                exit_code,
+                final_state_gen: s.sync.current_gen,
+            })
+        }
+    }
+
+    if s.pending_p0.is_empty() && s.pending_p1.is_empty() && s.pending_p2.is_empty() && s.pending_p3.is_empty() {
+        return []
+    }
+
+    let pkts = pack_mtu_packets(
+        mut s.keys,
+        s.dict,
+        mut s.stats,
+        mut s.pending_p0,
+        mut s.pending_p1,
+        mut s.pending_p2,
+        mut s.pending_p3,
+        64u64,
+    )?
+    if !pkts.is_empty() {
+        s.last_sent_pkt_num = s.keys.last_send_pkt_num()
+        s.last_sent_pkt_us = now_us
+    }
+    pkts
+}
+
+// ============================================================================
+// ClientHandshake (non-blocking, retryable) & Linear ClientSession
+// ============================================================================
+
+pub linear struct ClientHandshake {
+    pub client_hello: ClientHello,
+    priv ephem_sk: std.crypto.Secret<[u8; 32]>,
+    pub expected_server_pub: [u8; 32],
+    pub rows: u64,
+    pub cols: u64,
+    pub cached_ch_pkt: Vec<u8>,
+    pub retries: u64,
+    pub last_sent_us: u64,
+}
+
+pub fn ClientHandshake.start(
+    client_id: IdentityKey,
+    expected_server_pub: [u8; 32],
+    move ephem_sk: [u8; 32],
+    nonce: [u8; 16],
+    rows: u64,
+    cols: u64,
+    now_us: u64,
+) -> (ClientHandshake, Vec<u8>) {
+    let ch = build_client_hello(client_id, expected_server_pub, ephem_sk, nonce)
+    let out = std.bytes.Bytes.with_capacity(CLIENT_HELLO_LEN)
+    encode_client_hello(ch, mut out)
+    let ch_vec = std.bytes.Bytes.into_vec(move out)
+    let sk_sec = std.crypto.Secret.new(move ephem_sk)
+    (
+        ClientHandshake {
+            client_hello: move ch,
+            ephem_sk: move sk_sec,
+            expected_server_pub,
+            rows: clamp_term_rows(rows),
+            cols: clamp_term_cols(cols),
+            cached_ch_pkt: ch_vec.clone(),
+            retries: 0u64,
+            last_sent_us: now_us,
+        },
+        move ch_vec,
+    )
+}
+
+pub fn ClientHandshake.wipe(move hs: ClientHandshake) {
+    let ClientHandshake { ephem_sk, .. } = move hs
+    std.crypto.Secret.wipe(move ephem_sk)
+}
+
+/// Returns a ClientHello retry packet under bounded exponential backoff (max 8 attempts).
+pub fn ClientHandshake.poll_retry(mut hs: ClientHandshake, now_us: u64) -> Option<Vec<u8>> {
+    if hs.retries >= 8u64 {
+        return .None
+    }
+    let shift = if hs.retries > 4u64 { 4u64 } else { hs.retries }
+    let wait_us = MIN_RETRANSMIT_US << shift
+    if now_us >= hs.last_sent_us + wait_us {
+        hs.retries += 1u64
+        hs.last_sent_us = now_us
+        return .Some(hs.cached_ch_pkt.clone())
+    }
+    .None
+}
+
+/// Validates `ServerHello` against `expected_server_pub`, derives linear `SessionKeys`,
+/// and returns `(ClientSession, client_confirm_pkt)` (R1 + R2 + R3).
+pub fn ClientHandshake.finish(
+    move hs: ClientHandshake,
+    server_hello_pkt: [u8],
+    now_us: u64,
+) -> (ClientSession, Vec<u8>) fails { CryptoError } {
+    let ClientHandshake { client_hello, ephem_sk, expected_server_pub, rows, cols, .. } = move hs
+    let sh_res: Result<ServerHello, CryptoError> = try {
+        .Ok(decode_server_hello(server_hello_pkt, client_hello, expected_server_pub)?)
+    } catch { e => .Err(e) }
+    let sh = match sh_res {
+        .Ok(v) => move v,
+        .Err(e) => {
+            std.crypto.Secret.wipe(move ephem_sk)
+            fail e
+        }
+    }
+    let th = compute_handshake_transcript_hash(
+        PROTO_VERSION,
+        CIPHER_SUITE_CHACHA20_X25519_ED25519,
+        sh.cid,
+        client_hello.identity_pub,
+        sh.identity_pub,
+        client_hello.ephem_pub,
+        sh.ephem_pub,
+        client_hello.nonce,
+        sh.nonce,
+    )
+    let raw_sk = std.crypto.Secret.expose_bytes(ephem_sk)
+    let sk_arr: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { sk_arr[i] = raw_sk[i] }
+    std.crypto.Secret.wipe(move ephem_sk)
+
+    let keys = derive_session_keys(sh.cid, move sk_arr, sh.ephem_pub, th, false)?
+    let confirm = ClientConfirm {
+        version: PROTO_VERSION,
+        cid: sh.cid,
+        confirm_tag: keys.confirm_tag_bytes(),
+    }
+    let cc_bytes = std.bytes.Bytes.with_capacity(CLIENT_CONFIRM_LEN)
+    encode_client_confirm(confirm, mut cc_bytes)
+    let cc_vec = std.bytes.Bytes.into_vec(move cc_bytes)
+
+    let cli = ClientSession {
+        keys: move keys,
+        viewport: ViewportState.empty(rows, cols),
+        predict: PredictiveEcho.new(),
+        assembler: ChunkAssembler.new(),
+        server_identity: sh.identity_pub,
+        dict: terminal_dict(),
+        stats: SessionStats {},
+        lifecycle: .Active,
+        pending_close: .None,
+        confirmed_by_server: false,
+        confirm_started_us: now_us,
+        cached_confirm_pkt: cc_vec.clone(),
+        last_confirm_sent_us: now_us,
+        confirm_retries: 0u64,
+        next_input_seq: 0u64,
+        next_sig_seq: 0u64,
+        next_resize_seq: 0u64,
+        next_sb_req_id: 0u64,
+        max_tx_input_seq: 0u64,
+        max_tx_sig_seq: 0u64,
+        max_tx_resize_seq: 0u64,
+        acked_input_seq: 0u64,
+        acked_sig_seq: 0u64,
+        acked_resize_seq: 0u64,
+        last_rx_pkt_num: 0u64,
+        last_peer_activity_us: now_us,
+        last_ping_us: 0u64,
+        last_tx_us: now_us,
+        pending_input_bytes: 0u64,
+        unacked_inputs: [],
+        unacked_signals: [],
+        pending_resize: .None,
+        pending_p0: [],
+        pending_p2: [],
+    }
+    (move cli, move cc_vec)
+}
+
+pub linear struct ClientSession {
+    pub keys: SessionKeys,
+    pub viewport: ViewportState,
+    pub predict: PredictiveEcho,
+    pub assembler: ChunkAssembler,
+    pub server_identity: [u8; 32],
+    pub dict: std.compress.zstd.Dict,
+    pub stats: SessionStats,
+    pub lifecycle: Lifecycle,
+    priv pending_close: Option<(u8, u32, u64)>,
+    pub confirmed_by_server: bool,
+    priv confirm_started_us: u64,
+    priv cached_confirm_pkt: Vec<u8>,
+    priv last_confirm_sent_us: u64,
+    priv confirm_retries: u64,
+    pub next_input_seq: u64,
+    pub next_sig_seq: u64,
+    pub next_resize_seq: u64,
+    pub next_sb_req_id: u64,
+    pub max_tx_input_seq: u64,
+    pub max_tx_sig_seq: u64,
+    pub max_tx_resize_seq: u64,
+    pub acked_input_seq: u64,
+    pub acked_sig_seq: u64,
+    pub acked_resize_seq: u64,
+    pub last_rx_pkt_num: u64,
+    pub last_peer_activity_us: u64,
+    pub last_ping_us: u64,
+    pub last_tx_us: u64,
+    pub pending_input_bytes: u64,
+    priv unacked_inputs: Vec<PendingInput>,
+    priv unacked_signals: Vec<PendingSignal>,
+    priv pending_resize: Option<PendingResize>,
+    priv pending_p0: Vec<Frame>,
+    priv pending_p2: Vec<Frame>,
+}
+
+pub fn ClientSession.close_and_wipe(move c: ClientSession) {
+    let ClientSession { keys, .. } = move c
+    SessionKeys.wipe(move keys)
+}
+
+pub fn ClientSession.is_closed(c: ClientSession) -> bool {
+    c.lifecycle is .Closed { .. }
+}
+
+/// R20 + N2: Bounded pending input queue (<= 1024B per frame, max 64 chunks / 64 KiB).
+/// Checks ALL limits BEFORE assigning `next_input_seq`. Returns `false` if rejected.
+pub fn ClientSession.send_input(mut c: ClientSession, move bytes: Vec<u8>, now_us: u64) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_INPUT_FRAME_BYTES || !(c.lifecycle is .Active) {
+        return false
+    }
+    if c.unacked_inputs.len() >= MAX_PENDING_INPUTS
+        || c.pending_input_bytes + bytes.len() > MAX_PENDING_INPUT_BYTES
+    {
+        return false
+    }
+    c.next_input_seq += 1u64
+    let seq = c.next_input_seq
+    c.predict.on_local_input(seq, bytes.view_of(), c.viewport)
+    c.pending_input_bytes += bytes.len()
+    c.pending_p0.push(Frame.Input { input_seq: seq, bytes: bytes.clone() })
+    c.unacked_inputs.push(PendingInput { seq, bytes: move bytes, last_sent_us: now_us })
+    true
+}
+
+/// R5 + R10: Validates `sig_code` and reserves a retry slot BEFORE sequencing.
+pub fn ClientSession.send_signal(mut c: ClientSession, sig_code: u8, now_us: u64) -> bool {
+    if !(c.lifecycle is .Active) || !is_valid_signal_code(sig_code) {
+        return false
+    }
+    if c.unacked_signals.len() >= MAX_REORDER_SIGNALS {
+        return false
+    }
+    c.next_sig_seq += 1u64
+    let seq = c.next_sig_seq
+    c.predict.clear_pending()
+    c.pending_p0.push(Frame.Signal { sig_seq: seq, sig_code })
+    c.unacked_signals.push(PendingSignal { seq, code: sig_code, last_sent_us: now_us })
+    true
+}
+
+pub fn ClientSession.send_resize(mut c: ClientSession, rows: u64, cols: u64, now_us: u64) {
+    if !(c.lifecycle is .Active) {
+        return
+    }
+    let r = clamp_term_rows(rows)
+    let co = clamp_term_cols(cols)
+    c.next_resize_seq += 1u64
+    let seq = c.next_resize_seq
+    c.predict.clear_pending()
+    c.pending_resize = .Some(PendingResize { seq, rows: r, cols: co, last_sent_us: now_us })
+    c.pending_p0.push(Frame.Resize { resize_seq: seq, rows: r, cols: co })
+}
+
+pub fn ClientSession.request_scrollback(mut c: ClientSession, start_line: u64, count: u64) -> u64 {
+    c.next_sb_req_id += 1u64
+    let id = c.next_sb_req_id
+    let capped = if count == 0u64 { 1u64 } else if count > MAX_SCROLLBACK_BATCH { MAX_SCROLLBACK_BATCH } else { count }
+    if c.pending_p2.len() < MAX_PENDING_P2 {
+        c.pending_p2.push(Frame.ScrollbackReq { req_id: id, start_line, count: capped })
+    }
+    id
+}
+
+pub fn ClientSession.begin_close(mut c: ClientSession, reason: u8, now_us: u64) {
+    if c.lifecycle is .Active {
+        c.lifecycle = .Closing { reason, exit_code: 0u32, started_us: now_us }
+        c.pending_p0.push(Frame.Close { reason, exit_code: 0u32, final_state_gen: 0u64 })
+    }
+}
+
+priv fn retire_inputs(mut list: Vec<PendingInput>, acked: u64, mut pending_bytes: u64) {
+    let kept: Vec<PendingInput> = []
+    let bytes_left: u64 = 0u64
+    for item in move std.mem.take(mut list) {
+        if item.seq > acked {
+            bytes_left += item.bytes.len()
+            kept.push(move item)
+        }
+    }
+    list = move kept
+    pending_bytes = bytes_left
+}
+
+priv fn retire_signals(mut list: Vec<PendingSignal>, acked: u64) {
+    let kept: Vec<PendingSignal> = []
+    for item in move std.mem.take(mut list) {
+        if item.seq > acked {
+            kept.push(item)
+        }
+    }
+    list = move kept
+}
+
+priv fn commit_client_state_diff(
+    mut c: ClientSession,
+    d: StateDiff,
+    mut events: Vec<ClientEvent>,
+) {
+    let echo_seq = d.echo_input_seq
+    // R15: Reject impossible/unsent input ACK
+    if echo_seq > c.acked_input_seq && echo_seq <= c.max_tx_input_seq {
+        c.acked_input_seq = echo_seq
+        retire_inputs(mut c.unacked_inputs, echo_seq, mut c.pending_input_bytes)
+    }
+    if apply_state_diff(mut c.viewport, d) {
+        c.predict.on_server_state(c.acked_input_seq, c.viewport, c.stats.srtt_us)
+        events.push(ClientEvent.ViewportUpdated(c.viewport.gen))
+    }
+}
+
+pub fn ClientSession.on_packet(
+    mut c: ClientSession,
+    pkt: [u8],
+    now_us: u64,
+) -> Vec<ClientEvent> fails { CryptoError, CodecError } {
+    let opened = c.keys.open_packet(pkt)?
+    let plain = decompress_adaptive(opened.payload.view_of(), opened.compressed, c.dict)?
+    let frames = decode_frames(plain.view_of())?
+
+    c.confirmed_by_server = true
+    c.stats.packets_rx += 1u64
+    c.stats.wire_bytes_rx += pkt.len()
+    c.last_rx_pkt_num = opened.pkt_num
+    c.last_peer_activity_us = now_us
+
+    let events: Vec<ClientEvent> = []
+    let need_ack = false
+
+    for f in move frames {
+        match f {
+            .Ack { ack_input_seq, ack_sig_seq, ack_resize_seq, rtt_echo_ts_us, .. } => {
+                // R4 + R5 + R12 + R15: Retire strictly against actually-transmitted frontiers!
+                if ack_input_seq > c.acked_input_seq && ack_input_seq <= c.max_tx_input_seq {
+                    c.acked_input_seq = ack_input_seq
+                    retire_inputs(mut c.unacked_inputs, ack_input_seq, mut c.pending_input_bytes)
+                }
+                if ack_sig_seq > c.acked_sig_seq && ack_sig_seq <= c.max_tx_sig_seq {
+                    c.acked_sig_seq = ack_sig_seq
+                    retire_signals(mut c.unacked_signals, ack_sig_seq)
+                }
+                if ack_resize_seq > c.acked_resize_seq && ack_resize_seq <= c.max_tx_resize_seq {
+                    c.acked_resize_seq = ack_resize_seq
+                    if c.pending_resize is .Some(pr) && pr.seq <= ack_resize_seq {
+                        c.pending_resize = .None
+                    }
+                }
+                if rtt_echo_ts_us > 0u64 && now_us >= rtt_echo_ts_us {
+                    c.stats.srtt_us = update_srtt(c.stats.srtt_us, now_us - rtt_echo_ts_us)
+                    c.predict.update_rtt(c.stats.srtt_us)
+                }
+            }
+            .Ping { ts_us } => {
+                c.pending_p0.push(Frame.Pong { ts_us })
+            }
+            .Pong { ts_us } => {
+                if ts_us > 0u64 && now_us >= ts_us {
+                    c.stats.srtt_us = update_srtt(c.stats.srtt_us, now_us - ts_us)
+                    c.predict.update_rtt(c.stats.srtt_us)
+                }
+            }
+            .StateDiff(d) => {
+                need_ack = true
+                commit_client_state_diff(mut c, d, mut events)
+            }
+            .StateChunk(ch) => {
+                // N3: If chunk belongs to an already-applied generation, re-ACK so server stops retrying!
+                if ch.target_gen <= c.viewport.gen {
+                    need_ack = true
+                } else if c.assembler.push(ch, c.viewport.gen) is .Some((outer_gen, raw, was_comp)) {
+                    let body_res: Result<Vec<u8>, CodecError> = try {
+                        .Ok(decompress_adaptive(raw.view_of(), was_comp, c.dict)?)
+                    } catch { e => .Err(e) }
+                    if body_res is .Ok(body) {
+                        let diff_res: Result<StateDiff, CodecError> = try {
+                            .Ok(decode_state_diff_body(body.view_of())?)
+                        } catch { e => .Err(e) }
+                        if diff_res is .Ok(d) && d.target_gen == outer_gen {
+                            need_ack = true
+                            commit_client_state_diff(mut c, d, mut events)
+                        }
+                    }
+                }
+            }
+            .ScrollbackResp { req_id, start_line, total_scrollback, lines } => {
+                need_ack = true
+                if req_id == c.next_sb_req_id {
+                    events.push(ClientEvent.ScrollbackReceived {
+                        req_id,
+                        start_line,
+                        total_scrollback,
+                        lines: move lines,
+                    })
+                }
+            }
+            .BulkChunk { channel_id, offset, data } => {
+                need_ack = true
+                events.push(ClientEvent.BulkReceived { channel_id, offset, data: move data })
+            }
+            .Close { reason, exit_code, final_state_gen } => {
+                // N4/R11: Record pending close; complete ONLY once `viewport.gen >= final_state_gen`!
+                need_ack = true
+                c.pending_close = .Some((reason, exit_code, final_state_gen))
+            }
+            _ => ()
+        }
+    }
+
+    if need_ack {
+        c.pending_p0.push(Frame.Ack {
+            ack_pkt_num: c.last_rx_pkt_num,
+            ack_state_gen: c.viewport.gen,
+            ack_input_seq: c.acked_input_seq,
+            ack_sig_seq: c.acked_sig_seq,
+            ack_resize_seq: c.acked_resize_seq,
+            rtt_echo_ts_us: 0u64,
+        })
+    }
+    if c.pending_close is .Some((reason, exit_code, final_gen)) && c.viewport.gen >= final_gen {
+        c.pending_close = .None
+        c.lifecycle = .Closed { reason, exit_code }
+        c.pending_p0.push(Frame.Close { reason, exit_code, final_state_gen: c.viewport.gen })
+        events.push(ClientEvent.Closed { reason, exit_code })
+    }
+    events
+}
+
+pub fn ClientSession.poll_tx(mut c: ClientSession, now_us: u64) -> Vec<Vec<u8>> fails { CryptoError } {
+    let out: Vec<Vec<u8>> = []
+
+    // R6 + N4: Confirmation deadline aligned with provisional TTL -> fail with nonzero exit_code!
+    if !c.confirmed_by_server {
+        if now_us >= c.confirm_started_us + PROVISIONAL_TTL_US {
+            c.lifecycle = .Closed { reason: CLOSE_IDLE_TIMEOUT, exit_code: 1u32 }
+            return out
+        }
+        if c.confirm_retries < 8u64 {
+            let shift = if c.confirm_retries > 3u64 { 3u64 } else { c.confirm_retries }
+            if now_us >= c.last_confirm_sent_us + (MIN_RETRANSMIT_US << shift) {
+                c.confirm_retries += 1u64
+                c.last_confirm_sent_us = now_us
+                c.stats.retransmits += 1u64
+                out.push(c.cached_confirm_pkt.clone())
+            }
+        }
+    }
+
+    match c.lifecycle {
+        .Active => {
+            if c.last_peer_activity_us > 0u64 && now_us >= c.last_peer_activity_us + IDLE_TIMEOUT_US {
+                c.lifecycle = .Closed { reason: CLOSE_IDLE_TIMEOUT, exit_code: 1u32 }
+                return out
+            }
+        }
+        .Closing { reason, exit_code, started_us } => {
+            if now_us >= started_us + DRAIN_TIMEOUT_US {
+                c.lifecycle = .Closed { reason, exit_code }
+            } else if now_us >= c.last_tx_us + MIN_RETRANSMIT_US {
+                c.pending_p0.push(Frame.Close { reason, exit_code, final_state_gen: 0u64 })
+            }
+        }
+        .Closed { .. } => {
+            if c.pending_p0.is_empty() {
+                return out
+            }
+        }
+    }
+
+    let rto_us = compute_rto_us(c.stats.srtt_us)
+
+    // Retransmit unacked urgent signals (Priority 0)
+    for i in 0u64..c.unacked_signals.len() {
+        if now_us >= c.unacked_signals[i].last_sent_us + rto_us {
+            c.unacked_signals[i].last_sent_us = now_us
+            c.stats.retransmits += 1u64
+            c.pending_p0.push(Frame.Signal {
+                sig_seq: c.unacked_signals[i].seq,
+                sig_code: c.unacked_signals[i].code,
+            })
+        }
+    }
+    // Retransmit unacked resize
+    if c.pending_resize is .Some(pr) && now_us >= pr.last_sent_us + rto_us {
+        c.pending_resize = .Some(PendingResize {
+            seq: pr.seq,
+            rows: pr.rows,
+            cols: pr.cols,
+            last_sent_us: now_us,
+        })
+        c.stats.retransmits += 1u64
+        c.pending_p0.push(Frame.Resize { resize_seq: pr.seq, rows: pr.rows, cols: pr.cols })
+    }
+    // Retransmit unacked inputs (in order!)
+    for i in 0u64..c.unacked_inputs.len() {
+        if now_us >= c.unacked_inputs[i].last_sent_us + rto_us {
+            c.unacked_inputs[i].last_sent_us = now_us
+            c.stats.retransmits += 1u64
+            c.pending_p0.push(Frame.Input {
+                input_seq: c.unacked_inputs[i].seq,
+                bytes: c.unacked_inputs[i].bytes.clone(),
+            })
+        }
+    }
+    // Periodic RTT probe
+    if (c.lifecycle is .Active) && (c.last_ping_us == 0u64 || now_us >= c.last_ping_us + PING_INTERVAL_US) {
+        c.last_ping_us = now_us
+        c.pending_p0.push(Frame.Ping { ts_us: now_us })
+    }
+
+    if c.pending_p0.is_empty() && c.pending_p2.is_empty() {
+        return out
+    }
+
+    // Snapshot candidate max seqs in pending_p0 so we only advance max_tx_* for frames actually emitted (R15!)
+    let cand_in: u64 = c.max_tx_input_seq
+    let cand_sig: u64 = c.max_tx_sig_seq
+    let cand_res: u64 = c.max_tx_resize_seq
+    for fr in c.pending_p0 {
+        match fr {
+            .Input { input_seq, .. } => if input_seq > cand_in { cand_in = input_seq },
+            .Signal { sig_seq, .. } => if sig_seq > cand_sig { cand_sig = sig_seq },
+            .Resize { resize_seq, .. } => if resize_seq > cand_res { cand_res = resize_seq },
+            _ => (),
+        }
+    }
+
+    let empty_p1: Vec<Frame> = []
+    let empty_p3: Vec<Frame> = []
+    let pkts = pack_mtu_packets(
+        mut c.keys,
+        c.dict,
+        mut c.stats,
+        mut c.pending_p0,
+        mut empty_p1,
+        mut c.pending_p2,
+        mut empty_p3,
+        16u64,
+    )?
+    if !pkts.is_empty() {
+        c.last_tx_us = now_us
+        // Recompute lowest unsent seq remaining in pending_p0, advance max_tx_* strictly below it
+        let min_rem_in: u64 = std.u64.MAX
+        let min_rem_sig: u64 = std.u64.MAX
+        let min_rem_res: u64 = std.u64.MAX
+        for fr in c.pending_p0 {
+            match fr {
+                .Input { input_seq, .. } => if input_seq < min_rem_in { min_rem_in = input_seq },
+                .Signal { sig_seq, .. } => if sig_seq < min_rem_sig { min_rem_sig = sig_seq },
+                .Resize { resize_seq, .. } => if resize_seq < min_rem_res { min_rem_res = resize_seq },
+                _ => (),
+            }
+        }
+        let eff_in = if min_rem_in == std.u64.MAX { cand_in } else if min_rem_in > 0u64 { min_rem_in - 1u64 } else { 0u64 }
+        let eff_sig = if min_rem_sig == std.u64.MAX { cand_sig } else if min_rem_sig > 0u64 { min_rem_sig - 1u64 } else { 0u64 }
+        let eff_res = if min_rem_res == std.u64.MAX { cand_res } else if min_rem_res > 0u64 { min_rem_res - 1u64 } else { 0u64 }
+        if eff_in > c.max_tx_input_seq { c.max_tx_input_seq = eff_in }
+        if eff_sig > c.max_tx_sig_seq { c.max_tx_sig_seq = eff_sig }
+        if eff_res > c.max_tx_resize_seq { c.max_tx_resize_seq = eff_res }
+    }
+    for pkt in move pkts {
+        out.push(move pkt)
+    }
+    out
+}

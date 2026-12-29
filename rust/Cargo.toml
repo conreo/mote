@@ -1,0 +1,70 @@
+[package]
+name = "mote"
+version = "0.2.0-alpha.1"
+edition = "2021"
+description = "MOTE/1 & MOTE/2: Post-quantum, OpenSSH-compatible, ultra-low-bandwidth roaming remote shell"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "mote"
+path = "src/main.rs"
+
+[dependencies]
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+ml-kem = { version = "0.3.8", default-features = false, features = ["zeroize"] }
+hkdf = { version = "0.12", default-features = false }
+hmac = { version = "0.12", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+subtle = { version = "2", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["derive", "alloc"] }
+getrandom = "0.2"
+zstd = { version = "0.13", default-features = false, features = ["thin", "no_asm"] }
+unicode-width = { version = "0.2", default-features = false }
+
+[dev-dependencies]
+sha1 = { version = "0.10", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+# Shrink cold dependencies aggressively while keeping hot crypto primitives fast
+[profile.release.package."*"]
+opt-level = "z"
+
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+
+[profile.release.package.chacha20]
+opt-level = 3
+
+[profile.release.package.poly1305]
+opt-level = 3
+
+[profile.release.package.curve25519-dalek]
+opt-level = "s"
+
+[profile.release.package.ed25519-dalek]
+opt-level = "s"
+
+[profile.release.package.x25519-dalek]
+opt-level = "s"

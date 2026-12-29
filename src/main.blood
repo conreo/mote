@@ -1,0 +1,251 @@
+namespace next_ssh
+
+priv fn run_benchmark_report() -> () needs { std.sys.Stdio } fails { std.sys.IoError, CryptoError, CodecError } {
+    std.sys.Stdio.write_out("MOTE/1 (Next-SSH) Low-Bandwidth Benchmark Report [Blood Hardened]\n")?
+    std.sys.Stdio.write_out("==================================================================\n")?
+
+    let c_id = IdentityKey.from_seed([0x11u8; 32])
+    defer IdentityKey.wipe(move c_id)
+    let s_id = IdentityKey.from_seed([0x22u8; 32])
+    defer IdentityKey.wipe(move s_id)
+
+    let auth: Vec<[u8; 32]> = [c_id.public]
+    let gate = HandshakeGate.new()
+    defer HandshakeGate.wipe(move gate)
+
+    let (hs, ch_pkt) = ClientHandshake.start(
+        c_id,
+        s_id.public,
+        [0x33u8; 32],
+        [0x55u8; 16],
+        24u64,
+        80u64,
+        1000u64,
+    )
+    let sh_res: Result<Vec<u8>, CryptoError> = try {
+        .Ok(gate.on_client_hello(
+            s_id,
+            auth.view_of(),
+            ch_pkt.view_of(),
+            0x4D4F_5445_0000_0001u64,
+            [0x44u8; 32],
+            [0x66u8; 16],
+            1001u64,
+            2000u64,
+        )?)
+    } catch { e => .Err(e) }
+    let sh_pkt = match sh_res {
+        .Ok(v) => move v,
+        .Err(e) => {
+            ClientHandshake.wipe(move hs)
+            fail e
+        }
+    }
+    let (cli, cc_pkt) = hs.finish(sh_pkt.view_of(), 3000u64)?
+    defer ClientSession.close_and_wipe(move cli)
+    let srv = gate.on_client_confirm(cc_pkt.view_of(), 1001u64, 24u64, 80u64, 4000u64)?
+    defer ServerSession.close_and_wipe(move srv)
+
+    let handshake_bytes = ch_pkt.len() + sh_pkt.len() + cc_pkt.len()
+
+    // Feed 2,000 log lines (~160 KB raw stdout)
+    let total_raw: u64 = 0u64
+    let raw_all = std.bytes.Bytes.with_capacity(165_000u64)
+    for i in 0u64..2000u64 {
+        let line = "2026-12-29T09:45:00Z INFO [build] compiling crate_${i} status=200 latency_ms=${i % 89u64}\r\n"
+        let b = std.bytes.of_str(line)
+        total_raw += b.len()
+        raw_all.push_bytes(b.view_of())
+        srv.feed_pty_output(b.view_of())
+    }
+    let raw_zstd = std.compress.zstd.compress(raw_all.view_of())
+
+    // Full bidirectional sync (diff + ACK)
+    let s_pkts = srv.poll_tx(100_000u64)?
+    let diff_wire: u64 = 0u64
+    for p in move s_pkts {
+        diff_wire += p.len()
+        let _ = cli.on_packet(p.view_of(), 300_000u64)?
+    }
+    let c_pkts = cli.poll_tx(300_000u64)?
+    let ack_wire: u64 = 0u64
+    for p in move c_pkts {
+        ack_wire += p.len()
+        let _ = srv.on_packet(p.view_of(), 1001u64, 500_000u64)?
+    }
+
+    // Also measure lazy scrollback fetch of 24 lines
+    let _ = cli.request_scrollback(0u64, 24u64)
+    let sb_req = cli.poll_tx(510_000u64)?
+    let sb_wire: u64 = 0u64
+    for p in move sb_req {
+        sb_wire += p.len()
+        let _ = srv.on_packet(p.view_of(), 1001u64, 520_000u64)?
+    }
+    let sb_resp = srv.poll_tx(530_000u64)?
+    for p in move sb_resp {
+        sb_wire += p.len()
+        let _ = cli.on_packet(p.view_of(), 540_000u64)?
+    }
+
+    // Exercise P3 chunked bulk channel
+    let bulk_demo: Vec<u8> = Vec.filled(128u64, 0x4Du8)
+    let _ = srv.queue_bulk(1u64, 0u64, move bulk_demo)
+    for p in move srv.poll_tx(550_000u64)? {
+        let _ = cli.on_packet(p.view_of(), 560_000u64)?
+    }
+
+    // R23: Verify ALL 24 viewport rows match server exactly!
+    let all_rows_match = for r in 0u64..24u64 {
+        if cli.viewport.row_text(r) != srv.sync.term.row_text(r) {
+            break false
+        }
+    } else {
+        true
+    }
+
+    let steady_bidir = diff_wire + ack_wire
+    let total_with_hs = handshake_bytes + steady_bidir
+    let pct_vs_raw = if total_raw > 0u64 && total_raw > steady_bidir {
+        ((total_raw - steady_bidir) * 1000u64) / total_raw
+    } else {
+        0u64
+    }
+    let pct_vs_zstd = if raw_zstd.len() > 0u64 && raw_zstd.len() > steady_bidir {
+        ((raw_zstd.len() - steady_bidir) * 1000u64) / raw_zstd.len()
+    } else {
+        0u64
+    }
+
+    std.sys.Stdio.write_out("Scenario: 2,000-line build log burst on 24x80 terminal\n")?
+    std.sys.Stdio.write_out("  Raw SSH byte stream:            ${total_raw} bytes\n")?
+    std.sys.Stdio.write_out("  Raw stream + zstd (-C equiv):   ${raw_zstd.len()} bytes\n")?
+    std.sys.Stdio.write_out("  MOTE/1 3-msg mutual handshake:  ${handshake_bytes} bytes\n")?
+    std.sys.Stdio.write_out("  MOTE/1 steady-state (diff+ACK): ${steady_bidir} bytes (diff=${diff_wire}, ack=${ack_wire})\n")?
+    std.sys.Stdio.write_out("  MOTE/1 total incl. handshake:   ${total_with_hs} bytes\n")?
+    std.sys.Stdio.write_out("  MOTE/1 lazy scrollback (24 ln): ${sb_wire} bytes (on demand only)\n")?
+    std.sys.Stdio.write_out("  Savings vs raw SSH (steady):    ${pct_vs_raw / 10u64}.${pct_vs_raw % 10u64}%\n")?
+    std.sys.Stdio.write_out("  Savings vs zstd stream:         ${pct_vs_zstd / 10u64}.${pct_vs_zstd % 10u64}%\n")?
+    std.sys.Stdio.write_out("  Coalesced intermediate feeds:   ${srv.stats.coalesced_updates}\n")?
+    std.sys.Stdio.write_out("  Server scrollback retained:     ${cli.viewport.scrollback_len} lines\n")?
+    std.sys.Stdio.write_out("  All 24 viewport rows exact?:    ${all_rows_match}\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, pty.PtySys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let args = std.os.args()
+        if args.is_empty() || args[0u64] == "bench" {
+            return try {
+                run_benchmark_report()?
+                0u8
+            } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("mote: io error"); 1u8 }
+                _ => { std.sys.Stdio.eprintln("mote: protocol error"); 1u8 }
+            }
+        }
+        let cmd = args[0u64]
+        if cmd == "bench-v2" {
+            return try {
+                run_mote2_benchmark_report()?
+                0u8
+            } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("mote: io error"); 1u8 }
+                _ => { std.sys.Stdio.eprintln("mote: mote2 benchmark error"); 1u8 }
+            }
+        }
+        if cmd == "exec-serve" {
+            if args.len() < 4u64 {
+                std.sys.Stdio.eprintln("usage: mote exec-serve <bind_ip:port> <server_key_file> <authorized_keys_file>")
+                return 2u8
+            }
+            let bind_str = args[1u64]
+            let key_path = args[2u64]
+            let auth_path = args[3u64]
+            return try {
+                let addr = std.sys.SocketAddr.parse(bind_str)?
+                let auth = load_authorized_keys_any(auth_path)?
+                let srv_id = load_identity_any(key_path)?
+                run_mote2_tcp_exec_server(addr, move srv_id, auth, [])?
+                0u8
+            } catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("mote: invalid bind address"); 2u8 }
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("mote: exec-serve io error"); 1u8 }
+                _ => { std.sys.Stdio.eprintln("mote: exec-serve error"); 1u8 }
+            }
+        }
+        if cmd == "exec" {
+            if args.len() < 5u64 {
+                std.sys.Stdio.eprintln("usage: mote exec <host:port> <key_file|agent> <pinned_server_pub_hex> <command>")
+                return 2u8
+            }
+            let target = args[1u64]
+            let key_path = args[2u64]
+            let server_pub_hex = args[3u64]
+            let command = args[4u64]
+            return try {
+                let expected_srv = hex_decode_32(server_pub_hex)?
+                run_mote2_tcp_exec_client(target, key_path, expected_srv, command)?
+            } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("mote: exec io error"); 1u8 }
+                _ => { std.sys.Stdio.eprintln("mote: exec error"); 1u8 }
+            }
+        }
+        if cmd == "keygen" {
+            if args.len() < 2u64 {
+                std.sys.Stdio.eprintln("usage: mote keygen <key_file>")
+                return 2u8
+            }
+            let path = args[1u64]
+            return try {
+                let pub_key = generate_identity_file(path)?
+                std.sys.Stdio.write_out("public=${hex_encode(pub_key)}\n")?
+                0u8
+            } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("mote: failed to write key file"); 1u8 }
+                _ => { std.sys.Stdio.eprintln("mote: keygen failed"); 1u8 }
+            }
+        }
+        if cmd == "serve" {
+            if args.len() < 4u64 {
+                std.sys.Stdio.eprintln("usage: mote serve <bind_ip:port> <server_key_file> <authorized_keys_file> [shell]")
+                return 2u8
+            }
+            let bind_str = args[1u64]
+            let key_path = args[2u64]
+            let auth_path = args[3u64]
+            let shell = if args.len() > 4u64 { args[4u64] } else { "/bin/sh" }
+            return try {
+                let addr = std.sys.SocketAddr.parse(bind_str)?
+                let auth = load_authorized_keys_file(auth_path)?
+                let srv_id = load_identity_file(key_path)?
+                run_live_server(addr, shell, move srv_id, auth.view_of())?
+                0u8
+            } catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("mote: invalid bind address: $bind_str"); 2u8 }
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("mote: server io error"); 1u8 }
+                _ => { std.sys.Stdio.eprintln("mote: server authorization/protocol error"); 1u8 }
+            }
+        }
+        if cmd == "connect" {
+            if args.len() < 4u64 {
+                std.sys.Stdio.eprintln("usage: mote connect <ip:port> <client_key_file> <pinned_server_pub_hex>")
+                return 2u8
+            }
+            let target = args[1u64]
+            let key_path = args[2u64]
+            let server_pub_hex = args[3u64]
+            return try {
+                let addr = std.sys.SocketAddr.parse(target)?
+                let expected_srv = hex_decode_32(server_pub_hex)?
+                let cli_id = load_identity_file(key_path)?
+                run_live_client(addr, move cli_id, expected_srv)?
+            } catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("mote: invalid remote address: $target"); 2u8 }
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("mote: client io error"); 1u8 }
+                _ => { std.sys.Stdio.eprintln("mote: client auth/protocol error"); 1u8 }
+            }
+        }
+        std.sys.Stdio.eprintln("usage: mote [bench | keygen <file> | serve <ip:port> <key> <auth_keys> [shell] | connect <ip:port> <key> <server_pub_hex>]")
+        2u8
+    }
+}

@@ -1,0 +1,16 @@
+# Mote (MOTE/1 & MOTE/2)
+
+> Ultra-low-bandwidth, post-quantum, OpenSSH-compatible, roaming remote shell prototyped in Blood (0.0.26), formally verified in Lean 4 (4.35.0), and implemented for production in Rust (`mote v0.2.0`, 840 KB stripped binary).
+
+## LLM & Agent Documentation
+- [LLMS.md](LLMS.md): Full machine-oriented technical reference, 39-row comparison matrix, exact benchmarks, CLI flags, and verification commands.
+- [docs/llm/protocol.md](docs/llm/protocol.md): Exact MOTE/1 & MOTE/2 byte-level wire specification, packet headers, frame tags, KDF labels, capability bits, and invariants.
+- [docs/llm/architecture.md](docs/llm/architecture.md): 1:1 module map across Blood (`src/`), Rust (`rust/src/`), and Lean 4 (`proofs/MoteProtocol.lean`), build/test commands, and invariants checklist.
+- [SECURITY.md](SECURITY.md): Cryptographic suite, dropped OpenSSH legacy algorithms, and zeroization/constant-time guarantees.
+- [benchmarks/RESULTS.md](benchmarks/RESULTS.md): Live head-to-head wire & latency benchmark comparing Mote vs OpenSSH 10.2p1.
+- [proofs/MoteProtocol.lean](proofs/MoteProtocol.lean): 26 machine-checked Lean 4.35.0 theorems (zero `sorryAx`).
+
+## Human Documentation
+- [README.md](README.md): Human-friendly overview, visual summary, comparison table, and 30-second Quick Start.
+- [docs/humans/getting-started.md](docs/humans/getting-started.md): Step-by-step installation, key setup, live usage, and side-by-side cohabitation with OpenSSH.
+- [docs/humans/concepts.md](docs/humans/concepts.md): Plain-English explanation of viewport state-sync, UDP roaming, ML-KEM-768 post-quantum KEX, Human ↔ AI Agent handoff, and Lean 4 proofs.

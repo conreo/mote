@@ -1,0 +1,1444 @@
+// MOTE/2 Post-Quantum Hybrid Cryptography, Stateless Anti-DoS Cookies,
+// Forward-Secret Rekey Epochs, Capability Certificates, and Signed Audit Log.
+namespace next_ssh
+
+pub const PROTO_V2: u8 = 2u8
+pub const CIPHER_SUITE_MLKEM768_X25519_ED25519: u8 = 2u8
+
+pub const PKT_V2_COOKIE_RETRY: u8 = 0x10u8
+pub const PKT_V2_HANDSHAKE_FRAG: u8 = 0x11u8
+pub const PKT_V2_DATA: u8 = 0x12u8
+
+pub const HS2_MSG_CLIENT_HELLO: u8 = 1u8
+pub const HS2_MSG_SERVER_HELLO: u8 = 2u8
+pub const HS2_MSG_CLIENT_CONFIRM: u8 = 3u8
+
+pub const V2_DATA_HEADER_LEN: u64 = 22u64 // type(1) + flags(1) + cid(8) + epoch(4) + pkt_num(8)
+pub const V2_MAX_WIRE_PAYLOAD: u64 = MAX_UDP_PACKET - V2_DATA_HEADER_LEN - AEAD_TAG_LEN
+pub const V2_HANDSHAKE_FRAG_HDR: u64 = 12u64 // type(1) + msg_type(1) + hs_id(8) + frag_idx(1) + frag_cnt(1)
+pub const V2_HANDSHAKE_MAX_CHUNK: u64 = MAX_UDP_PACKET - V2_HANDSHAKE_FRAG_HDR
+pub const V2_REKEY_PKT_THRESHOLD: u64 = 1_000_000u64
+pub const V2_REKEY_TIME_US: u64 = 900_000_000u64 // 15 minutes
+
+// Capability bitmask (enforced fail-closed on every MOTE/2 action)
+pub const CAP_PTY: u32 = 1u32
+pub const CAP_EXEC: u32 = 2u32
+pub const CAP_PORT_FWD: u32 = 4u32
+pub const CAP_BULK_CP: u32 = 8u32
+pub const CAP_AGENT_STREAM: u32 = 16u32
+pub const CAP_COLLAB_WRITE: u32 = 32u32
+pub const CAP_READ_ONLY: u32 = 64u32
+pub const CAP_ALL_INTERACTIVE: u32 = CAP_PTY | CAP_EXEC | CAP_PORT_FWD | CAP_BULK_CP | CAP_AGENT_STREAM | CAP_COLLAB_WRITE
+
+@derive(Copy, Eq, Show)
+pub enum Mote2CryptoError {
+    BadPacket,
+    CookieRequired,
+    InvalidCookie,
+    InvalidMlKemKey,
+    InvalidSignature,
+    UnauthorizedPeer,
+    ServerIdentityMismatch,
+    InvalidConfirmation,
+    HandshakeReplay,
+    CertExpired,
+    CertNotYetValid,
+    CertInvalidIssuer,
+    CapabilityDenied,
+    CommandNotAllowed,
+    EpochRollback,
+    EpochTooFarAhead,
+    ReplayDetected,
+    NonceExhausted,
+    AuthFailed,
+    CidMismatch,
+    DirectionMismatch,
+    PacketTooLarge,
+    KeyDerivationFailed,
+    KeyExchangeFailed,
+}
+
+priv fn u32_le_bytes(v: u32) -> [u8; 4] {
+    [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+priv fn v2_read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le_at(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        | (b[off + 1u64].to_u64() << 8u64)
+        | (b[off + 2u64].to_u64() << 16u64)
+        | (b[off + 3u64].to_u64() << 24u64)
+        | (b[off + 4u64].to_u64() << 32u64)
+        | (b[off + 5u64].to_u64() << 40u64)
+        | (b[off + 6u64].to_u64() << 48u64)
+        | (b[off + 7u64].to_u64() << 56u64)
+}
+
+priv fn copy_32(src: [u8], off: u64) -> [u8; 32] {
+    let out = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = src[off + i] }
+    out
+}
+
+priv fn copy_16(src: [u8], off: u64) -> [u8; 16] {
+    let out = [0u8; 16]
+    for i in 0u64..16u64 { out[i] = src[off + i] }
+    out
+}
+
+priv fn copy_64(src: [u8], off: u64) -> [u8; 64] {
+    let out = [0u8; 64]
+    for i in 0u64..64u64 { out[i] = src[off + i] }
+    out
+}
+
+priv fn ct_eq_16(a: [u8; 16], b: [u8; 16]) -> bool {
+    let diff: u8 = 0u8
+    for i in 0u64..16u64 { diff = diff | (a[i] ^ b[i]) }
+    diff == 0u8
+}
+
+// ============================================================================
+// 1. Stateless UDP Anti-DoS Cookie Authority (Zero Server State per Challenge)
+// ============================================================================
+
+pub linear struct CookieAuthority {
+    priv secret: std.crypto.Secret<[u8; 32]>,
+    pub bucket_us: u64,
+}
+
+pub fn CookieAuthority.new(move secret: [u8; 32]) -> CookieAuthority {
+    CookieAuthority {
+        secret: std.crypto.Secret.new(move secret),
+        bucket_us: 120_000_000u64,
+    }
+}
+
+pub fn CookieAuthority.wipe(move ca: CookieAuthority) {
+    let CookieAuthority { secret, .. } = move ca
+    std.crypto.Secret.wipe(move secret)
+}
+
+priv fn secret_to_arr32(s: std.crypto.Secret<[u8; 32]>) -> [u8; 32] {
+    let raw = std.crypto.Secret.expose_bytes(s)
+    let out = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = raw[i] }
+    out
+}
+
+priv fn compute_cookie_mac(
+    secret: std.crypto.Secret<[u8; 32]>,
+    peer_tag: u64,
+    client_nonce: [u8; 16],
+    bucket: u64,
+) -> [u8; 16] {
+    let msg = std.bytes.Bytes.with_capacity(44u64)
+    msg.push_str("MOTE2-COOKIE")
+    msg.push_u64_le(peer_tag)
+    msg.push_bytes(client_nonce[0u64..16u64])
+    msg.push_u64_le(bucket)
+    let mac = std.crypto.hmac_sha256(std.crypto.Secret.expose_bytes(secret), msg.view_of())
+    copy_16(mac[0u64..32u64], 0u64)
+}
+
+pub fn CookieAuthority.issue(ca: CookieAuthority, peer_tag: u64, client_nonce: [u8; 16], now_us: u64) -> [u8; 16] {
+    let bucket = now_us / ca.bucket_us
+    compute_cookie_mac(ca.secret, peer_tag, client_nonce, bucket)
+}
+
+/// Verifies a client cookie against the current or immediately preceding 120s bucket.
+pub fn CookieAuthority.verify(ca: CookieAuthority, peer_tag: u64, client_nonce: [u8; 16], cookie: [u8; 16], now_us: u64) -> bool {
+    let bucket = now_us / ca.bucket_us
+    let cur = compute_cookie_mac(ca.secret, peer_tag, client_nonce, bucket)
+    if ct_eq_16(cur, cookie) {
+        return true
+    }
+    if bucket > 0u64 {
+        let prev = compute_cookie_mac(ca.secret, peer_tag, client_nonce, bucket - 1u64)
+        return ct_eq_16(prev, cookie)
+    }
+    false
+}
+
+/// Encodes a tiny 34-byte stateless CookieRetry datagram (no amplification!).
+pub fn encode_cookie_retry(client_nonce: [u8; 16], cookie: [u8; 16]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(34u64)
+    b.push_byte(PKT_V2_COOKIE_RETRY)
+    b.push_byte(PROTO_V2)
+    b.push_bytes(client_nonce[0u64..16u64])
+    b.push_bytes(cookie[0u64..16u64])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_cookie_retry(pkt: [u8]) -> ([u8; 16], [u8; 16]) fails { Mote2CryptoError } {
+    if pkt.len() != 34u64 || pkt[0u64] != PKT_V2_COOKIE_RETRY || pkt[1u64] != PROTO_V2 {
+        fail .BadPacket
+    }
+    (copy_16(pkt, 2u64), copy_16(pkt, 18u64))
+}
+
+// ============================================================================
+// 2. Short-Lived Capability-Scoped Certificates (`MoteCert`)
+// ============================================================================
+
+pub struct MoteCert {
+    pub version: u8,
+    pub subject_pub: [u8; 32],
+    pub issuer_pub: [u8; 32],
+    pub serial: u64,
+    pub valid_after_s: u64,
+    pub valid_before_s: u64,
+    pub caps_mask: u32,
+    pub allowed_cmd_prefix: str,
+    pub signature: [u8; 64],
+}
+
+priv fn cert_signing_bytes(
+    version: u8,
+    subject_pub: [u8; 32],
+    issuer_pub: [u8; 32],
+    serial: u64,
+    valid_after_s: u64,
+    valid_before_s: u64,
+    caps_mask: u32,
+    allowed_cmd_prefix: str,
+) -> Vec<u8> {
+    let pb = std.bytes.of_str(allowed_cmd_prefix)
+    let b = std.bytes.Bytes.with_capacity(110u64 + pb.len())
+    b.push_str("MOTE2-CERT")
+    b.push_byte(version)
+    b.push_bytes(subject_pub[0u64..32u64])
+    b.push_bytes(issuer_pub[0u64..32u64])
+    b.push_u64_le(serial)
+    b.push_u64_le(valid_after_s)
+    b.push_u64_le(valid_before_s)
+    b.push_u32_le(caps_mask)
+    b.push_u16_le(pb.len().to_u16())
+    b.push_bytes(pb.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn MoteCert.issue(
+    ca_key: IdentityKey,
+    subject_pub: [u8; 32],
+    serial: u64,
+    valid_after_s: u64,
+    valid_before_s: u64,
+    caps_mask: u32,
+    allowed_cmd_prefix: str,
+) -> MoteCert fails { Mote2CryptoError } {
+    if valid_after_s >= valid_before_s {
+        fail .CertExpired
+    }
+    let pb = std.bytes.of_str(allowed_cmd_prefix)
+    if pb.len() > 256u64 {
+        fail .PacketTooLarge
+    }
+    let msg = cert_signing_bytes(
+        1u8,
+        subject_pub,
+        ca_key.public,
+        serial,
+        valid_after_s,
+        valid_before_s,
+        caps_mask,
+        allowed_cmd_prefix,
+    )
+    let sig = ca_key.sign(msg.view_of())
+    MoteCert {
+        version: 1u8,
+        subject_pub: subject_pub,
+        issuer_pub: ca_key.public,
+        serial: serial,
+        valid_after_s: valid_after_s,
+        valid_before_s: valid_before_s,
+        caps_mask: caps_mask,
+        allowed_cmd_prefix: allowed_cmd_prefix.clone(),
+        signature: sig,
+    }
+}
+
+pub fn MoteCert.encode(c: MoteCert) -> Vec<u8> fails { Mote2CryptoError } {
+    if c.version != 1u8 || c.valid_after_s >= c.valid_before_s {
+        fail .BadPacket
+    }
+    let pb = std.bytes.of_str(c.allowed_cmd_prefix)
+    if pb.len() > 256u64 {
+        fail .PacketTooLarge
+    }
+    let b = std.bytes.Bytes.with_capacity(160u64 + pb.len())
+    b.push_byte(c.version)
+    b.push_bytes(c.subject_pub[0u64..32u64])
+    b.push_bytes(c.issuer_pub[0u64..32u64])
+    b.push_u64_le(c.serial)
+    b.push_u64_le(c.valid_after_s)
+    b.push_u64_le(c.valid_before_s)
+    b.push_u32_le(c.caps_mask)
+    b.push_u16_le(pb.len().to_u16())
+    b.push_bytes(pb.view_of())
+    b.push_bytes(c.signature[0u64..64u64])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn MoteCert.decode(src: [u8]) -> MoteCert fails { Mote2CryptoError } {
+    if src.len() < 159u64 {
+        fail .BadPacket
+    }
+    let version = src[0u64]
+    if version != 1u8 {
+        fail .BadPacket
+    }
+    let subject_pub = copy_32(src, 1u64)
+    let issuer_pub = copy_32(src, 33u64)
+    let serial = read_u64_le_at(src, 65u64)
+    let valid_after_s = read_u64_le_at(src, 73u64)
+    let valid_before_s = read_u64_le_at(src, 81u64)
+    if valid_after_s >= valid_before_s {
+        fail .BadPacket
+    }
+    let caps_mask = v2_read_u32_le(src, 89u64)
+    let plen = src[93u64].to_u64() | (src[94u64].to_u64() << 8u64)
+    if plen > 256u64 || src.len() != 95u64 + plen + 64u64 {
+        fail .BadPacket
+    }
+    let prefix = std.text.from_utf8_slice(src[95u64..(95u64 + plen)]) catch { _ => fail .BadPacket }
+    let sig = copy_64(src, 95u64 + plen)
+    MoteCert {
+        version: version,
+        subject_pub: subject_pub,
+        issuer_pub: issuer_pub,
+        serial: serial,
+        valid_after_s: valid_after_s,
+        valid_before_s: valid_before_s,
+        caps_mask: caps_mask,
+        allowed_cmd_prefix: prefix,
+        signature: sig,
+    }
+}
+
+/// Fail-closed certificate verification against trusted CA public keys and wall-clock time.
+pub fn MoteCert.verify(c: MoteCert, trusted_cas: [[u8; 32]], now_s: u64) fails { Mote2CryptoError } {
+    let ca_ok = for i in 0u64..trusted_cas.len() {
+        if ct_eq_32(trusted_cas[i], c.issuer_pub) { break true }
+    } else { false }
+    if !ca_ok {
+        fail .CertInvalidIssuer
+    }
+    if c.valid_after_s >= c.valid_before_s {
+        fail .CertExpired
+    }
+    if now_s < c.valid_after_s {
+        fail .CertNotYetValid
+    }
+    if now_s >= c.valid_before_s {
+        fail .CertExpired
+    }
+    let msg = cert_signing_bytes(
+        c.version,
+        c.subject_pub,
+        c.issuer_pub,
+        c.serial,
+        c.valid_after_s,
+        c.valid_before_s,
+        c.caps_mask,
+        c.allowed_cmd_prefix,
+    )
+    if !(std.crypto.ed25519_verify_bytes(c.issuer_pub, msg.view_of(), c.signature) is .Valid) {
+        fail .InvalidSignature
+    }
+}
+
+/// R1: Validates a restricted command against an exact executable/token-boundary policy and
+/// rejects all shell metacharacters so restricted commands are executed directly (never via `/bin/sh -c`).
+pub fn split_safe_argv(cmd: str) -> Vec<str> fails { Mote2CryptoError } {
+    let raw = std.bytes.of_str(cmd)
+    if raw.is_empty() { fail .CommandNotAllowed }
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 || b == ';' || b == '&' || b == '|' || b == '$'
+            || b == '`' || b == '<' || b == '>' || b == '(' || b == ')' || b == '\\'
+            || b == '\'' || b == '"' || b == '\n' || b == '\r' || b == '\t' || b == '*' || b == '?' {
+            fail .CommandNotAllowed
+        }
+    }
+    let parts: Vec<str> = []
+    for tok in cmd.split(" ") {
+        if !tok.is_empty() {
+            parts.push(tok.clone())
+        }
+    }
+    if parts.is_empty() { fail .CommandNotAllowed }
+    parts
+}
+
+/// Fail-closed authorization check for a capability bit and optional restricted command grant.
+/// R1: When `allowed_prefix` is non-empty, requires exact token-prefix match (`cmd_toks[0..k] == policy_toks[0..k]`)
+/// with zero shell metacharacters, so `"echo"` never matches `"echoes"` or `"echo ok; rm -rf /"`.
+pub fn authorize_capability(granted_caps: u32, required_cap: u32, allowed_prefix: str, cmd: str) fails { Mote2CryptoError } {
+    if (granted_caps & required_cap) == 0u32 {
+        fail .CapabilityDenied
+    }
+    if required_cap == CAP_EXEC && !allowed_prefix.is_empty() {
+        let policy_toks = split_safe_argv(allowed_prefix)?
+        let cmd_toks = split_safe_argv(cmd)?
+        if cmd_toks.len() < policy_toks.len() {
+            fail .CommandNotAllowed
+        }
+        for i in 0u64..policy_toks.len() {
+            if cmd_toks[i] != policy_toks[i] {
+                fail .CommandNotAllowed
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. MTU-Safe Handshake Fragmentation (<= 1,200B per UDP Datagram)
+// ============================================================================
+
+pub fn fragment_handshake_msg(msg_type: u8, hs_id: u64, payload: [u8]) -> Vec<Vec<u8>> fails { Mote2CryptoError } {
+    if payload.is_empty() || payload.len() > 8192u64 {
+        fail .PacketTooLarge
+    }
+    let count = (payload.len() + V2_HANDSHAKE_MAX_CHUNK - 1u64) / V2_HANDSHAKE_MAX_CHUNK
+    if count > 8u64 {
+        fail .PacketTooLarge
+    }
+    let out: Vec<Vec<u8>> = []
+    let idx: u64 = 0u64
+    while idx < count {
+        let start = idx * V2_HANDSHAKE_MAX_CHUNK
+        let end = std.num.min(start + V2_HANDSHAKE_MAX_CHUNK, payload.len())
+        let b = std.bytes.Bytes.with_capacity(V2_HANDSHAKE_FRAG_HDR + (end - start))
+        b.push_byte(PKT_V2_HANDSHAKE_FRAG)
+        b.push_byte(msg_type)
+        b.push_u64_le(hs_id)
+        b.push_byte(idx.to_u8())
+        b.push_byte(count.to_u8())
+        b.push_bytes(payload[start..end])
+        out.push(std.bytes.Bytes.into_vec(move b))
+        idx += 1u64
+    }
+    out
+}
+
+pub struct HandshakeFragSlot {
+    pub peer_tag: u64,
+    pub hs_id: u64,
+    pub msg_type: u8,
+    pub frag_cnt: u8,
+    pub got_mask: u8,
+    pub total_bytes: u64,
+    pub last_ts_us: u64,
+    pub chunks: Vec<Vec<u8>>,
+}
+
+pub struct HandshakeReassembler {
+    pub slots: Vec<HandshakeFragSlot>,
+}
+
+pub fn HandshakeReassembler.new() -> HandshakeReassembler {
+    HandshakeReassembler { slots: [] }
+}
+
+/// R13: Feeds a `PKT_V2_HANDSHAKE_FRAG` datagram scoped by `peer_tag`, enforcing non-empty
+/// bodies, <= 8192B aggregate bound, consistent duplicate fragments, and conflict eviction.
+pub fn HandshakeReassembler.push(
+    mut r: HandshakeReassembler,
+    peer_tag: u64,
+    pkt: [u8],
+    now_us: u64,
+) -> Option<(u8, u64, Vec<u8>)> fails { Mote2CryptoError } {
+    if pkt.len() <= V2_HANDSHAKE_FRAG_HDR || pkt.len() > MAX_UDP_PACKET || pkt[0u64] != PKT_V2_HANDSHAKE_FRAG {
+        fail .BadPacket
+    }
+    let msg_type = pkt[1u64]
+    let hs_id = read_u64_le_at(pkt, 2u64)
+    let frag_idx = pkt[10u64]
+    let frag_cnt = pkt[11u64]
+    if frag_cnt == 0u8 || frag_cnt > 8u8 || frag_idx >= frag_cnt {
+        fail .BadPacket
+    }
+    let body = pkt[V2_HANDSHAKE_FRAG_HDR..pkt.len()]
+    if body.is_empty() || body.len() > 8192u64 {
+        fail .BadPacket
+    }
+    if frag_cnt == 1u8 {
+        let single = std.bytes.Bytes.with_capacity(body.len())
+        single.push_bytes(body)
+        return .Some((msg_type, hs_id, std.bytes.Bytes.into_vec(move single)))
+    }
+    // Prune stale slots (> 5s)
+    let old_slots = std.mem.take(mut r.slots)
+    let keep: Vec<HandshakeFragSlot> = []
+    for sl in move old_slots {
+        if now_us < sl.last_ts_us + 5_000_000u64 {
+            keep.push(move sl)
+        }
+    }
+    r.slots = move keep
+
+    let found_idx: Option<u64> = for i in 0u64..r.slots.len() {
+        if r.slots[i].peer_tag == peer_tag && r.slots[i].hs_id == hs_id && r.slots[i].msg_type == msg_type {
+            break .Some(i)
+        }
+    } else { .None }
+
+    let slot_i = match found_idx {
+        .Some(idx) => {
+            // R13: Conflicting frag_cnt discards the assembly fail-closed
+            if r.slots[idx].frag_cnt != frag_cnt {
+                let prev = std.mem.take(mut r.slots)
+                let k: u64 = 0u64
+                for s in move prev {
+                    if k != idx { r.slots.push(move s) }
+                    k += 1u64
+                }
+                fail .BadPacket
+            }
+            idx
+        }
+        .None => {
+            if r.slots.len() >= 16u64 {
+                let prev = std.mem.take(mut r.slots)
+                let idx_keep: u64 = 0u64
+                for s in move prev {
+                    if idx_keep > 0u64 { r.slots.push(move s) }
+                    idx_keep += 1u64
+                }
+            }
+            let empty_chunks: Vec<Vec<u8>> = []
+            for _ in 0u64..frag_cnt.to_u64() { empty_chunks.push([]) }
+            r.slots.push(HandshakeFragSlot {
+                peer_tag: peer_tag,
+                hs_id: hs_id,
+                msg_type: msg_type,
+                frag_cnt: frag_cnt,
+                got_mask: 0u8,
+                total_bytes: 0u64,
+                last_ts_us: now_us,
+                chunks: move empty_chunks,
+            })
+            r.slots.len() - 1u64
+        }
+    }
+
+    let bit: u8 = 1u8 << frag_idx
+    if (r.slots[slot_i].got_mask & bit) != 0u8 {
+        // R13: Identical duplicate is ignored; conflicting duplicate discards assembly!
+        let existing = r.slots[slot_i].chunks[frag_idx.to_u64()].view_of()
+        if existing.len() == body.len() && std.crypto.ct_eq(existing, body) {
+            return .None
+        }
+        let prev = std.mem.take(mut r.slots)
+        let k: u64 = 0u64
+        for s in move prev {
+            if k != slot_i { r.slots.push(move s) }
+            k += 1u64
+        }
+        fail .BadPacket
+    }
+
+    if r.slots[slot_i].total_bytes + body.len() > 8192u64 {
+        let prev = std.mem.take(mut r.slots)
+        let k: u64 = 0u64
+        for s in move prev {
+            if k != slot_i { r.slots.push(move s) }
+            k += 1u64
+        }
+        fail .PacketTooLarge
+    }
+
+    let cp = std.bytes.Bytes.with_capacity(body.len())
+    cp.push_bytes(body)
+    r.slots[slot_i].chunks[frag_idx.to_u64()] = std.bytes.Bytes.into_vec(move cp)
+    r.slots[slot_i].got_mask = r.slots[slot_i].got_mask | bit
+    r.slots[slot_i].total_bytes += body.len()
+    r.slots[slot_i].last_ts_us = now_us
+
+    let full_mask: u8 = if frag_cnt == 8u8 { 0xFFu8 } else { (1u8 << frag_cnt) - 1u8 }
+    if r.slots[slot_i].got_mask == full_mask {
+        let merged = std.bytes.Bytes.with_capacity(r.slots[slot_i].total_bytes)
+        for ci in 0u64..r.slots[slot_i].chunks.len() {
+            merged.push_bytes(r.slots[slot_i].chunks[ci].view_of())
+        }
+        let prev2 = std.mem.take(mut r.slots)
+        let k2: u64 = 0u64
+        for s in move prev2 {
+            if k2 != slot_i { r.slots.push(move s) }
+            k2 += 1u64
+        }
+        return .Some((msg_type, hs_id, std.bytes.Bytes.into_vec(move merged)))
+    }
+    .None
+}
+
+// ============================================================================
+// 4. MOTE/2 Hybrid Post-Quantum Session Keys with Forward-Secret Rekey Epochs
+// ============================================================================
+
+pub linear struct SessionKeysV2 {
+    pub cid: u64,
+    pub epoch: u32,
+    priv c2s_key: std.crypto.Secret<[u8; 32]>,
+    priv s2c_key: std.crypto.Secret<[u8; 32]>,
+    priv rekey_chain: std.crypto.Secret<[u8; 32]>,
+    priv prev_rx_key: std.crypto.Secret<[u8; 32]>,
+    pub has_prev_rx: bool,
+    pub tx_pkt_num: u64,
+    pub epoch_start_us: u64,
+    pub rx_window: ReplayWindow,
+    pub prev_rx_window: ReplayWindow,
+}
+
+pub fn SessionKeysV2.wipe(move k: SessionKeysV2) {
+    let SessionKeysV2 { c2s_key, s2c_key, rekey_chain, prev_rx_key, .. } = move k
+    std.crypto.Secret.wipe(move c2s_key)
+    std.crypto.Secret.wipe(move s2c_key)
+    std.crypto.Secret.wipe(move rekey_chain)
+    std.crypto.Secret.wipe(move prev_rx_key)
+}
+
+priv fn derive_epoch_material(
+    chain_key: [u8; 32],
+    cid: u64,
+    epoch: u32,
+) -> ([u8; 32], [u8; 32], [u8; 32]) fails { Mote2CryptoError } {
+    let info_c2s = std.bytes.Bytes.with_capacity(24u64)
+    info_c2s.push_str("MOTE2-C2S")
+    info_c2s.push_u64_le(cid)
+    info_c2s.push_u32_le(epoch)
+    let c2s_v = std.crypto.hkdf_sha256_expand(chain_key[0u64..32u64], info_c2s.view_of(), 32u64) catch { _ => fail .KeyDerivationFailed }
+
+    let info_s2c = std.bytes.Bytes.with_capacity(24u64)
+    info_s2c.push_str("MOTE2-S2C")
+    info_s2c.push_u64_le(cid)
+    info_s2c.push_u32_le(epoch)
+    let s2c_v = std.crypto.hkdf_sha256_expand(chain_key[0u64..32u64], info_s2c.view_of(), 32u64) catch { _ => fail .KeyDerivationFailed }
+
+    let info_rk = std.bytes.Bytes.with_capacity(24u64)
+    info_rk.push_str("MOTE2-REKEY")
+    info_rk.push_u64_le(cid)
+    info_rk.push_u32_le(epoch)
+    let rk_v = std.crypto.hkdf_sha256_expand(chain_key[0u64..32u64], info_rk.view_of(), 32u64) catch { _ => fail .KeyDerivationFailed }
+
+    (copy_32(c2s_v.view_of(), 0u64), copy_32(s2c_v.view_of(), 0u64), copy_32(rk_v.view_of(), 0u64))
+}
+
+/// Hybrid PQ + Classical key derivation:
+/// `ikm = x25519_ss(32) || mlkem768_ss(32)`, `th = SHA256("MOTE2-TH" || ch || sh)`.
+pub fn derive_v2_session_keys(
+    x25519_ss: [u8; 32],
+    mlkem_ss: [u8; 32],
+    ch_bytes: [u8],
+    sh_bytes: [u8],
+    cid: u64,
+    now_us: u64,
+) -> (SessionKeysV2, [u8; 32]) fails { Mote2CryptoError } {
+    let th_in = std.bytes.Bytes.with_capacity(8u64 + ch_bytes.len() + sh_bytes.len())
+    th_in.push_str("MOTE2-TH")
+    th_in.push_bytes(ch_bytes)
+    th_in.push_bytes(sh_bytes)
+    let th = std.crypto.sha256(th_in.view_of())
+
+    let ikm = [0u8; 64]
+    for i in 0u64..32u64 {
+        ikm[i] = x25519_ss[i]
+        ikm[32u64 + i] = mlkem_ss[i]
+    }
+    let master = std.crypto.hkdf_sha256_extract(th[0u64..32u64], ikm[0u64..64u64])
+    // Wipe temporary ikm
+    for i in 0u64..64u64 { ikm[i] = 0u8 }
+
+    let (c2s, s2c, rk) = derive_epoch_material(master, cid, 0u32)?
+
+    let cm_in = std.bytes.Bytes.with_capacity(45u64)
+    cm_in.push_str("MOTE2-CONFIRM")
+    cm_in.push_bytes(th[0u64..32u64])
+    let confirm_mac = std.crypto.hmac_sha256(master[0u64..32u64], cm_in.view_of())
+    for i in 0u64..32u64 { master[i] = 0u8 }
+
+    let keys = SessionKeysV2 {
+        cid: cid,
+        epoch: 0u32,
+        c2s_key: std.crypto.Secret.new(move c2s),
+        s2c_key: std.crypto.Secret.new(move s2c),
+        rekey_chain: std.crypto.Secret.new(move rk),
+        prev_rx_key: std.crypto.Secret.new([0u8; 32]),
+        has_prev_rx: false,
+        tx_pkt_num: 0u64,
+        epoch_start_us: now_us,
+        rx_window: ReplayWindow.new(),
+        prev_rx_window: ReplayWindow.new(),
+    }
+    (move keys, confirm_mac)
+}
+
+/// Ratchets session keys strictly forward to `epoch + 1` (forward-secret rekeying).
+/// Keeps previous RX key briefly for in-flight packets, then wipes it via `retire_prev_epoch()`.
+pub fn SessionKeysV2.rekey_advance(mut k: SessionKeysV2, is_server: bool, now_us: u64) fails { Mote2CryptoError } {
+    if k.epoch == 0xFFFF_FFFFu32 {
+        fail .NonceExhausted
+    }
+    let next_epoch = k.epoch + 1u32
+    let old_rx = if is_server { secret_to_arr32(k.c2s_key) } else { secret_to_arr32(k.s2c_key) }
+    let chain_cur = secret_to_arr32(k.rekey_chain)
+    let (new_c2s, new_s2c, new_rk) = derive_epoch_material(chain_cur, k.cid, next_epoch)?
+    let w_chain = std.crypto.Secret.new(move chain_cur)
+    std.crypto.Secret.wipe(move w_chain)
+
+    let old_c2s = std.mem.replace(mut k.c2s_key, std.crypto.Secret.new(move new_c2s))
+    std.crypto.Secret.wipe(move old_c2s)
+    let old_s2c = std.mem.replace(mut k.s2c_key, std.crypto.Secret.new(move new_s2c))
+    std.crypto.Secret.wipe(move old_s2c)
+    let old_rk = std.mem.replace(mut k.rekey_chain, std.crypto.Secret.new(move new_rk))
+    std.crypto.Secret.wipe(move old_rk)
+    let old_prev = std.mem.replace(mut k.prev_rx_key, std.crypto.Secret.new(move old_rx))
+    std.crypto.Secret.wipe(move old_prev)
+
+    k.prev_rx_window = k.rx_window
+    k.rx_window = ReplayWindow.new()
+    k.has_prev_rx = true
+    k.epoch = next_epoch
+    k.tx_pkt_num = 0u64
+    k.epoch_start_us = now_us
+}
+
+pub fn SessionKeysV2.retire_prev_epoch(mut k: SessionKeysV2) {
+    if k.has_prev_rx {
+        let old_prev = std.mem.replace(mut k.prev_rx_key, std.crypto.Secret.new([0u8; 32]))
+        std.crypto.Secret.wipe(move old_prev)
+        k.prev_rx_window = ReplayWindow.new()
+        k.has_prev_rx = false
+    }
+}
+
+pub fn SessionKeysV2.needs_rekey(k: SessionKeysV2, now_us: u64) -> bool {
+    k.tx_pkt_num >= V2_REKEY_PKT_THRESHOLD || now_us >= k.epoch_start_us + V2_REKEY_TIME_US
+}
+
+priv fn make_v2_nonce(is_server: bool, epoch: u32, pkt_num: u64) -> [u8; 12] {
+    let n = [0u8; 12]
+    let e = u32_le_bytes(epoch)
+    n[0u64] = (if is_server { 0x80u8 } else { 0x00u8 }) ^ e[0u64]
+    n[1u64] = e[1u64]
+    n[2u64] = e[2u64]
+    n[3u64] = e[3u64]
+    for i in 0u64..8u64 {
+        n[4u64 + i] = ((pkt_num >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    n
+}
+
+@derive(Copy, Eq, Show)
+pub struct SealV2Flags {
+    pub is_server: bool,
+    pub compressed: bool,
+}
+
+/// R14: Shared send policy that checks packet/time rekey thresholds before sealing
+/// (allowing at most one unacknowledged epoch advance at a time).
+pub fn SessionKeysV2.seal_packet_policy(
+    mut k: SessionKeysV2,
+    sf: SealV2Flags,
+    payload: [u8],
+    now_us: u64,
+) -> (u32, u64, Vec<u8>) fails { Mote2CryptoError } {
+    if k.needs_rekey(now_us) && !k.has_prev_rx && k.epoch < 0xFFFF_FFFFu32 {
+        k.rekey_advance(sf.is_server, now_us)?
+    }
+    k.seal_packet(sf, payload)?
+}
+
+pub fn SessionKeysV2.seal_packet(
+    mut k: SessionKeysV2,
+    sf: SealV2Flags,
+    payload: [u8],
+) -> (u32, u64, Vec<u8>) fails { Mote2CryptoError } {
+    let is_server = sf.is_server
+    let compressed = sf.compressed
+    if payload.len() > V2_MAX_WIRE_PAYLOAD {
+        fail .PacketTooLarge
+    }
+    if k.tx_pkt_num == std.u64.MAX {
+        fail .NonceExhausted
+    }
+    k.tx_pkt_num += 1u64
+    let pkt_num = k.tx_pkt_num
+    let epoch = k.epoch
+
+    let flags: u8 = (if is_server { FLAG_DIR_S2C } else { 0u8 })
+        | (if compressed { FLAG_COMPRESSED } else { 0u8 })
+
+    let hdr = std.bytes.Bytes.with_capacity(V2_DATA_HEADER_LEN)
+    hdr.push_byte(PKT_V2_DATA)
+    hdr.push_byte(flags)
+    hdr.push_u64_le(k.cid)
+    hdr.push_u32_le(epoch)
+    hdr.push_u64_le(pkt_num)
+
+    let nonce = make_v2_nonce(is_server, epoch, pkt_num)
+    let out = std.bytes.Bytes.with_capacity(V2_DATA_HEADER_LEN + payload.len() + AEAD_TAG_LEN)
+    out.push_bytes(hdr.view_of())
+
+    let key_arr = if is_server { secret_to_arr32(k.s2c_key) } else { secret_to_arr32(k.c2s_key) }
+    let seal_ok: bool = try {
+        std.crypto.chacha20_poly1305_seal(key_arr, nonce, hdr.view_of(), payload, mut out)?
+        true
+    } catch {
+        std.crypto.AeadSealError.InputTooLong => false
+    }
+    let w_key = std.crypto.Secret.new(move key_arr)
+    std.crypto.Secret.wipe(move w_key)
+    if !seal_ok {
+        fail .AuthFailed
+    }
+    (epoch, pkt_num, std.bytes.Bytes.into_vec(move out))
+}
+
+pub struct OpenedV2Packet {
+    pub epoch: u32,
+    pub pkt_num: u64,
+    pub compressed: bool,
+    pub payload: Vec<u8>,
+}
+
+/// Opens a MOTE/2 encrypted packet, automatically ratcheting forward by 1 epoch if the peer
+/// initiated rekeying, rejecting older epochs (rollback) or jumps > +1.
+pub fn SessionKeysV2.open_packet(
+    mut k: SessionKeysV2,
+    is_server: bool,
+    pkt: [u8],
+    now_us: u64,
+) -> OpenedV2Packet fails { Mote2CryptoError } {
+    if pkt.len() < V2_DATA_HEADER_LEN + AEAD_TAG_LEN || pkt.len() > MAX_UDP_PACKET {
+        fail .BadPacket
+    }
+    if pkt[0u64] != PKT_V2_DATA {
+        fail .BadPacket
+    }
+    let flags = pkt[1u64]
+    if (flags & (0xFFu8 ^ ALLOWED_DATA_FLAGS)) != 0u8 {
+        fail .BadPacket
+    }
+    let from_server = (flags & FLAG_DIR_S2C) != 0u8
+    if is_server && from_server { fail .DirectionMismatch }
+    if !is_server && !from_server { fail .DirectionMismatch }
+
+    let cid = read_u64_le_at(pkt, 2u64)
+    if cid != k.cid { fail .CidMismatch }
+
+    let pkt_epoch = v2_read_u32_le(pkt, 10u64)
+    let pkt_num = read_u64_le_at(pkt, 14u64)
+    let aad = pkt[0u64..V2_DATA_HEADER_LEN]
+    let sealed = pkt[V2_DATA_HEADER_LEN..pkt.len()]
+    let nonce = make_v2_nonce(from_server, pkt_epoch, pkt_num)
+    let plain = std.bytes.Bytes.with_capacity(sealed.len())
+
+    // Case A: current epoch
+    if pkt_epoch == k.epoch {
+        if !k.rx_window.would_accept(pkt_num) { fail .ReplayDetected }
+        let key_arr = if is_server { secret_to_arr32(k.c2s_key) } else { secret_to_arr32(k.s2c_key) }
+        let ok: bool = try {
+            std.crypto.chacha20_poly1305_open(key_arr, nonce, aad, sealed, mut plain)?
+            true
+        } catch {
+            std.crypto.AeadOpenError.BadTag => false
+            std.crypto.AeadOpenError.InputTooLong => false
+        }
+        let w_key = std.crypto.Secret.new(move key_arr)
+        std.crypto.Secret.wipe(move w_key)
+        if !ok { fail .AuthFailed }
+        k.rx_window.accept(pkt_num) catch { _ => fail .ReplayDetected }
+        // R6: Unified retirement rule — any authenticated packet >= 2 retires previous epoch key!
+        if k.rx_window.max_seen >= 2u64 { k.retire_prev_epoch() }
+        return OpenedV2Packet {
+            epoch: pkt_epoch,
+            pkt_num: pkt_num,
+            compressed: (flags & FLAG_COMPRESSED) != 0u8,
+            payload: std.bytes.Bytes.into_vec(move plain),
+        }
+    }
+
+    // Case B: previous epoch still in grace window
+    if k.has_prev_rx && k.epoch > 0u32 && pkt_epoch == k.epoch - 1u32 {
+        if !k.prev_rx_window.would_accept(pkt_num) { fail .ReplayDetected }
+        let prev_arr = secret_to_arr32(k.prev_rx_key)
+        let ok: bool = try {
+            std.crypto.chacha20_poly1305_open(prev_arr, nonce, aad, sealed, mut plain)?
+            true
+        } catch {
+            std.crypto.AeadOpenError.BadTag => false
+            std.crypto.AeadOpenError.InputTooLong => false
+        }
+        let w_prev = std.crypto.Secret.new(move prev_arr)
+        std.crypto.Secret.wipe(move w_prev)
+        if !ok { fail .AuthFailed }
+        k.prev_rx_window.accept(pkt_num) catch { _ => fail .ReplayDetected }
+        return OpenedV2Packet {
+            epoch: pkt_epoch,
+            pkt_num: pkt_num,
+            compressed: (flags & FLAG_COMPRESSED) != 0u8,
+            payload: std.bytes.Bytes.into_vec(move plain),
+        }
+    }
+
+    // Case C: peer stepped forward to `epoch + 1` (R14: guard u32 overflow; R11: wipe unused candidates)
+    if k.epoch < 0xFFFF_FFFFu32 && pkt_epoch == k.epoch + 1u32 {
+        if pkt_num == 0u64 { fail .ReplayDetected }
+        let chain_cur = secret_to_arr32(k.rekey_chain)
+        let (cand_c2s, cand_s2c, cand_rk) = derive_epoch_material(chain_cur, k.cid, pkt_epoch)?
+        let w_ch = std.crypto.Secret.new(move chain_cur)
+        std.crypto.Secret.wipe(move w_ch)
+        let w_crk = std.crypto.Secret.new(move cand_rk)
+        std.crypto.Secret.wipe(move w_crk)
+        let cand_rx = if is_server { cand_c2s } else { cand_s2c }
+        let cand_other = if is_server { cand_s2c } else { cand_c2s }
+        let w_other = std.crypto.Secret.new(move cand_other)
+        std.crypto.Secret.wipe(move w_other)
+        let ok: bool = try {
+            std.crypto.chacha20_poly1305_open(cand_rx, nonce, aad, sealed, mut plain)?
+            true
+        } catch {
+            std.crypto.AeadOpenError.BadTag => false
+            std.crypto.AeadOpenError.InputTooLong => false
+        }
+        let w_cand = std.crypto.Secret.new(move cand_rx)
+        std.crypto.Secret.wipe(move w_cand)
+        if !ok { fail .AuthFailed }
+        // Authenticated! Commit epoch advance now and apply the SAME R6 retirement rule!
+        k.rekey_advance(is_server, now_us)?
+        k.rx_window.accept(pkt_num) catch { _ => fail .ReplayDetected }
+        if k.rx_window.max_seen >= 2u64 { k.retire_prev_epoch() }
+        return OpenedV2Packet {
+            epoch: pkt_epoch,
+            pkt_num: pkt_num,
+            compressed: (flags & FLAG_COMPRESSED) != 0u8,
+            payload: std.bytes.Bytes.into_vec(move plain),
+        }
+    }
+
+    if pkt_epoch < k.epoch {
+        fail .EpochRollback
+    }
+    fail .EpochTooFarAhead
+}
+
+// ============================================================================
+// 5. Hybrid Post-Quantum 3-Message Handshake (`ClientHello2 -> ServerHello2 -> ClientConfirm2`)
+// ============================================================================
+
+pub struct ClientHello2 {
+    pub client_pub: [u8; 32],
+    pub expected_server_pub: [u8; 32],
+    pub client_x25519_pub: [u8; 32],
+    pub mlkem_ek: Vec<u8>,
+    pub client_nonce: [u8; 16],
+    pub cookie: [u8; 16],
+    pub requested_caps: u32,
+    pub session_name: str,
+    pub cert_bytes: Vec<u8>,
+    pub signature: [u8; 64],
+}
+
+/// R5 + R15: Binds `expected_server_pub` into ClientHello2 and validates lengths before encoding.
+priv fn build_ch2_unsigned(
+    client_pub: [u8; 32],
+    expected_server_pub: [u8; 32],
+    client_x25519_pub: [u8; 32],
+    mlkem_ek: [u8],
+    client_nonce: [u8; 16],
+    cookie: [u8; 16],
+    requested_caps: u32,
+    session_name: str,
+    cert_bytes: [u8],
+) -> Vec<u8> fails { Mote2CryptoError } {
+    let sn = std.bytes.of_str(session_name)
+    if sn.len() > 64u64 || cert_bytes.len() > 2048u64 || mlkem_ek.len() != MLKEM768_EK_LEN {
+        fail .PacketTooLarge
+    }
+    let b = std.bytes.Bytes.with_capacity(1340u64 + sn.len() + cert_bytes.len())
+    b.push_byte(PROTO_V2)
+    b.push_byte(CIPHER_SUITE_MLKEM768_X25519_ED25519)
+    b.push_bytes(client_pub[0u64..32u64])
+    b.push_bytes(expected_server_pub[0u64..32u64])
+    b.push_bytes(client_x25519_pub[0u64..32u64])
+    b.push_bytes(mlkem_ek)
+    b.push_bytes(client_nonce[0u64..16u64])
+    b.push_bytes(cookie[0u64..16u64])
+    b.push_u32_le(requested_caps)
+    b.push_byte(sn.len().to_u8())
+    b.push_bytes(sn.view_of())
+    b.push_u16_le(cert_bytes.len().to_u16())
+    b.push_bytes(cert_bytes)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_client_hello2_signed(
+    client_pub: [u8; 32],
+    expected_server_pub: [u8; 32],
+    client_x25519_pub: [u8; 32],
+    mlkem_ek: [u8],
+    client_nonce: [u8; 16],
+    cookie: [u8; 16],
+    requested_caps: u32,
+    session_name: str,
+    cert_bytes: [u8],
+    sig: [u8; 64],
+) -> Vec<u8> fails { Mote2CryptoError } {
+    let body = build_ch2_unsigned(
+        client_pub, expected_server_pub, client_x25519_pub, mlkem_ek, client_nonce, cookie,
+        requested_caps, session_name, cert_bytes,
+    )?
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+    out.push_bytes(body.view_of())
+    out.push_bytes(sig[0u64..64u64])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn client_hello2_signing_input(unsigned_body: [u8]) -> Vec<u8> {
+    let m = std.bytes.Bytes.with_capacity(8u64 + unsigned_body.len())
+    m.push_str("MOTE2-CH")
+    m.push_bytes(unsigned_body)
+    std.bytes.Bytes.into_vec(move m)
+}
+
+pub fn decode_and_verify_client_hello2(raw: [u8]) -> ClientHello2 fails { Mote2CryptoError } {
+    let min_len: u64 = 2u64 + 32u64 + 32u64 + 32u64 + MLKEM768_EK_LEN + 16u64 + 16u64 + 4u64 + 1u64 + 2u64 + 64u64
+    if raw.len() < min_len || raw.len() > 8192u64 { fail .BadPacket }
+    if raw[0u64] != PROTO_V2 || raw[1u64] != CIPHER_SUITE_MLKEM768_X25519_ED25519 {
+        fail .BadPacket
+    }
+    let client_pub = copy_32(raw, 2u64)
+    let expected_server_pub = copy_32(raw, 34u64)
+    let client_x25519_pub = copy_32(raw, 66u64)
+    let ek_off: u64 = 98u64
+    let ek_slice = raw[ek_off..(ek_off + MLKEM768_EK_LEN)]
+    if !mlkem768_validate_ek(ek_slice) {
+        fail .InvalidMlKemKey
+    }
+    let off = ek_off + MLKEM768_EK_LEN // 1282
+    let client_nonce = copy_16(raw, off)
+    let cookie = copy_16(raw, off + 16u64)
+    let requested_caps = v2_read_u32_le(raw, off + 32u64)
+    let sn_len = raw[off + 36u64].to_u64()
+    if sn_len > 64u64 || off + 37u64 + sn_len + 2u64 + 64u64 > raw.len() {
+        fail .BadPacket
+    }
+    let session_name = std.text.from_utf8_slice(raw[(off + 37u64)..(off + 37u64 + sn_len)]) catch { _ => fail .BadPacket }
+    let c_off = off + 37u64 + sn_len
+    let cert_len = raw[c_off].to_u64() | (raw[c_off + 1u64].to_u64() << 8u64)
+    if cert_len > 2048u64 || c_off + 2u64 + cert_len + 64u64 != raw.len() {
+        fail .BadPacket
+    }
+    let unsigned_end = c_off + 2u64 + cert_len
+    let sig = copy_64(raw, unsigned_end)
+    let sign_in = client_hello2_signing_input(raw[0u64..unsigned_end])
+    if !(std.crypto.ed25519_verify_bytes(client_pub, sign_in.view_of(), sig) is .Valid) {
+        fail .InvalidSignature
+    }
+    let ek_v = std.bytes.Bytes.with_capacity(MLKEM768_EK_LEN)
+    ek_v.push_bytes(ek_slice)
+    let cert_v = std.bytes.Bytes.with_capacity(cert_len)
+    if cert_len > 0u64 {
+        cert_v.push_bytes(raw[(c_off + 2u64)..unsigned_end])
+    }
+    ClientHello2 {
+        client_pub: client_pub,
+        expected_server_pub: expected_server_pub,
+        client_x25519_pub: client_x25519_pub,
+        mlkem_ek: std.bytes.Bytes.into_vec(move ek_v),
+        client_nonce: client_nonce,
+        cookie: cookie,
+        requested_caps: requested_caps,
+        session_name: session_name,
+        cert_bytes: std.bytes.Bytes.into_vec(move cert_v),
+        signature: sig,
+    }
+}
+
+pub struct ServerHello2 {
+    pub cid: u64,
+    pub server_pub: [u8; 32],
+    pub server_x25519_pub: [u8; 32],
+    pub mlkem_ct: Vec<u8>,
+    pub server_nonce: [u8; 16],
+    pub granted_caps: u32,
+    pub signature: [u8; 64],
+}
+
+pub fn encode_server_hello2(
+    server_id: IdentityKey,
+    ch_bytes: [u8],
+    cid: u64,
+    server_x25519_pub: [u8; 32],
+    mlkem_ct: [u8],
+    server_nonce: [u8; 16],
+    granted_caps: u32,
+) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(1200u64)
+    body.push_byte(PROTO_V2)
+    body.push_byte(CIPHER_SUITE_MLKEM768_X25519_ED25519)
+    body.push_u64_le(cid)
+    body.push_bytes(server_id.public[0u64..32u64])
+    body.push_bytes(server_x25519_pub[0u64..32u64])
+    body.push_bytes(mlkem_ct)
+    body.push_bytes(server_nonce[0u64..16u64])
+    body.push_u32_le(granted_caps)
+
+    let ch_hash = std.crypto.sha256(ch_bytes)
+    let sign_in = std.bytes.Bytes.with_capacity(40u64 + body.len())
+    sign_in.push_str("MOTE2-SH")
+    sign_in.push_bytes(ch_hash[0u64..32u64])
+    sign_in.push_bytes(body.view_of())
+    let sig = server_id.sign(sign_in.view_of())
+    body.push_bytes(sig[0u64..64u64])
+    std.bytes.Bytes.into_vec(move body)
+}
+
+pub fn decode_and_verify_server_hello2(
+    raw: [u8],
+    ch_bytes: [u8],
+    expected_server_pub: [u8; 32],
+) -> ServerHello2 fails { Mote2CryptoError } {
+    let exact_len: u64 = 2u64 + 8u64 + 32u64 + 32u64 + MLKEM768_CT_LEN + 16u64 + 4u64 + 64u64
+    if raw.len() != exact_len { fail .BadPacket }
+    if raw[0u64] != PROTO_V2 || raw[1u64] != CIPHER_SUITE_MLKEM768_X25519_ED25519 {
+        fail .BadPacket
+    }
+    let cid = read_u64_le_at(raw, 2u64)
+    let server_pub = copy_32(raw, 10u64)
+    if !ct_eq_32(server_pub, expected_server_pub) {
+        fail .ServerIdentityMismatch
+    }
+    let server_x25519_pub = copy_32(raw, 42u64)
+    let ct_slice = raw[74u64..(74u64 + MLKEM768_CT_LEN)]
+    let off = 74u64 + MLKEM768_CT_LEN // 1162
+    let server_nonce = copy_16(raw, off)
+    let granted_caps = v2_read_u32_le(raw, off + 16u64)
+    let unsigned_end = off + 20u64
+    let sig = copy_64(raw, unsigned_end)
+
+    let ch_hash = std.crypto.sha256(ch_bytes)
+    let sign_in = std.bytes.Bytes.with_capacity(40u64 + unsigned_end)
+    sign_in.push_str("MOTE2-SH")
+    sign_in.push_bytes(ch_hash[0u64..32u64])
+    sign_in.push_bytes(raw[0u64..unsigned_end])
+    if !(std.crypto.ed25519_verify_bytes(server_pub, sign_in.view_of(), sig) is .Valid) {
+        fail .InvalidSignature
+    }
+    let ct_v = std.bytes.Bytes.with_capacity(MLKEM768_CT_LEN)
+    ct_v.push_bytes(ct_slice)
+    ServerHello2 {
+        cid: cid,
+        server_pub: server_pub,
+        server_x25519_pub: server_x25519_pub,
+        mlkem_ct: std.bytes.Bytes.into_vec(move ct_v),
+        server_nonce: server_nonce,
+        granted_caps: granted_caps,
+        signature: sig,
+    }
+}
+
+pub fn encode_client_confirm2(cid: u64, confirm_mac: [u8; 32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(42u64)
+    b.push_byte(PROTO_V2)
+    b.push_byte(HS2_MSG_CLIENT_CONFIRM)
+    b.push_u64_le(cid)
+    b.push_bytes(confirm_mac[0u64..32u64])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_client_confirm2(raw: [u8]) -> (u64, [u8; 32]) fails { Mote2CryptoError } {
+    if raw.len() != 42u64 || raw[0u64] != PROTO_V2 || raw[1u64] != HS2_MSG_CLIENT_CONFIRM {
+        fail .BadPacket
+    }
+    (read_u64_le_at(raw, 2u64), copy_32(raw, 10u64))
+}
+
+/// Stateful client-side MOTE/2 PQ hybrid handshake driver.
+pub linear struct ClientHandshakeV2 {
+    priv x25519_priv: std.crypto.Secret<[u8; 32]>,
+    priv mlkem_dk: Vec<u8>,
+    pub expected_server_pub: [u8; 32],
+    pub ch_bytes: Vec<u8>,
+    pub hs_id: u64,
+    pub client_nonce: [u8; 16],
+}
+
+pub fn ClientHandshakeV2.wipe(move h: ClientHandshakeV2) {
+    let ClientHandshakeV2 { x25519_priv, mlkem_dk, .. } = move h
+    std.crypto.Secret.wipe(move x25519_priv)
+    std.Vec.zeroize(mut mlkem_dk)
+}
+
+pub fn ClientHandshakeV2.start(
+    client_id: IdentityKey,
+    expected_server_pub: [u8; 32],
+    move x25519_seed: [u8; 32],
+    mlkem_d: [u8; 32],
+    mlkem_z: [u8; 32],
+    client_nonce: [u8; 16],
+    cookie: [u8; 16],
+    requested_caps: u32,
+    session_name: str,
+    cert_bytes: [u8],
+) -> (ClientHandshakeV2, Vec<Vec<u8>>) fails { Mote2CryptoError } {
+    let x_pub = std.crypto.x25519_public(x25519_seed)
+    let x_sec = std.crypto.Secret.new(move x25519_seed)
+    let kem = mlkem768_keygen_internal(mlkem_d, mlkem_z)
+    let build_r: Result<(Vec<u8>, Vec<Vec<u8>>), Mote2CryptoError> = try {
+        let unsigned = build_ch2_unsigned(
+            client_id.public,
+            expected_server_pub,
+            x_pub,
+            kem.ek.view_of(),
+            client_nonce,
+            cookie,
+            requested_caps,
+            session_name,
+            cert_bytes,
+        )?
+        let sign_in = client_hello2_signing_input(unsigned.view_of())
+        let sig = client_id.sign(sign_in.view_of())
+        let ch_b = encode_client_hello2_signed(
+            client_id.public,
+            expected_server_pub,
+            x_pub,
+            kem.ek.view_of(),
+            client_nonce,
+            cookie,
+            requested_caps,
+            session_name,
+            cert_bytes,
+            sig,
+        )?
+        let hs_id0 = read_u64_le_at(client_nonce[0u64..16u64], 0u64)
+        let fr = fragment_handshake_msg(HS2_MSG_CLIENT_HELLO, hs_id0, ch_b.view_of())?
+        .Ok((move ch_b, move fr))
+    } catch { e => .Err(e) }
+    let (ch_bytes, frags) = match build_r {
+        .Ok(pair) => move pair,
+        .Err(e) => {
+            std.crypto.Secret.wipe(move x_sec)
+            kem.wipe()
+            fail e
+        }
+    }
+    let hs_id = read_u64_le_at(client_nonce[0u64..16u64], 0u64)
+    let hs = ClientHandshakeV2 {
+        x25519_priv: move x_sec,
+        mlkem_dk: move kem.dk,
+        expected_server_pub: expected_server_pub,
+        ch_bytes: move ch_bytes,
+        hs_id: hs_id,
+        client_nonce: client_nonce,
+    }
+    (move hs, move frags)
+}
+
+/// Prepares an unsigned `ClientHello2` signing input + ephemeral keys so an external signer
+/// (e.g. `SSH_AUTH_SOCK` `ssh-agent` or hardware FIDO2 key) can sign without exposing private bytes.
+pub fn ClientHandshakeV2.prepare_external(
+    client_pub: [u8; 32],
+    expected_server_pub: [u8; 32],
+    move x25519_seed: [u8; 32],
+    mlkem_d: [u8; 32],
+    mlkem_z: [u8; 32],
+    client_nonce: [u8; 16],
+    cookie: [u8; 16],
+    requested_caps: u32,
+    session_name: str,
+    cert_bytes: [u8],
+) -> (ClientHandshakeV2, Vec<u8>) fails { Mote2CryptoError } {
+    let x_pub = std.crypto.x25519_public(x25519_seed)
+    let x_sec = std.crypto.Secret.new(move x25519_seed)
+    let kem = mlkem768_keygen_internal(mlkem_d, mlkem_z)
+    let u_r: Result<Vec<u8>, Mote2CryptoError> = try {
+        .Ok(build_ch2_unsigned(
+            client_pub,
+            expected_server_pub,
+            x_pub,
+            kem.ek.view_of(),
+            client_nonce,
+            cookie,
+            requested_caps,
+            session_name,
+            cert_bytes,
+        )?)
+    } catch { e => .Err(e) }
+    let unsigned = match u_r {
+        .Ok(v) => move v,
+        .Err(e) => {
+            std.crypto.Secret.wipe(move x_sec)
+            kem.wipe()
+            fail e
+        }
+    }
+    let sign_in = client_hello2_signing_input(unsigned.view_of())
+    let hs_id = read_u64_le_at(client_nonce[0u64..16u64], 0u64)
+    let hs = ClientHandshakeV2 {
+        x25519_priv: move x_sec,
+        mlkem_dk: move kem.dk,
+        expected_server_pub: expected_server_pub,
+        ch_bytes: move unsigned,
+        hs_id: hs_id,
+        client_nonce: client_nonce,
+    }
+    (move hs, move sign_in)
+}
+
+/// Completes external signing by attaching the Ed25519 signature and fragmenting `ClientHello2`.
+pub fn ClientHandshakeV2.attach_external_sig(
+    mut hs: ClientHandshakeV2,
+    sig: [u8; 64],
+) -> Vec<Vec<u8>> fails { Mote2CryptoError } {
+    let out = std.bytes.Bytes.with_capacity(hs.ch_bytes.len() + 64u64)
+    out.push_bytes(hs.ch_bytes.view_of())
+    out.push_bytes(sig[0u64..64u64])
+    hs.ch_bytes = std.bytes.Bytes.into_vec(move out)
+    fragment_handshake_msg(HS2_MSG_CLIENT_HELLO, hs.hs_id, hs.ch_bytes.view_of())?
+}
+
+pub fn ClientHandshakeV2.finish(
+    move hs: ClientHandshakeV2,
+    sh_bytes: [u8],
+    now_us: u64,
+) -> (SessionKeysV2, u32, Vec<Vec<u8>>) fails { Mote2CryptoError } {
+    let ClientHandshakeV2 { x25519_priv, mlkem_dk, expected_server_pub, ch_bytes, hs_id, .. } = move hs
+    defer std.crypto.Secret.wipe(move x25519_priv)
+    defer std.Vec.zeroize(mut mlkem_dk)
+    let sh = decode_and_verify_server_hello2(sh_bytes, ch_bytes.view_of(), expected_server_pub)?
+    let x_arr = secret_to_arr32(x25519_priv)
+    let x_ss = [0u8; 32]
+    let kex_ok: bool = try {
+        std.crypto.x25519_shared_into(x_arr, sh.server_x25519_pub, mut x_ss)?
+        true
+    } catch { std.crypto.X25519Error.LowOrderPoint => false }
+    let w_x = std.crypto.Secret.new(move x_arr)
+    std.crypto.Secret.wipe(move w_x)
+    if !kex_ok { fail .KeyExchangeFailed }
+    let kem_ss = mlkem768_decaps_internal(mlkem_dk.view_of(), sh.mlkem_ct.view_of()) catch { _ => fail .KeyExchangeFailed }
+
+    let (keys, confirm_mac) = derive_v2_session_keys(
+        x_ss, kem_ss, ch_bytes.view_of(), sh_bytes, sh.cid, now_us,
+    )?
+    let w_xss = std.crypto.Secret.new(move x_ss)
+    std.crypto.Secret.wipe(move w_xss)
+    let w_kss = std.crypto.Secret.new(move kem_ss)
+    std.crypto.Secret.wipe(move w_kss)
+    let cc = encode_client_confirm2(sh.cid, confirm_mac)
+    let frags_r: Result<Vec<Vec<u8>>, Mote2CryptoError> = try {
+        .Ok(fragment_handshake_msg(HS2_MSG_CLIENT_CONFIRM, hs_id, cc.view_of())?)
+    } catch { e => .Err(e) }
+    let frags = match frags_r {
+        .Ok(v) => move v,
+        .Err(e) => {
+            SessionKeysV2.wipe(move keys)
+            fail e
+        }
+    }
+    (move keys, sh.granted_caps, move frags)
+}
+
+// ============================================================================
+// 6. Tamper-Evident Hash-Chained Signed Audit Log (`AuditLog`)
+// ============================================================================
+
+pub struct AuditEntry {
+    pub seq: u64,
+    pub ts_us: u64,
+    pub cid: u64,
+    pub actor: str,      // "human", "agent", "system"
+    pub event_kind: str, // "auth", "exec", "cap_denied", "handoff", "close"
+    pub detail: str,
+    pub prev_hash: [u8; 32],
+    pub entry_hash: [u8; 32],
+    pub sig: [u8; 64],
+}
+
+pub struct AuditLog {
+    pub entries: Vec<AuditEntry>,
+    pub head_hash: [u8; 32],
+}
+
+pub fn AuditLog.new() -> AuditLog {
+    AuditLog { entries: [], head_hash: [0u8; 32] }
+}
+
+priv fn compute_audit_hash(
+    prev_hash: [u8; 32],
+    seq: u64,
+    ts_us: u64,
+    cid: u64,
+    actor: str,
+    event_kind: str,
+    detail: str,
+) -> [u8; 32] {
+    let b = std.bytes.Bytes.with_capacity(128u64 + detail.len())
+    b.push_str("MOTE2-AUDIT")
+    b.push_bytes(prev_hash[0u64..32u64])
+    b.push_u64_le(seq)
+    b.push_u64_le(ts_us)
+    b.push_u64_le(cid)
+    b.push_u16_le(actor.len().to_u16())
+    b.push_str(actor)
+    b.push_u16_le(event_kind.len().to_u16())
+    b.push_str(event_kind)
+    b.push_u16_le(detail.len().to_u16())
+    b.push_str(detail)
+    std.crypto.sha256(b.view_of())
+}
+
+pub fn AuditLog.append(
+    mut log: AuditLog,
+    server_id: IdentityKey,
+    ts_us: u64,
+    cid: u64,
+    actor: str,
+    event_kind: str,
+    detail: str,
+) {
+    let seq = log.entries.len() + 1u64
+    let prev = log.head_hash
+    let h = compute_audit_hash(prev, seq, ts_us, cid, actor, event_kind, detail)
+    let sig = server_id.sign(h[0u64..32u64])
+    log.head_hash = h
+    log.entries.push(AuditEntry {
+        seq: seq,
+        ts_us: ts_us,
+        cid: cid,
+        actor: actor.clone(),
+        event_kind: event_kind.clone(),
+        detail: detail.clone(),
+        prev_hash: prev,
+        entry_hash: h,
+        sig: sig,
+    })
+}
+
+/// Offline verifier: checks every hash link AND Ed25519 signature from genesis to head.
+pub fn AuditLog.verify(log: AuditLog, server_pub: [u8; 32]) -> bool {
+    let expected_prev = [0u8; 32]
+    for i in 0u64..log.entries.len() {
+        let e = log.entries[i]
+        if e.seq != i + 1u64 { return false }
+        if !ct_eq_32(e.prev_hash, expected_prev) { return false }
+        let h = compute_audit_hash(e.prev_hash, e.seq, e.ts_us, e.cid, e.actor, e.event_kind, e.detail)
+        if !ct_eq_32(h, e.entry_hash) { return false }
+        if !(std.crypto.ed25519_verify_bytes(server_pub, h[0u64..32u64], e.sig) is .Valid) { return false }
+        expected_prev = h
+    }
+    ct_eq_32(expected_prev, log.head_hash)
+}

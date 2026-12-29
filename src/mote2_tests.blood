@@ -1,0 +1,441 @@
+// Comprehensive E4 test suite for MOTE/2 (including permanent regressions for Astra XHigh R1-R22):
+// - FIPS 203 ML-KEM-768 correctness, implicit rejection, invalid EK rejection
+// - MOTE/2 PQ hybrid handshake (MTU <= 1,200B), R5 server-identity binding, stateless cookie,
+//   R3 provisional TTL + UTC cert expiry, R12 cached UDP retry, R13 reassembly bounds/isolation
+// - R6 out-of-order (2,1) epoch retirement + R14 auto-rekey policy + R4 exhaustive frame/channel policy
+// - R1 token-boundary restricted exec (rejects shell metachars & prefix-extension), R15 cert bounds
+// - R10/R16/R17/R18/R19/R22 OpenSSH strict Base64, PROTOCOL.key, authorized_keys, ssh_config, known_hosts (@revoked, |1| hashed, [host]:port), strict targets
+namespace next_ssh
+
+test "MOTE/2: FIPS 203 ML-KEM-768 roundtrip, implicit rejection, and invalid EK rejection" {
+    let ok: bool = try {
+        let d = [0x11u8; 32]
+        let z = [0x22u8; 32]
+        let m = [0x33u8; 32]
+        let kp = mlkem768_keygen_internal(d, z)
+        assert(kp.ek.len() == MLKEM768_EK_LEN)
+        assert(kp.dk.len() == MLKEM768_DK_LEN)
+        assert(mlkem768_validate_ek(kp.ek.view_of()))
+
+        let (ss_enc, ct) = mlkem768_encaps_internal(kp.ek.view_of(), m)?
+        assert(ct.len() == MLKEM768_CT_LEN)
+        let ss_dec = mlkem768_decaps_internal(kp.dk.view_of(), ct.view_of())?
+        assert(ct_eq_32(ss_enc, ss_dec))
+
+        let bad_ct = ct.clone()
+        bad_ct[17u64] = bad_ct[17u64] ^ 0x5Au8
+        let ss_bad = mlkem768_decaps_internal(kp.dk.view_of(), bad_ct.view_of())?
+        assert(!ct_eq_32(ss_enc, ss_bad))
+
+        let bad_ek = kp.ek.clone()
+        bad_ek[0u64] = 0xFFu8
+        bad_ek[1u64] = 0xFFu8
+        assert(!mlkem768_validate_ek(bad_ek.view_of()))
+        let rej: bool = try {
+            let _ = mlkem768_encaps_internal(bad_ek.view_of(), m)?
+            false
+        } catch {
+            MlKemError.InvalidEncapsulationKey => true
+            MlKemError.InvalidDecapsulationKey => false
+            MlKemError.InvalidCiphertext => false
+        }
+        assert(rej)
+        kp.wipe()
+        true
+    } catch { e => { dbg(e); false } }
+    assert(ok)
+}
+
+test "MOTE/2: PQ hybrid handshake, R3/R4/R5/R6/R12/R13/R14/R15, MoteCert, multiplayer & signed AuditLog" {
+    let ok: bool = try {
+        let srv_id = IdentityKey.from_seed([0x21u8; 32])
+        let ca_id = IdentityKey.from_seed([0x31u8; 32])
+        let cli_id = IdentityKey.from_seed([0x41u8; 32])
+        let agent_id = IdentityKey.from_seed([0x51u8; 32])
+        defer IdentityKey.wipe(move ca_id)
+        defer IdentityKey.wipe(move cli_id)
+        defer IdentityKey.wipe(move agent_id)
+
+        let srv_pub = srv_id.public
+        let ca_pub = ca_id.public
+        let hub = Mote2DaemonHub.new(
+            move srv_id,
+            [0x99u8; 32],
+            true,
+            [cli_id.public],
+            [ca_pub],
+        )
+        defer Mote2DaemonHub.wipe(move hub)
+
+        // R5: Different expected_server_pub MUST produce different signing inputs & be rejected by hub!
+        let (hx_a, sig_in_a) = ClientHandshakeV2.prepare_external(
+            cli_id.public, srv_pub, [0xA1u8; 32], [0xA2u8; 32], [0xA3u8; 32], [0xB1u8; 16], [0u8; 16],
+            CAP_EXEC, "prod", [],
+        )?
+        defer ClientHandshakeV2.wipe(move hx_a)
+        let (hx_b, sig_in_b) = ClientHandshakeV2.prepare_external(
+            cli_id.public, [0x77u8; 32], [0xA1u8; 32], [0xA2u8; 32], [0xA3u8; 32], [0xB1u8; 16], [0u8; 16],
+            CAP_EXEC, "prod", [],
+        )?
+        defer ClientHandshakeV2.wipe(move hx_b)
+        assert(!std.crypto.ct_eq(sig_in_a.view_of(), sig_in_b.view_of()))
+
+        // R15: Oversized cert prefix (> 256B) rejected before signing!
+        let big_pref = std.bytes.Bytes.with_capacity(260u64)
+        for _ in 0u64..257u64 { big_pref.push_byte('a') }
+        let big_pref_s = big_pref.to_str() catch { std.Malformed { .. } => "a" }
+        let cert_too_big: Result<MoteCert, Mote2CryptoError> = try {
+            .Ok(MoteCert.issue(ca_id, cli_id.public, 9u64, 100u64, 200u64, CAP_EXEC, big_pref_s)?)
+        } catch { e => .Err(e) }
+        assert(cert_too_big is .Err(Mote2CryptoError.PacketTooLarge))
+
+        // 1. First ClientHello2 without cookie gets 34B stateless CookieRetry
+        let (hs0, frags0) = ClientHandshakeV2.start(
+            cli_id, srv_pub, [0xA1u8; 32], [0xA2u8; 32], [0xA3u8; 32], [0xB1u8; 16], [0u8; 16],
+            CAP_ALL_INTERACTIVE, "prod", [],
+        )?
+        defer ClientHandshakeV2.wipe(move hs0)
+        assert(frags0.len() == 2u64)
+        for f in frags0 { assert(f.len() <= MAX_UDP_PACKET) }
+
+        let ch0_msg: Option<(u8, u64, Vec<u8>)> = .None
+        for f in frags0 {
+            let r = hub.reassembler.push(777u64, f.view_of(), 1000u64)?
+            if r is .Some(_) { ch0_msg = move r }
+        }
+        let (_, hs_id0, ch0_bytes) = match ch0_msg { .Some(t) => move t, .None => fail Mote2CryptoError.BadPacket }
+        let retry_pkts = hub.on_client_hello2(
+            ch0_bytes.view_of(), hs_id0, 777u64, [0xC1u8; 32], [0xC2u8; 32], [0xC3u8; 16], 1000u64, 500u64,
+        )?
+        assert(retry_pkts.len() == 1u64 && retry_pkts[0u64].len() == 34u64)
+        assert(hub.provisional.is_empty())
+        let (echo_nonce, cookie) = decode_cookie_retry(retry_pkts[0u64].view_of())?
+        assert(ct_eq_16(echo_nonce, [0xB1u8; 16]))
+
+        // 2. Retry with valid cookie completes hybrid handshake + R12 idempotent cached retry!
+        let (hs1, frags1) = ClientHandshakeV2.start(
+            cli_id, srv_pub, [0xA4u8; 32], [0xA5u8; 32], [0xA6u8; 32], [0xB1u8; 16], cookie,
+            CAP_ALL_INTERACTIVE, "prod", [],
+        )?
+        let sh1_res: Result<Vec<u8>, Mote2CryptoError> = try {
+            let ch1_msg: Option<(u8, u64, Vec<u8>)> = .None
+            for f in frags1 {
+                assert(f.len() <= MAX_UDP_PACKET)
+                let r = hub.reassembler.push(777u64, f.view_of(), 2000u64)?
+                if r is .Some(_) { ch1_msg = move r }
+            }
+            let (_, hs_id1, ch1_bytes) = match ch1_msg { .Some(t) => move t, .None => fail Mote2CryptoError.BadPacket }
+            let sh_frags = hub.on_client_hello2(
+                ch1_bytes.view_of(), hs_id1, 777u64, [0xC4u8; 32], [0xC5u8; 32], [0xC6u8; 16], 2000u64, 500u64,
+            )?
+            // R12: Identical UDP retransmission returns cached ServerHello2 fragments!
+            let sh_retry = hub.on_client_hello2(
+                ch1_bytes.view_of(), hs_id1, 777u64, [0xC4u8; 32], [0xC5u8; 32], [0xC6u8; 16], 2100u64, 500u64,
+            )?
+            assert(sh_retry.len() == sh_frags.len())
+            let cli_reasm = HandshakeReassembler.new()
+            let sh_msg: Option<(u8, u64, Vec<u8>)> = .None
+            for f in sh_frags {
+                assert(f.len() <= MAX_UDP_PACKET)
+                let r = cli_reasm.push(1u64, f.view_of(), 2500u64)?
+                if r is .Some(_) { sh_msg = move r }
+            }
+            let (_, _, sh_b) = match sh_msg { .Some(t) => move t, .None => fail Mote2CryptoError.BadPacket }
+            .Ok(move sh_b)
+        } catch { e => .Err(e) }
+        let sh_bytes = match sh1_res {
+            .Ok(b) => move b,
+            .Err(e) => { ClientHandshakeV2.wipe(move hs1); fail e }
+        }
+        let (cli_keys, granted_caps, cc_frags) = hs1.finish(sh_bytes.view_of(), 3000u64)?
+        defer SessionKeysV2.wipe(move cli_keys)
+        assert(granted_caps == CAP_ALL_INTERACTIVE)
+        let cc_msg = hub.reassembler.push(777u64, cc_frags[0u64].view_of(), 3500u64)?
+        let (_, _, cc_bytes) = match cc_msg { .Some(t) => move t, .None => fail Mote2CryptoError.BadPacket }
+        let cid_human = hub.on_client_confirm2(cc_bytes.view_of(), 777u64, 3500u64, 500u64)?
+
+        // R6: Receiving new-epoch packets in order 2, 1 MUST IMMEDIATELY retire epoch 0 key!
+        let exec_raw = std.bytes.Bytes.new()
+        encode_mote2_frame(Mote2Frame.ExecReq { req_id: 1u64, command: "git status" }, mut exec_raw)
+        let (_, _, p_ep0_1) = cli_keys.seal_packet(SealV2Flags { is_server: false, compressed: false }, exec_raw.view_of())?
+        let (_, _, p_ep0_late) = cli_keys.seal_packet(SealV2Flags { is_server: false, compressed: false }, exec_raw.view_of())?
+        let (rcid, rframe) = hub.on_data_packet(p_ep0_1.view_of(), 777u64, 4000u64)?
+        assert(rcid == cid_human && rframe is .ExecReq { .. })
+
+        cli_keys.rekey_advance(false, 5000u64)?
+        let (_, _, p_ep1_1) = cli_keys.seal_packet(SealV2Flags { is_server: false, compressed: false }, exec_raw.view_of())?
+        let (_, _, p_ep1_2) = cli_keys.seal_packet(SealV2Flags { is_server: false, compressed: false }, exec_raw.view_of())?
+        // Deliver packet 2 BEFORE packet 1!
+        let _ = hub.on_data_packet(p_ep1_2.view_of(), 777u64, 5100u64)?
+        assert(hub.clients[0u64].keys.epoch == 1u32)
+        assert(!hub.clients[0u64].keys.has_prev_rx) // Retired immediately on pkt 2!
+        let _ = hub.on_data_packet(p_ep1_1.view_of(), 777u64, 5150u64)?
+        let old_rej: Result<(), Mote2CryptoError> = try {
+            let _ = hub.on_data_packet(p_ep0_late.view_of(), 777u64, 5200u64)?
+            .Ok(())
+        } catch {
+            Mote2CryptoError.EpochRollback => .Err(.EpochRollback)
+            _ => .Err(.BadPacket)
+        }
+        assert(old_rej is .Err(Mote2CryptoError.EpochRollback))
+
+        // R14: Unacknowledged epoch 1 holds back a second advance until server confirms epoch 1;
+        // once server replies on epoch 1 (retiring prev_rx), `seal_packet_policy` auto-rekeys to epoch 2!
+        let sp1 = hub.seal_to_client(cid_human, Mote2Frame.ExecExit { req_id: 1u64, exit_code: 0u32 }, 5250u64)?
+        let sp2 = hub.seal_to_client(cid_human, Mote2Frame.ExecExit { req_id: 1u64, exit_code: 0u32 }, 5260u64)?
+        let _ = cli_keys.open_packet(false, sp1.view_of(), 5270u64)?
+        let _ = cli_keys.open_packet(false, sp2.view_of(), 5280u64)?
+        assert(!cli_keys.has_prev_rx)
+        let (_, _, p_auto_rekey) = cli_keys.seal_packet_policy(
+            SealV2Flags { is_server: false, compressed: false },
+            exec_raw.view_of(),
+            5000u64 + V2_REKEY_TIME_US,
+        )?
+        assert(cli_keys.epoch == 2u32)
+        let _ = hub.on_data_packet(p_auto_rekey.view_of(), 777u64, 5000u64 + V2_REKEY_TIME_US)?
+        assert(hub.clients[0u64].keys.epoch == 2u32)
+
+        // 3. Second concurrent client (AI Agent) with restricted cert: R1 token-boundary + R4 frame policy!
+        let agent_cert = MoteCert.issue(
+            ca_id,
+            agent_id.public,
+            42u64,
+            100u64,
+            1000u64,
+            CAP_AGENT_STREAM | CAP_EXEC | CAP_READ_ONLY,
+            "cargo",
+        )?
+        let cert_enc = agent_cert.encode()?
+        let agent_cookie = hub.cookie_auth.issue(888u64, [0xD1u8; 16], 6000u64)
+        let (ahs, afrags) = ClientHandshakeV2.start(
+            agent_id, srv_pub, [0xE1u8; 32], [0xE2u8; 32], [0xE3u8; 32], [0xD1u8; 16], agent_cookie,
+            CAP_ALL_INTERACTIVE | CAP_READ_ONLY, "prod", cert_enc.view_of(),
+        )?
+        let ash_res: Result<Vec<u8>, Mote2CryptoError> = try {
+            let ach_msg: Option<(u8, u64, Vec<u8>)> = .None
+            for f in afrags {
+                let r = hub.reassembler.push(888u64, f.view_of(), 6000u64)?
+                if r is .Some(_) { ach_msg = move r }
+            }
+            let (_, a_hsid, ach_bytes) = match ach_msg { .Some(t) => move t, .None => fail Mote2CryptoError.BadPacket }
+            let ash_frags = hub.on_client_hello2(
+                ach_bytes.view_of(), a_hsid, 888u64, [0xE4u8; 32], [0xE5u8; 32], [0xE6u8; 16], 6000u64, 500u64,
+            )?
+            let a_reasm = HandshakeReassembler.new()
+            let ash_msg: Option<(u8, u64, Vec<u8>)> = .None
+            for f in ash_frags {
+                let r = a_reasm.push(1u64, f.view_of(), 6100u64)?
+                if r is .Some(_) { ash_msg = move r }
+            }
+            let (_, _, ash_b) = match ash_msg { .Some(t) => move t, .None => fail Mote2CryptoError.BadPacket }
+            .Ok(move ash_b)
+        } catch { e => .Err(e) }
+        let ash_bytes = match ash_res {
+            .Ok(b) => move b,
+            .Err(e) => { ClientHandshakeV2.wipe(move ahs); fail e }
+        }
+        let (agent_keys, agent_caps, acc_frags) = ahs.finish(ash_bytes.view_of(), 6200u64)?
+        defer SessionKeysV2.wipe(move agent_keys)
+        assert((agent_caps & CAP_EXEC) != 0u32 && (agent_caps & CAP_PORT_FWD) == 0u32)
+        let acc_msg = hub.reassembler.push(888u64, acc_frags[0u64].view_of(), 6300u64)?
+        let (_, _, acc_bytes) = match acc_msg { .Some(t) => move t, .None => fail Mote2CryptoError.BadPacket }
+        let cid_agent = hub.on_client_confirm2(acc_bytes.view_of(), 888u64, 6300u64, 500u64)?
+        assert(cid_agent != cid_human && hub.sessions[0u64].attached_cids.len() == 2u64)
+
+        // R1: "cargo test" allowed; "cargo2 test" AND "cargo test; id" DENIED!
+        let ok_cmd = std.bytes.Bytes.new()
+        encode_mote2_frame(Mote2Frame.ExecReq { req_id: 2u64, command: "cargo test" }, mut ok_cmd)
+        let (_, _, ap1) = agent_keys.seal_packet(SealV2Flags { is_server: false, compressed: false }, ok_cmd.view_of())?
+        let _ = hub.on_data_packet(ap1.view_of(), 888u64, 6500u64)?
+
+        let bad_prog = std.bytes.Bytes.new()
+        encode_mote2_frame(Mote2Frame.ExecReq { req_id: 3u64, command: "cargo2 test" }, mut bad_prog)
+        let (_, _, ap_bp) = agent_keys.seal_packet(SealV2Flags { is_server: false, compressed: false }, bad_prog.view_of())?
+        let bp_res: Result<(), Mote2CryptoError> = try {
+            let _ = hub.on_data_packet(ap_bp.view_of(), 888u64, 6550u64)?; .Ok(())
+        } catch { Mote2CryptoError.CommandNotAllowed => .Err(.CommandNotAllowed), _ => .Err(.BadPacket) }
+        assert(bp_res is .Err(Mote2CryptoError.CommandNotAllowed))
+
+        let bad_shell = std.bytes.Bytes.new()
+        encode_mote2_frame(Mote2Frame.ExecReq { req_id: 4u64, command: "cargo test; id" }, mut bad_shell)
+        let (_, _, ap_sh) = agent_keys.seal_packet(SealV2Flags { is_server: false, compressed: false }, bad_shell.view_of())?
+        let sh_denied: Result<(), Mote2CryptoError> = try {
+            let _ = hub.on_data_packet(ap_sh.view_of(), 888u64, 6600u64)?; .Ok(())
+        } catch { Mote2CryptoError.CommandNotAllowed => .Err(.CommandNotAllowed), _ => .Err(.BadPacket) }
+        assert(sh_denied is .Err(Mote2CryptoError.CommandNotAllowed))
+
+        // R4: Unopened channel data & response-only frames (ExecExit) DENIED!
+        let bad_cd = std.bytes.Bytes.new()
+        encode_mote2_frame(Mote2Frame.ChanData { chan_id: 99u64, offset: 0u64, eof: true, data: [1u8] }, mut bad_cd)
+        let (_, _, ap_cd) = agent_keys.seal_packet(SealV2Flags { is_server: false, compressed: false }, bad_cd.view_of())?
+        let cd_res: Result<(), Mote2CryptoError> = try {
+            let _ = hub.on_data_packet(ap_cd.view_of(), 888u64, 6650u64)?; .Ok(())
+        } catch { Mote2CryptoError.CapabilityDenied => .Err(.CapabilityDenied), _ => .Err(.BadPacket) }
+        assert(cd_res is .Err(Mote2CryptoError.CapabilityDenied))
+
+        let bad_ex = std.bytes.Bytes.new()
+        encode_mote2_frame(Mote2Frame.ExecExit { req_id: 2u64, exit_code: 0u32 }, mut bad_ex)
+        let (_, _, ap_ex) = agent_keys.seal_packet(SealV2Flags { is_server: false, compressed: false }, bad_ex.view_of())?
+        let ex_res: Result<(), Mote2CryptoError> = try {
+            let _ = hub.on_data_packet(ap_ex.view_of(), 888u64, 6700u64)?; .Ok(())
+        } catch { Mote2CryptoError.CapabilityDenied => .Err(.CapabilityDenied), _ => .Err(.BadPacket) }
+        assert(ex_res is .Err(Mote2CryptoError.CapabilityDenied))
+
+        // R3: Provisional handshake expires after 5s TTL and cannot confirm!
+        let c_late = hub.cookie_auth.issue(999u64, [0xF1u8; 16], 10_000u64)
+        let (hl, fl) = ClientHandshakeV2.start(
+            cli_id, srv_pub, [0xF2u8; 32], [0xF3u8; 32], [0xF4u8; 32], [0xF1u8; 16], c_late,
+            CAP_EXEC, "prod", [],
+        )?
+        let shl_res: Result<Vec<u8>, Mote2CryptoError> = try {
+            let m: Option<(u8, u64, Vec<u8>)> = .None
+            for f in fl { let r = hub.reassembler.push(999u64, f.view_of(), 10_000u64)?; if r is .Some(_) { m = move r } }
+            let (_, hid, cb) = match m { .Some(t) => move t, .None => fail Mote2CryptoError.BadPacket }
+            let shf = hub.on_client_hello2(cb.view_of(), hid, 999u64, [0xF5u8; 32], [0xF6u8; 32], [0xF7u8; 16], 10_000u64, 500u64)?
+            let cr = HandshakeReassembler.new()
+            let sm: Option<(u8, u64, Vec<u8>)> = .None
+            for f in shf { let r = cr.push(1u64, f.view_of(), 10_100u64)?; if r is .Some(_) { sm = move r } }
+            let (_, _, sb) = match sm { .Some(t) => move t, .None => fail Mote2CryptoError.BadPacket }
+            .Ok(move sb)
+        } catch { e => .Err(e) }
+        let shl_b = match shl_res { .Ok(b) => move b, .Err(e) => { ClientHandshakeV2.wipe(move hl); fail e } }
+        let (lk, _, lcc) = hl.finish(shl_b.view_of(), 10_200u64)?
+        defer SessionKeysV2.wipe(move lk)
+        let lcc_m = hub.reassembler.push(999u64, lcc[0u64].view_of(), 10_000u64 + PROVISIONAL_V2_TTL_US + 1u64)?
+        let (_, _, lcc_b) = match lcc_m { .Some(t) => move t, .None => fail Mote2CryptoError.BadPacket }
+        let exp_confirm: Result<u64, Mote2CryptoError> = try {
+            .Ok(hub.on_client_confirm2(lcc_b.view_of(), 999u64, 10_000u64 + PROVISIONAL_V2_TTL_US + 1u64, 505u64)?)
+        } catch { e => .Err(e) }
+        assert(exp_confirm is .Err(Mote2CryptoError.InvalidConfirmation))
+
+        // 5. Handoff + detach + AuditLog tamper verification
+        let ho = std.bytes.Bytes.new()
+        encode_mote2_frame(Mote2Frame.AgentHandoff { new_owner: OWNER_AGENT }, mut ho)
+        let (_, _, hp) = cli_keys.seal_packet(SealV2Flags { is_server: false, compressed: false }, ho.view_of())?
+        let _ = hub.on_data_packet(hp.view_of(), 777u64, 10_000u64 + V2_REKEY_TIME_US)?
+        assert(hub.sessions[0u64].control_owner == OWNER_AGENT)
+        hub.detach_client(cid_human, 10_100u64 + V2_REKEY_TIME_US)
+        assert(hub.sessions.len() == 1u64 && hub.sessions[0u64].attached_cids.len() == 1u64)
+
+        assert(hub.audit.verify(srv_pub))
+        hub.audit.entries[0u64].detail = "tampered"
+        assert(!hub.audit.verify(srv_pub))
+        true
+    } catch { e => { dbg(e); false } }
+    assert(ok)
+}
+
+test "MOTE/2: OpenSSH R10/R16/R17/R18/R19/R22 strict Base64, PROTOCOL.key, tabs, ssh_config, known_hosts" {
+    let ok: bool = try {
+        // R22: Strict RFC 4648 Base64 rejects whitespace, accepts empty
+        assert(base64_decode("")?.is_empty())
+        let b64_ws: Result<Vec<u8>, OpenSshError> = try { .Ok(base64_decode("A Q==")?) } catch { e => .Err(e) }
+        assert(b64_ws is .Err(OpenSshError.MalformedBase64))
+
+        // R16 + R17: Ed25519 pub/priv roundtrip, tab-separated & restrict authorized_keys, reject bad footer/legacy
+        let seed = [0x42u8; 32]
+        let id = IdentityKey.from_seed(move seed)
+        defer IdentityKey.wipe(move id)
+        let pub_line = format_openssh_ed25519_pub(id.public, "user@workstation")
+        let parsed_pub = parse_openssh_ed25519_pub(pub_line)?
+        assert(ct_eq_32(parsed_pub, id.public))
+
+        let tab_line = pub_line.replace(" ", "\t")
+        assert(ct_eq_32(parse_openssh_ed25519_pub(tab_line)?, id.public))
+        assert(ct_eq_32(parse_openssh_ed25519_pub("restrict $pub_line")?, id.public))
+
+        let pem = format_openssh_ed25519_private_key([0x42u8; 32], id.public, "user@workstation")
+        let id2 = parse_openssh_ed25519_private_key(pem)?
+        assert(ct_eq_32(id2.public, id.public))
+        IdentityKey.wipe(move id2)
+
+        // R16: Missing END armor rejected
+        let bad_pem = pem.replace("-----END OPENSSH PRIVATE KEY-----", "")
+        let bad_pem_r: Result<(), OpenSshError> = try {
+            let k = parse_openssh_ed25519_private_key(bad_pem)?
+            IdentityKey.wipe(move k)
+            .Ok(())
+        } catch { e => .Err(e) }
+        assert(bad_pem_r is .Err(OpenSshError.MalformedKey))
+
+        // Hard-reject legacy RSA, ECDSA
+        let rsa_res: Result<[u8; 32], OpenSshError> = try {
+            .Ok(parse_openssh_ed25519_pub("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ== old@host")?)
+        } catch { e => .Err(e) }
+        assert(rsa_res is .Err(OpenSshError.UnsupportedLegacyAlgorithm))
+
+        // R18: Tabs, equals, quotes, negation, accumulated IdentityFile
+        let cfg = "Host\tprod-* !prod-bad\n\tHostName = prod.example\n  User = \"ops\"\n  Port = 2200\n  IdentityFile \"/tmp/key name\"\n  IdentityFile ~/.ssh/id_ed25519\n"
+        let resolved = resolve_ssh_config(cfg, "prod-eu1")
+        assert(resolved.hostname == "prod.example")
+        assert(resolved.user == "ops")
+        assert(resolved.port == 2200u16)
+        assert(resolved.identity_file == "/tmp/key name")
+        assert(resolved.identity_files.len() == 2u64)
+        let negated = resolve_ssh_config(cfg, "prod-bad")
+        assert(negated.hostname == "prod-bad")
+
+        // R10: [host]:4242, @revoked precedence, and |1| HMAC-SHA1 hashed known_hosts!
+        let kh_4242 = "[prod]:4242 $pub_line\n"
+        verify_known_hosts(kh_4242, "prod", 4242u16, id.public)?
+        let kh_rev = "[prod]:4242 $pub_line\n@revoked [prod]:4242 $pub_line\n"
+        let rev_r: Result<(), OpenSshError> = try {
+            verify_known_hosts(kh_rev, "prod", 4242u16, id.public)?; .Ok(())
+        } catch { e => .Err(e) }
+        assert(rev_r is .Err(OpenSshError.HostKeyRevoked))
+
+        let salt = [0x12u8; 20]
+        let mac = std.crypto.hmac_sha1(salt[0u64..20u64], std.bytes.of_str("[prod]:4242").view_of())
+        let kh_hashed = "|1|${base64_encode(salt[0u64..20u64])}|${base64_encode(mac[0u64..20u64])} $pub_line\n"
+        verify_known_hosts(kh_hashed, "prod", 4242u16, id.public)?
+
+        // R19: Strict bracketed target suffixes
+        let bad_t1: Result<ParsedTarget, OpenSshError> = try { .Ok(parse_target_spec("[::1]:", 4242u16)?) } catch { e => .Err(e) }
+        let bad_t2: Result<ParsedTarget, OpenSshError> = try { .Ok(parse_target_spec("[::1]extra", 4242u16)?) } catch { e => .Err(e) }
+        assert(bad_t1 is .Err(OpenSshError.BadTargetSpec))
+        assert(bad_t2 is .Err(OpenSshError.BadTargetSpec))
+        let good_v6 = parse_target_spec("alice@[::1]:2222", 4242u16)?
+        assert(good_v6.host == "::1" && good_v6.port == 2222u16)
+        true
+    } catch { e => { dbg(e); false } }
+    assert(ok)
+}
+
+test "MOTE/2: lazy BlobStore, TCP/443 fallback framing, R21 AgentSync bounds, and Agent JSON" {
+    let ok: bool = try {
+        let bs = BlobStore.new()
+        let big: Vec<u8> = Vec.filled(2500u64, 0x41u8)
+        let h = bs.put("build.log (2500 bytes)", move big)?
+        assert(bs.fetch_slice(h, 0u64, 1024u64) is .Some((_, false)))
+        assert(bs.fetch_slice(h, 2048u64, 1024u64) is .Some((d, true)) && d.len() == 452u64)
+
+        let f1 = encode_tcp_frame([1u8, 2u8, 3u8, 4u8])?
+        let f2 = encode_tcp_frame([9u8, 8u8, 7u8])?
+        let stream = std.bytes.Bytes.new()
+        stream.push_bytes(f1.view_of())
+        stream.push_bytes(f2.view_of())
+        let sv = stream.view_of()
+        let tb = TcpFrameBuffer.new()
+        assert(tb.push_and_drain(sv[0u64..3u64])?.is_empty())
+        let p_b = tb.push_and_drain(sv[3u64..sv.len()])?
+        assert(p_b.len() == 2u64 && p_b[0u64].len() == 4u64 && p_b[1u64].len() == 3u64)
+
+        // R21: AgentSync exit_code > u32::MAX MUST fail LimitExceeded!
+        let bad_as = std.bytes.Bytes.new()
+        bad_as.push_byte(V2_FRAME_AGENT_SYNC)
+        encode_varint(mut bad_as, 1u64) // gen
+        encode_varint(mut bad_as, 1u64) // cwd len
+        bad_as.push_str("/")
+        bad_as.push_byte(1u8) // has_exit
+        encode_varint(mut bad_as, 4_294_967_296u64) // u32::MAX + 1!
+        bad_as.push_byte(OWNER_HUMAN)
+        encode_varint(mut bad_as, 0u64)
+        let as_r: Result<Mote2Frame, CodecError> = try { .Ok(decode_mote2_frame(bad_as.view_of())?) } catch { e => .Err(e) }
+        assert(as_r is .Err(CodecError.LimitExceeded))
+
+        let js = format_agent_record_json("prod", 12u64, OWNER_AGENT, "/srv/app", "cargo test ok")
+        assert(js.contains("\"protocol\":\"mote/2\"") && js.contains("\"owner\":\"agent\""))
+        true
+    } catch { e => { dbg(e); false } }
+    assert(ok)
+}

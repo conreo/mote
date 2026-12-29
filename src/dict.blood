@@ -1,0 +1,80 @@
+namespace next_ssh
+
+/// Shared terminal/ANSI/CLI raw content dictionary embedded in both client and server.
+/// Pre-populating the zstd window with common shell tokens, prompts, git/log patterns,
+/// and ANSI/JSON fragments gives substantial compression even on tiny 30-200 byte frames.
+pub fn terminal_dict_bytes() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("\x1b[0m\x1b[1m\x1b[32m\x1b[31m\x1b[33m\x1b[34m\x1b[36m\x1b[90m\x1b[38;5;\x1b[48;5;\x1b[K\x1b[H\x1b[2J")
+    b.push_str("user@host:~$ root@server:/var/log# /home/ /usr/local/bin/ /etc/ /tmp/ ")
+    b.push_str("total drwxr-xr-x -rw-r--r-- Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec ")
+    b.push_str("git status commit branch main origin HEAD diff --git a/ b/ @@ -1, +1, +++ --- ")
+    b.push_str("INFO WARN ERROR DEBUG TRACE timestamp= level= msg= status=200 latency_ms= ")
+    b.push_str("{\"id\":,\"type\":\"\",\"status\":\"ok\",\"error\":null,\"data\":[]} ")
+    b.push_str("Compiling Finished Running tests ok FAILED passed; 0 failed; 0 ignored ")
+    b.push_str("bash zsh ssh ls cd pwd cat grep find sed awk tail head less vim nvim htop top ps aux ")
+    b.push_str("sudo systemctl docker kubectl cargo rustc blood test build check run bench ")
+    b.push_str("http:// https:// 127.0.0.1 localhost 0.0.0.0 :443 :8080 :22 ")
+    b.push_str("function return struct enum impl pub priv const let mut match if else while for loop ")
+    b.push_str("                                                                                ")
+    b.push_str("--------------------------------------------------------------------------------")
+    b.push_str("================================================================================")
+    b
+}
+
+pub fn terminal_dict() -> std.compress.zstd.Dict {
+    let raw = terminal_dict_bytes()
+    std.compress.zstd.Dict.raw_content(raw.view_of())
+}
+
+pub const MIN_COMPRESS_BYTES: u64 = 24u64
+pub const MAX_DECOMPRESSED_FRAME: u64 = 1_048_576u64
+
+/// Compresses `plain` with the shared terminal zstd dictionary only when it actually saves bytes.
+/// Returns `(payload_bytes, was_compressed)`.
+pub fn compress_adaptive(plain: [u8], dict: std.compress.zstd.Dict) -> (Vec<u8>, bool) {
+    if plain.len() < MIN_COMPRESS_BYTES {
+        let raw: Vec<u8> = Vec.with_capacity(plain.len())
+        for i in 0u64..plain.len() {
+            raw.push(plain[i])
+        }
+        return (move raw, false)
+    }
+    let opts = std.compress.zstd.EncodeOptions.small()
+    let comp = std.compress.zstd.compress_with_dict_options(plain, dict, opts)
+    if comp.len() < plain.len() {
+        (move comp, true)
+    } else {
+        let raw: Vec<u8> = Vec.with_capacity(plain.len())
+        for i in 0u64..plain.len() {
+            raw.push(plain[i])
+        }
+        (move raw, false)
+    }
+}
+
+pub fn decompress_adaptive(
+    data: [u8],
+    compressed: bool,
+    dict: std.compress.zstd.Dict,
+) -> Vec<u8> fails { CodecError } {
+    if !compressed {
+        if data.len() > MAX_DECOMPRESSED_FRAME {
+            fail .LimitExceeded
+        }
+        let raw: Vec<u8> = Vec.with_capacity(data.len())
+        for i in 0u64..data.len() {
+            raw.push(data[i])
+        }
+        return raw
+    }
+    let out = try {
+        std.compress.zstd.decompress_with_dict(data, dict, MAX_DECOMPRESSED_FRAME)?
+    } catch {
+        e => {
+            let _ = e
+            fail .DecompressFailed
+        }
+    }
+    out
+}
