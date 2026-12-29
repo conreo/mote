@@ -41,6 +41,7 @@ pub const CHAN_KIND_BULK_CP: u8 = 2;
 pub const CHAN_KIND_REV_FWD: u8 = 3;
 pub const CHAN_KIND_UNIX_FWD: u8 = 4;
 pub const CHAN_KIND_RAW_PTY: u8 = 5;
+pub const CHAN_KIND_COLLAB_ATTACH: u8 = 6;
 
 pub const OWNER_HUMAN: u8 = 0;
 pub const OWNER_AGENT: u8 = 1;
@@ -127,6 +128,7 @@ fn push_len_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+#[inline(never)]
 pub fn encode_mote2_frame(f: &Mote2Frame, out: &mut Vec<u8>) {
     match f {
         Mote2Frame::ExecReq { req_id, command } => {
@@ -264,6 +266,7 @@ fn read_u32_varint(buf: &[u8], pos: &mut usize) -> Result<u32, CodecError> {
     Ok(v as u32)
 }
 
+#[inline(never)]
 fn read_len_bytes<'a>(buf: &'a [u8], pos: &mut usize, max_len: usize) -> Result<&'a [u8], CodecError> {
     let n = decode_varint(buf, pos)? as usize;
     if n > max_len || *pos + n > buf.len() {
@@ -274,6 +277,7 @@ fn read_len_bytes<'a>(buf: &'a [u8], pos: &mut usize, max_len: usize) -> Result<
     Ok(slice)
 }
 
+#[inline(never)]
 fn read_len_str(buf: &[u8], pos: &mut usize, max_len: usize) -> Result<String, CodecError> {
     let b = read_len_bytes(buf, pos, max_len)?;
     core::str::from_utf8(b)
@@ -281,6 +285,7 @@ fn read_len_str(buf: &[u8], pos: &mut usize, max_len: usize) -> Result<String, C
         .map_err(|_| CodecError::MalformedUtf8)
 }
 
+#[inline(never)]
 fn read_hash32(buf: &[u8], pos: &mut usize) -> Result<[u8; 32], CodecError> {
     if *pos + 32 > buf.len() {
         return Err(CodecError::UnexpectedEof);
@@ -290,6 +295,7 @@ fn read_hash32(buf: &[u8], pos: &mut usize) -> Result<[u8; 32], CodecError> {
     Ok(out)
 }
 
+#[inline(never)]
 pub fn decode_mote2_frame(buf: &[u8]) -> Result<Mote2Frame, CodecError> {
     if buf.is_empty() {
         return Err(CodecError::UnexpectedEof);
@@ -328,6 +334,7 @@ pub fn decode_mote2_frame(buf: &[u8]) -> Result<Mote2Frame, CodecError> {
                 && kind != CHAN_KIND_REV_FWD
                 && kind != CHAN_KIND_UNIX_FWD
                 && kind != CHAN_KIND_RAW_PTY
+                && kind != CHAN_KIND_COLLAB_ATTACH
             {
                 return Err(CodecError::InvalidTag(kind));
             }
@@ -451,6 +458,7 @@ impl BlobStore {
         }
     }
 
+    #[inline(never)]
     pub fn put(&mut self, summary: &str, data: Vec<u8>) -> Result<[u8; 32], CodecError> {
         if data.len() > MAX_BLOB_SIZE || summary.len() > 512 {
             return Err(CodecError::LimitExceeded);
@@ -512,6 +520,7 @@ impl TcpFrameBuffer {
         }
     }
 
+    #[inline(never)]
     pub fn push_and_drain(&mut self, chunk: &[u8]) -> Result<Vec<Vec<u8>>, Mote2CryptoError> {
         if self.pending.len().saturating_add(chunk.len()) > 65_536 {
             return Err(Mote2CryptoError::PacketTooLarge);
@@ -550,25 +559,43 @@ pub const fn owner_label(owner: u8) -> &'static str {
     }
 }
 
-fn push_json_escaped(out: &mut String, s: &str) {
+pub(crate) fn push_json_escaped(out: &mut String, s: &str) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use core::fmt::Write;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    let b = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c >= 0x20 && c != b'"' && c != b'\\' {
+            i += 1;
+            continue;
         }
+        if i > start {
+            out.push_str(&s[start..i]);
+        }
+        match c {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push_str("\\u00");
+                out.push(HEX[(c >> 4) as usize] as char);
+                out.push(HEX[(c & 0xF) as usize] as char);
+            }
+        }
+        i += 1;
+        start = i;
+    }
+    if start < b.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }
 
+#[inline(never)]
 pub fn format_agent_record_json(
     session: &str,
     gen: u64,
@@ -580,8 +607,7 @@ pub fn format_agent_record_json(
     s.push_str("{\"protocol\":\"mote/2\",\"session\":");
     push_json_escaped(&mut s, session);
     s.push_str(",\"gen\":");
-    use core::fmt::Write;
-    let _ = write!(s, "{gen}");
+    crate::v03_ops::push_u64_str(&mut s, gen);
     s.push_str(",\"owner\":");
     push_json_escaped(&mut s, owner_label(owner));
     s.push_str(",\"cwd\":");
@@ -629,6 +655,7 @@ pub struct Mote2ClientLink {
     pub session_name: String,
     pub granted_caps: u32,
     pub allowed_cmd_prefix: String,
+    pub used_cert: bool,
     pub is_agent: bool,
     pub last_seen_us: u64,
     pub open_channels: Vec<OpenChannelRec>,
@@ -710,6 +737,7 @@ impl Mote2DaemonHub {
         }
     }
 
+    #[inline(never)]
     pub fn expire_provisional(&mut self, now_us: u64, now_s: u64) {
         self.provisional.retain(|p| {
             let ttl_ok = now_us < p.created_us.saturating_add(PROVISIONAL_V2_TTL_US);
@@ -873,14 +901,14 @@ impl Mote2DaemonHub {
     }
 
     #[inline(never)]
-    /// Confirm a provisional handshake and extract PQ `SessionKeysV2` + requested session name.
-    pub fn take_confirmed_interactive_named(
+    pub(crate) fn take_confirmed_provisional(
         &mut self,
         cc_bytes: &[u8],
         peer_tag: u64,
         now_us: u64,
         now_s: u64,
-    ) -> Result<(SessionKeysV2, [u8; 32], [u8; 32], String), Mote2CryptoError> {
+        require_pty: bool,
+    ) -> Result<ProvisionalV2, Mote2CryptoError> {
         self.expire_provisional(now_us, now_s);
         let (cid, mac) = decode_client_confirm2(cc_bytes)?;
         let pos = self
@@ -889,16 +917,29 @@ impl Mote2DaemonHub {
             .position(|p| {
                 p.cid == cid
                     && p.peer_tag == peer_tag
-                    && (p.granted_caps & CAP_PTY) != 0
+                    && (!require_pty || (p.granted_caps & CAP_PTY) != 0)
                     && ct_eq_32(&p.confirm_mac, &mac)
             })
             .ok_or(Mote2CryptoError::InvalidConfirmation)?;
         let p = self.provisional.remove(pos);
-        let confirm_mac = *p.confirm_mac;
         if self.seen_nonces.len() >= 128 {
             self.seen_nonces.remove(0);
         }
         self.seen_nonces.push(p.client_nonce);
+        Ok(p)
+    }
+
+    #[inline(never)]
+    /// Confirm a provisional handshake and extract PQ `SessionKeysV2` + requested session name.
+    pub fn take_confirmed_interactive_named(
+        &mut self,
+        cc_bytes: &[u8],
+        peer_tag: u64,
+        now_us: u64,
+        now_s: u64,
+    ) -> Result<(SessionKeysV2, [u8; 32], [u8; 32], String), Mote2CryptoError> {
+        let p = self.take_confirmed_provisional(cc_bytes, peer_tag, now_us, now_s, true)?;
+        let confirm_mac = *p.confirm_mac;
         Ok((p.keys, p.client_pub, confirm_mac, p.session_name))
     }
 
@@ -915,6 +956,7 @@ impl Mote2DaemonHub {
         Ok((k, pk, mac))
     }
 
+    #[inline(never)]
     pub fn on_client_confirm2(
         &mut self,
         cc_bytes: &[u8],
@@ -957,6 +999,7 @@ impl Mote2DaemonHub {
             session_name: p.session_name,
             granted_caps: p.granted_caps,
             allowed_cmd_prefix: p.allowed_cmd_prefix,
+            used_cert: p.cert_valid_before_s.is_some(),
             is_agent,
             last_seen_us: now_us,
             open_channels: Vec::new(),
@@ -1006,6 +1049,7 @@ impl Mote2DaemonHub {
         self.on_data_packet_inner(pkt, peer_tag, now_us, true)
     }
 
+    #[inline(never)]
     fn on_data_packet_inner(
         &mut self,
         pkt: &[u8],
@@ -1114,6 +1158,8 @@ impl Mote2DaemonHub {
                     CAP_BULK_CP
                 } else if *kind == CHAN_KIND_RAW_PTY {
                     CAP_PTY
+                } else if *kind == CHAN_KIND_COLLAB_ATTACH {
+                    CAP_READ_ONLY | CAP_AGENT_STREAM | CAP_COLLAB_WRITE | CAP_PTY
                 } else {
                     return Err(Mote2CryptoError::BadPacket);
                 };
@@ -1157,6 +1203,8 @@ impl Mote2DaemonHub {
                     CAP_PORT_FWD
                 } else if rec.kind == CHAN_KIND_RAW_PTY {
                     CAP_PTY
+                } else if rec.kind == CHAN_KIND_COLLAB_ATTACH {
+                    CAP_READ_ONLY | CAP_AGENT_STREAM | CAP_COLLAB_WRITE | CAP_PTY
                 } else {
                     CAP_BULK_CP
                 };
@@ -1183,7 +1231,9 @@ impl Mote2DaemonHub {
                 }
             }
             Mote2Frame::AgentHandoff { new_owner } => {
-                if (caps & (CAP_COLLAB_WRITE | CAP_PTY)) == 0 {
+                if (caps & (CAP_COLLAB_WRITE | CAP_PTY)) == 0
+                    || ((caps & CAP_PTY) == 0 && *new_owner != OWNER_HUMAN)
+                {
                     self.audit
                         .append(&self.server_id, now_us, cid, actor, "cap_denied", "handoff");
                     return Err(Mote2CryptoError::CapabilityDenied);
@@ -1244,6 +1294,7 @@ impl Mote2DaemonHub {
         self.seal_to_client_inner(cid, frame, now_us, false, out)
     }
 
+    #[inline(never)]
     fn seal_to_client_inner(
         &mut self,
         cid: u64,

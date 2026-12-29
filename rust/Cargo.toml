@@ -1,6 +1,6 @@
 [package]
 name = "mote"
-version = "0.3.0-beta.1"
+version = "0.4.0-beta.1"
 edition = "2021"
 description = "Mote: Post-quantum, ultra-low-bandwidth roaming remote shell (reuses ~/.ssh Ed25519 keys & config)"
 license = "MIT OR Apache-2.0"
@@ -23,7 +23,7 @@ sha2 = { version = "0.10", default-features = false }
 subtle = { version = "2", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["derive", "alloc"] }
 getrandom = "0.2"
-zstd = { version = "0.13", default-features = false, features = ["thin", "no_asm"] }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 unicode-width = { version = "0.2", default-features = false }
 
 [dev-dependencies]

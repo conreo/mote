@@ -1,9 +1,10 @@
 //! MOTE/1 Viewport State-Sync Engine, 512-chunk Transfer Reassembler,
 //! Fail-Closed Predictive Local Echo, and Safe Minimal ANSI Renderer.
 
-use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 use unicode_width::UnicodeWidthChar;
+
+use crate::v03_ops::push_u64_str;
 
 use crate::dict::MAX_DECOMPRESSED_FRAME;
 use crate::frame::{
@@ -1006,28 +1007,34 @@ impl PredictiveEcho {
     }
 }
 
+#[inline(never)]
+fn push_csi_rc(out: &mut String, row1: u64, col1: u64, suffix: &str) {
+    out.push_str("\x1b[");
+    push_u64_str(out, row1);
+    out.push(';');
+    push_u64_str(out, col1);
+    out.push_str(suffix);
+}
+
+#[inline(never)]
 fn push_sgr_color(out: &mut String, raw: u32, is_bg: bool) {
     let tag = raw & 0xFF00_0000;
     if tag == COLOR_TAG_INDEXED {
-        let idx = (raw & 0xFF) as u8;
-        let _ = write!(out, ";{};5;{}", if is_bg { 48 } else { 38 }, idx);
+        out.push_str(if is_bg { ";48;5;" } else { ";38;5;" });
+        push_u64_str(out, (raw & 0xFF) as u64);
     } else if tag == COLOR_TAG_RGB {
-        let r = ((raw >> 16) & 0xFF) as u8;
-        let g = ((raw >> 8) & 0xFF) as u8;
-        let b = (raw & 0xFF) as u8;
-        let _ = write!(
-            out,
-            ";{};2;{};{};{}",
-            if is_bg { 48 } else { 38 },
-            r,
-            g,
-            b
-        );
+        out.push_str(if is_bg { ";48;2;" } else { ";38;2;" });
+        push_u64_str(out, ((raw >> 16) & 0xFF) as u64);
+        out.push(';');
+        push_u64_str(out, ((raw >> 8) & 0xFF) as u64);
+        out.push(';');
+        push_u64_str(out, (raw & 0xFF) as u64);
     } else {
         out.push_str(if is_bg { ";49" } else { ";39" });
     }
 }
 
+#[inline(never)]
 fn push_run_style(out: &mut String, st: RunStyle) {
     out.push_str("\x1b[0");
     if (st.attrs & ATTR_BOLD) != 0 {
@@ -1068,10 +1075,11 @@ fn push_run_style(out: &mut String, st: RunStyle) {
 
 /// Safe minimal ANSI renderer: erases each row BEFORE drawing (`\x1b[2K`), suppresses `ATTR_HIDDEN`,
 /// and sanitizes all wire text so no escape injection is possible.
+#[inline(never)]
 pub fn render_viewport_ansi(state: &ViewportState, predict: &PredictiveEcho, out: &mut String) {
     out.push_str("\x1b[?25l");
     for (r, row) in state.grid.iter().enumerate() {
-        let _ = write!(out, "\x1b[{};1H\x1b[0m\x1b[2K", r + 1);
+        push_csi_rc(out, (r + 1) as u64, 1, "H\x1b[0m\x1b[2K");
         let mut cur_col = 0u64;
         for run in &row.runs {
             if run.start_col >= state.cols
@@ -1081,7 +1089,7 @@ pub fn render_viewport_ansi(state: &ViewportState, predict: &PredictiveEcho, out
                 continue;
             }
             if run.start_col > cur_col {
-                let _ = write!(out, "\x1b[{};{}H", r + 1, run.start_col + 1);
+                push_csi_rc(out, (r + 1) as u64, run.start_col + 1, "H");
             }
             push_run_style(out, run.style);
             if (run.style.attrs & ATTR_HIDDEN) != 0 {
@@ -1102,13 +1110,8 @@ pub fn render_viewport_ansi(state: &ViewportState, predict: &PredictiveEcho, out
                 && pred.col < state.cols
                 && (0x20..=0x7E).contains(&pred.ch)
             {
-                let _ = write!(
-                    out,
-                    "\x1b[{};{}H{}",
-                    pred.row + 1,
-                    pred.col + 1,
-                    pred.ch as char
-                );
+                push_csi_rc(out, pred.row + 1, pred.col + 1, "H");
+                out.push(pred.ch as char);
             }
         }
         out.push_str("\x1b[0m");
@@ -1125,10 +1128,11 @@ pub fn render_viewport_ansi(state: &ViewportState, predict: &PredictiveEcho, out
         };
         let final_row = state.cursor_row.min(state.rows - 1);
         let final_col = raw_col.min(state.cols - 1);
-        let _ = write!(out, "\x1b[{};{}H\x1b[?25h", final_row + 1, final_col + 1);
+        push_csi_rc(out, final_row + 1, final_col + 1, "H\x1b[?25h");
     }
 }
 
+#[inline(never)]
 pub fn render_scrollback_overlay_ansi(
     rows: u64,
     cols: u64,
@@ -1140,7 +1144,7 @@ pub fn render_scrollback_overlay_ansi(
     out.push_str("\x1b[?25l");
     let body_rows = rows.saturating_sub(1).max(1) as usize;
     for r in 0..body_rows {
-        let _ = write!(out, "\x1b[{};1H\x1b[0m\x1b[2K", r + 1);
+        push_csi_rc(out, (r + 1) as u64, 1, "H\x1b[0m\x1b[2K");
         if let Some(line) = lines.get(r) {
             let safe = sanitize_cell_text(line);
             let mut emitted = 0u64;
@@ -1155,13 +1159,12 @@ pub fn render_scrollback_overlay_ansi(
         }
     }
     if rows > 1 {
-        let _ = write!(
-            out,
-            "\x1b[{};1H\x1b[2K\x1b[7m [SCROLLBACK lines {}..{} / {} — PgUp/PgDn, Esc to exit] \x1b[0m",
-            rows,
-            start_line,
-            start_line + lines.len() as u64,
-            total_lines
-        );
+        push_csi_rc(out, rows, 1, "H\x1b[2K\x1b[7m [SCROLLBACK lines ");
+        push_u64_str(out, start_line);
+        out.push_str("..");
+        push_u64_str(out, start_line + lines.len() as u64);
+        out.push_str(" / ");
+        push_u64_str(out, total_lines);
+        out.push_str(" — PgUp/PgDn, Esc to exit] \x1b[0m");
     }
 }

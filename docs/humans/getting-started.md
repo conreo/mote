@@ -4,13 +4,13 @@
   <img src="../../assets/icon.svg" alt="Mote icon" width="48" />
 </p>
 
-This guide walks you through installing `mote`, configuring keys, running the multi-session daemon alongside OpenSSH, and using roaming shells, forwarding, recursive copy, scoped certificates, and audit verification.
+This guide walks you through installing `mote`, configuring keys, running the multi-session daemon alongside OpenSSH, and using roaming shells, Human ↔ AI co-pilot sessions, forwarding, recursive copy, scoped certificates, and audit verification.
 
 ---
 
 ## 1. Install or Build
 
-Download a prebuilt binary for Linux, macOS, or Windows from **[GitHub Releases](https://github.com/conreo/mote/releases)**, use the Homebrew formula in [`packaging/mote.rb`](../../packaging/mote.rb), or build from source with Rust 1.85+:
+Download a prebuilt binary for Linux, macOS, or Windows from **[GitHub Releases](https://github.com/conreo/mote/releases)**, use the Homebrew formula in [`packaging/mote.rb`](../../packaging/mote.rb), or build from source with Rust 1.85+ (no C compiler or OpenSSL needed):
 
 ```bash
 git clone https://github.com/conreo/mote.git
@@ -19,13 +19,13 @@ cargo build --release
 ./target/release/mote bench
 ```
 
-The stripped release binary is **`~1.01 MB`** with no external OpenSSL or `libzstd.so` runtime dependency.
+The stripped release binary is **`988 KB`** (`1,012,128 bytes`), 100% pure Rust with **zero C dependencies**.
 
 ---
 
-## 2. Keys & OpenSSH Compatibility
+## 2. Keys & Existing SSH Config Reuse
 
-Mote uses **Ed25519** exclusively (dropping RSA-SHA1, DSA, ECDSA, and password auth):
+Mote uses **its own wire protocol** (requiring `mote` on both ends) and **Ed25519** exclusively (dropping RSA-SHA1, DSA, ECDSA, and password auth), while reusing your existing `~/.ssh` files:
 
 - **Generate fresh keys:** `mote keygen ~/.mote/server.key` creates a `0600` private key exclusively (`O_EXCL | O_NOFOLLOW`) and prints its 64-hex public key.
 - **Reuse existing OpenSSH keys:** Mote reads `~/.ssh/id_ed25519` — both plaintext and **passphrase-encrypted (`aes256-ctr` + `bcrypt`)** — or signs via your running **`ssh-agent` (`SSH_AUTH_SOCK`)** without touching private key bytes.
@@ -37,9 +37,9 @@ Mote uses **Ed25519** exclusively (dropping RSA-SHA1, DSA, ECDSA, and password a
 
 ---
 
-## 3. Run the Multi-Session Daemon (`mote daemon`)
+## 3. Run the Hardened Multi-Session Daemon (`mote daemon`)
 
-One daemon serves concurrent UDP roaming shells (`UDP/4242`) and TCP fallback shells, `exec`, `-L`/`-R`/`-D`/Unix forwarding, and `mote cp` (`TCP/4443`):
+One daemon serves concurrent UDP roaming shells (`UDP/4242`) and TCP fallback shells, `exec`, `-L`/`-R`/`-D`/Unix forwarding, `mote cp`, and Human ↔ AI co-pilot attach/handoff/blob streams (`TCP/4443`):
 
 ```bash
 mote daemon \
@@ -48,10 +48,12 @@ mote daemon \
   --audit-log ~/.mote/audit.jsonl \
   --udp 0.0.0.0:4242 \
   --tcp 0.0.0.0:4443 \
-  --sandbox
+  --privsep
 ```
 
 Production ops options:
+- `--privsep`: spawns a privileged exec broker monitor + a strictly sandboxed network worker (Linux `seccomp-bpf` blocking `execve`/`fork`/`vfork`/non-thread `clone`/`memfd`, macOS Seatbelt `sandbox_init`, Windows Job Object `ActiveProcessLimit=1`) bootstrapped via an authenticated stdin pipe (`MPB1`).
+- `--sandbox`: applies OS syscall hardening in single-process daemon mode.
 - `--run-as <user>`: bind ports first, then drop privileges (`initgroups` + `setresgid`/`setresuid`) on Unix.
 - `--ca <ca_pub_file>`: trust an Ed25519 certificate authority for short-lived scoped `MoteCert` grants.
 - **Zero-downtime reload:** Send `kill -HUP <pid>` to reload `--auth` and `--ca` live without dropping active sessions.
@@ -62,7 +64,7 @@ Production ops options:
 ## 4. Daily Commands
 
 ```bash
-# First connect with interactive TOFU (verifies SHA256 fingerprint and saves to known_hosts)
+# First connect with interactive TCP-only TOFU (verifies SHA256 fingerprint & saves to known_hosts)
 mote --tofu prod
 
 # Roaming shell with persistent named session (survives Wi-Fi / IP switch & disconnect)
@@ -87,7 +89,28 @@ mote cp -r ./config-dir prod:/etc/myapp
 
 ---
 
-## 5. Scoped Certificates & Tamper-Evident Audit Logs
+## 5. Live Human ↔ AI Agent Co-Pilot & Lazy Blobs
+
+```bash
+# 1. Human opens a persistent session
+mote -s deploy prod
+
+# 2. AI agent attaches read-only and receives clean structured JSONL screen + exit snapshots
+mote attach -s deploy --read-only --json prod
+
+# 3. Human explicitly grants write control to the AI agent (recorded in signed audit log)
+mote handoff -s deploy --to agent prod
+
+# 4. Human reclaims control at any time (agents cannot override a human-owned session)
+mote handoff -s deploy --to human prod
+
+# 5. Fetch large (>= 4 KiB) command outputs lazily by SHA-256 byte range
+mote blob fetch <64-hex-sha256> --offset 0 --len 4096 prod
+```
+
+---
+
+## 6. Scoped Certificates & Tamper-Evident Audit Logs
 
 ```bash
 # Issue a 15-minute certificate allowing ONLY `git status` (executed directly without a shell)
@@ -108,11 +131,11 @@ mote audit verify ~/.mote/audit.jsonl --server-pub <64-hex-server-pub>
 
 ---
 
-## 6. Cohabiting Safely with OpenSSH
+## 7. Cohabiting Safely with OpenSSH
 
 | Layer | OpenSSH (`sshd`) | Mote (`mote daemon`) | Conflict? |
 | :--- | :--- | :--- | :--- |
 | **Ports** | `TCP/22` | `UDP/4242` + `TCP/4443` | None |
-| **Keys & Agent** | `~/.ssh/id_ed25519`, `SSH_AUTH_SOCK` | Read-only compatible (incl. passphrases) | None |
+| **Keys & Agent** | `~/.ssh/id_ed25519`, `SSH_AUTH_SOCK` | Read-only reuse (incl. passphrases) | None |
 | **Config & Hosts** | `~/.ssh/config`, `~/.ssh/known_hosts` | Reads config & honors `@revoked` / pins | None |
 | **Binary Name** | `ssh` | `mote` (keep separate — never alias `ssh=mote`) | None |

@@ -13,7 +13,7 @@ ExecStart=/usr/local/bin/mote daemon \
   --udp 0.0.0.0:4242 \
   --tcp 0.0.0.0:4443 \
   --run-as mote \
-  --sandbox
+  --privsep
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3s

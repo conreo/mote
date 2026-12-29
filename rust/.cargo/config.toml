@@ -1,9 +1,3 @@
-# Cross-platform zstd size reduction: MOTE/1 only uses compression level 3 (fast/dfast),
-# so greedy/lazy/lazy2/btlazy2/btopt/btultra block compressors are dead code.
-# Pure -D preprocessor defines work identically on GCC, Clang, and MSVC (cl.exe).
-[env]
-CPPFLAGS = "-DZSTD_EXCLUDE_DFAST_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_GREEDY_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_LAZY_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_LAZY2_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_BTLAZY2_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_BTOPT_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_BTULTRA_BLOCK_COMPRESSOR -DZSTD_NO_UNUSED_FUNCTIONS"
-
 [target.'cfg(target_os = "linux")']
 rustflags = [
     "-C", "force-unwind-tables=no",

@@ -276,6 +276,7 @@ pub fn encode_state_diff_body(d: &StateDiff, body: &mut Vec<u8>) {
     }
 }
 
+#[inline(never)]
 pub fn decode_state_diff_body(buf: &[u8]) -> Result<StateDiff, CodecError> {
     let mut pos = 0usize;
     let base_gen = decode_varint(buf, &mut pos)?;
@@ -582,39 +583,24 @@ pub fn decode_frames_into(payload: &[u8], out: &mut Vec<Frame>) -> Result<(), Co
         pos += body_len;
         let mut bpos = 0usize;
         let frame = match tag {
-            FRAME_ACK => {
-                let ack_pkt_num = decode_varint(body, &mut bpos)?;
-                let ack_state_gen = decode_varint(body, &mut bpos)?;
-                let ack_input_seq = decode_varint(body, &mut bpos)?;
-                let ack_sig_seq = decode_varint(body, &mut bpos)?;
-                let ack_resize_seq = decode_varint(body, &mut bpos)?;
-                let rtt_echo_ts_us = decode_varint(body, &mut bpos)?;
-                if bpos != body.len() {
-                    return Err(CodecError::TrailingBytes);
-                }
-                Frame::Ack {
-                    ack_pkt_num,
-                    ack_state_gen,
-                    ack_input_seq,
-                    ack_sig_seq,
-                    ack_resize_seq,
-                    rtt_echo_ts_us,
-                }
-            }
+            FRAME_ACK => Frame::Ack {
+                ack_pkt_num: decode_varint(body, &mut bpos)?,
+                ack_state_gen: decode_varint(body, &mut bpos)?,
+                ack_input_seq: decode_varint(body, &mut bpos)?,
+                ack_sig_seq: decode_varint(body, &mut bpos)?,
+                ack_resize_seq: decode_varint(body, &mut bpos)?,
+                rtt_echo_ts_us: decode_varint(body, &mut bpos)?,
+            },
             FRAME_INPUT => {
                 let input_seq = decode_varint(body, &mut bpos)?;
-                if input_seq == 0 {
-                    return Err(CodecError::InvalidGeometry);
-                }
                 let n = decode_varint(body, &mut bpos)? as usize;
-                if n == 0 {
+                if input_seq == 0 || n == 0 {
                     return Err(CodecError::InvalidGeometry);
                 }
-                let bytes = read_bytes_vec(body, &mut bpos, n, MAX_INPUT_FRAME_BYTES)?;
-                if bpos != body.len() {
-                    return Err(CodecError::TrailingBytes);
+                Frame::Input {
+                    input_seq,
+                    bytes: read_bytes_vec(body, &mut bpos, n, MAX_INPUT_FRAME_BYTES)?,
                 }
-                Frame::Input { input_seq, bytes }
             }
             FRAME_SIGNAL => {
                 let sig_seq = decode_varint(body, &mut bpos)?;
@@ -625,25 +611,17 @@ pub fn decode_frames_into(payload: &[u8], out: &mut Vec<Frame>) -> Result<(), Co
                 if !is_valid_signal_code(sig_code) {
                     return Err(CodecError::InvalidFlags(sig_code));
                 }
-                if bpos != body.len() {
-                    return Err(CodecError::TrailingBytes);
-                }
                 Frame::Signal { sig_seq, sig_code }
             }
             FRAME_RESIZE => {
                 let resize_seq = decode_varint(body, &mut bpos)?;
-                if resize_seq == 0 {
-                    return Err(CodecError::InvalidGeometry);
-                }
                 let rows = decode_varint(body, &mut bpos)?;
                 let cols = decode_varint(body, &mut bpos)?;
-                if !(MIN_TERM_DIM..=MAX_TERM_ROWS).contains(&rows)
+                if resize_seq == 0
+                    || !(MIN_TERM_DIM..=MAX_TERM_ROWS).contains(&rows)
                     || !(MIN_TERM_DIM..=MAX_TERM_COLS).contains(&cols)
                 {
                     return Err(CodecError::InvalidGeometry);
-                }
-                if bpos != body.len() {
-                    return Err(CodecError::TrailingBytes);
                 }
                 Frame::Resize {
                     resize_seq,
@@ -651,37 +629,28 @@ pub fn decode_frames_into(payload: &[u8], out: &mut Vec<Frame>) -> Result<(), Co
                     cols,
                 }
             }
-            FRAME_PING => {
-                let ts_us = decode_varint(body, &mut bpos)?;
-                if bpos != body.len() {
-                    return Err(CodecError::TrailingBytes);
-                }
-                Frame::Ping { ts_us }
-            }
-            FRAME_PONG => {
-                let ts_us = decode_varint(body, &mut bpos)?;
-                if bpos != body.len() {
-                    return Err(CodecError::TrailingBytes);
-                }
-                Frame::Pong { ts_us }
-            }
+            FRAME_PING => Frame::Ping {
+                ts_us: decode_varint(body, &mut bpos)?,
+            },
+            FRAME_PONG => Frame::Pong {
+                ts_us: decode_varint(body, &mut bpos)?,
+            },
             FRAME_CLOSE => {
                 let reason = read_u8(body, &mut bpos)?;
                 let exit_code_u64 = decode_varint(body, &mut bpos)?;
                 if exit_code_u64 > u32::MAX as u64 {
                     return Err(CodecError::LimitExceeded);
                 }
-                let final_state_gen = decode_varint(body, &mut bpos)?;
-                if bpos != body.len() {
-                    return Err(CodecError::TrailingBytes);
-                }
                 Frame::Close {
                     reason,
                     exit_code: exit_code_u64 as u32,
-                    final_state_gen,
+                    final_state_gen: decode_varint(body, &mut bpos)?,
                 }
             }
-            FRAME_STATE_DIFF => Frame::StateDiff(decode_state_diff_body(body)?),
+            FRAME_STATE_DIFF => {
+                bpos = body.len();
+                Frame::StateDiff(decode_state_diff_body(body)?)
+            }
             FRAME_STATE_CHUNK => {
                 let transfer_id = decode_varint(body, &mut bpos)?;
                 let target_gen = decode_varint(body, &mut bpos)?;
@@ -701,9 +670,6 @@ pub fn decode_frames_into(payload: &[u8], out: &mut Vec<Frame>) -> Result<(), Co
                 }
                 let n = decode_varint(body, &mut bpos)? as usize;
                 let data = read_bytes_vec(body, &mut bpos, n, MAX_CHUNK_DATA)?;
-                if bpos != body.len() {
-                    return Err(CodecError::TrailingBytes);
-                }
                 Frame::StateChunk(StateChunk {
                     transfer_id,
                     target_gen,
@@ -719,9 +685,6 @@ pub fn decode_frames_into(payload: &[u8], out: &mut Vec<Frame>) -> Result<(), Co
                 let count = decode_varint(body, &mut bpos)?;
                 if count == 0 || (count as usize) > MAX_SCROLLBACK_BATCH {
                     return Err(CodecError::LimitExceeded);
-                }
-                if bpos != body.len() {
-                    return Err(CodecError::TrailingBytes);
                 }
                 Frame::ScrollbackReq {
                     req_id,
@@ -741,9 +704,6 @@ pub fn decode_frames_into(payload: &[u8], out: &mut Vec<Frame>) -> Result<(), Co
                 for _ in 0..num_lines {
                     lines.push(read_safe_cell_str(body, &mut bpos, 4096)?);
                 }
-                if bpos != body.len() {
-                    return Err(CodecError::TrailingBytes);
-                }
                 Frame::ScrollbackResp {
                     req_id,
                     start_line,
@@ -755,18 +715,17 @@ pub fn decode_frames_into(payload: &[u8], out: &mut Vec<Frame>) -> Result<(), Co
                 let channel_id = decode_varint(body, &mut bpos)?;
                 let offset = decode_varint(body, &mut bpos)?;
                 let n = decode_varint(body, &mut bpos)? as usize;
-                let data = read_bytes_vec(body, &mut bpos, n, 1024)?;
-                if bpos != body.len() {
-                    return Err(CodecError::TrailingBytes);
-                }
                 Frame::BulkChunk {
                     channel_id,
                     offset,
-                    data,
+                    data: read_bytes_vec(body, &mut bpos, n, 1024)?,
                 }
             }
             other => return Err(CodecError::InvalidTag(other)),
         };
+        if bpos != body.len() {
+            return Err(CodecError::TrailingBytes);
+        }
         out.push(frame);
     }
     Ok(())

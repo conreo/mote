@@ -69,6 +69,93 @@ pub fn push_u64_str(out: &mut String, mut n: u64) {
     out.push_str(core::str::from_utf8(&tmp[idx..]).unwrap());
 }
 
+/// Format an IPv6 address without pulling in `core::net::ip_addr::Ipv6Addr::fmt` (~2 KB).
+#[inline(never)]
+pub fn fmt_ipv6_into(ip: Ipv6Addr, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let segs = ip.segments();
+    for (i, &seg) in segs.iter().enumerate() {
+        if i > 0 {
+            out.push(':');
+        }
+        let mut started = false;
+        for shift in [12u32, 8, 4, 0] {
+            let nib = ((seg >> shift) & 0xF) as usize;
+            if nib != 0 || started || shift == 0 {
+                out.push(HEX[nib] as char);
+                started = true;
+            }
+        }
+    }
+}
+
+/// Create `path` and any missing parent directories with `mode` on Unix (without pulling in
+/// `std::fs::DirBuilder::_create`).
+#[cold]
+#[inline(never)]
+pub(crate) fn create_dir_all_mode(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let b = path.as_os_str().as_bytes();
+        if b.is_empty() {
+            return Ok(());
+        }
+        let mut cur = Vec::with_capacity(b.len());
+        for (idx, &ch) in b.iter().enumerate() {
+            cur.push(ch);
+            let at_end = idx + 1 == b.len();
+            if (ch == b'/' && idx > 0) || at_end {
+                let s = if ch == b'/' && cur.len() > 1 {
+                    &cur[..cur.len() - 1]
+                } else {
+                    &cur[..]
+                };
+                if let Ok(c) = CString::new(s) {
+                    let rc = unsafe { libc::mkdir(c.as_ptr(), mode as libc::mode_t) };
+                    if rc != 0 {
+                        let e = io::Error::last_os_error();
+                        if e.kind() != io::ErrorKind::AlreadyExists {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        fs::create_dir_all(path)
+    }
+}
+
+/// Format a `SocketAddr` without pulling in `core::net::SocketAddr::fmt` / `Ipv6Addr::fmt` (~3 KB).
+#[inline(never)]
+pub fn fmt_sock_addr(addr: SocketAddr) -> String {
+    let mut s = String::with_capacity(48);
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            for (i, &oct) in v4.octets().iter().enumerate() {
+                if i > 0 {
+                    s.push('.');
+                }
+                push_u64_str(&mut s, oct as u64);
+            }
+            s.push(':');
+        }
+        IpAddr::V6(v6) => {
+            s.push('[');
+            fmt_ipv6_into(v6, &mut s);
+            s.push_str("]:");
+        }
+    }
+    push_u64_str(&mut s, addr.port() as u64);
+    s
+}
+
 // ============================================================================
 // 1. OS Privilege Separation, Process Hardening & SIGHUP Hot-Reload
 // ============================================================================
@@ -76,6 +163,7 @@ pub fn push_u64_str(out: &mut String, mut n: u64) {
 /// Drop daemon privileges to an unprivileged Unix user (`initgroups` + `setresgid`/`setresuid`),
 /// refusing UID 0 and verifying fail-closed that real, effective, and saved UIDs/GIDs changed
 /// and root cannot be regained.
+#[cold]
 #[inline(never)]
 pub fn drop_privileges_to_user(username: &str) -> Result<(), String> {
     drop_privileges_inner(username).map_err(fmt_rt_err)
@@ -180,6 +268,7 @@ fn drop_privileges_inner(username: &str) -> Result<(), RtErr> {
 /// Apply OS process hardening: disable core dumps (`RLIMIT_CORE=0`, Linux `PR_SET_DUMPABLE=0`),
 /// and when `sandbox == true` lock down privilege escalation fail-closed (`PR_SET_NO_NEW_PRIVS`
 /// on Linux, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object on Windows).
+#[cold]
 #[inline(never)]
 pub fn apply_process_hardening(sandbox: bool) -> Result<(), String> {
     apply_process_hardening_inner(sandbox).map_err(fmt_rt_err)
@@ -357,41 +446,9 @@ pub fn snapshot_auth(store: &SharedAuthStore) -> (Vec<[u8; 32]>, Vec<[u8; 32]>) 
 // 2. Tamper-Evident Persistent JSONL Audit Log & Strict Structural Verifier
 // ============================================================================
 
-#[inline(never)]
+#[inline]
 fn json_escape_into(s: &str, out: &mut String) {
-    out.push('"');
-    let b = s.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < b.len() {
-        let c = b[i];
-        if c >= 0x20 && c != b'"' && c != b'\\' {
-            i += 1;
-            continue;
-        }
-        if i > start {
-            out.push_str(&s[start..i]);
-        }
-        match c {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            _ => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                out.push_str("\\u00");
-                out.push(HEX[(c >> 4) as usize] as char);
-                out.push(HEX[(c & 0xF) as usize] as char);
-            }
-        }
-        i += 1;
-        start = i;
-    }
-    if start < b.len() {
-        out.push_str(&s[start..]);
-    }
-    out.push('"');
+    crate::mote2_features::push_json_escaped(out, s);
 }
 
 fn skip_json_ws(b: &[u8], i: &mut usize) {
@@ -414,6 +471,7 @@ fn json_hex4(b: &[u8]) -> Option<u32> {
     Some(v)
 }
 
+#[cold]
 #[inline(never)]
 fn parse_json_str_at(src: &str, pos: &mut usize) -> Result<String, RtErr> {
     let b = src.as_bytes();
@@ -515,6 +573,7 @@ struct ParsedAuditLine {
 
 /// Strictly parse a single JSONL audit object: rejects unknown keys, duplicate keys,
 /// missing keys, non-integer numbers, and trailing garbage.
+#[cold]
 #[inline(never)]
 fn parse_audit_json_line(line: &str) -> Result<ParsedAuditLine, RtErr> {
     let b = line.as_bytes();
@@ -609,6 +668,7 @@ fn parse_audit_json_line(line: &str) -> Result<ParsedAuditLine, RtErr> {
     })
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn format_audit_line_jsonl(
@@ -645,6 +705,7 @@ fn format_audit_line_jsonl(
     s
 }
 
+#[cold]
 #[inline(never)]
 fn verify_audit_jsonl_stream(
     content: &str,
@@ -818,6 +879,8 @@ pub fn probe_server_pub_tcp(target_spec: &str, default_port: u16) -> Result<[u8;
     probe_server_pub_tcp_inner(target_spec, default_port).map_err(fmt_rt_err)
 }
 
+#[cold]
+#[inline(never)]
 fn probe_server_pub_tcp_inner(target_spec: &str, default_port: u16) -> Result<[u8; 32], RtErr> {
     let pt = parse_target_spec(target_spec, default_port)?;
     let addr = resolve_host_addr(&pt.host, pt.port)?;
@@ -914,6 +977,7 @@ fn read_small_confirm_line(r: &mut dyn Read) -> String {
 /// Interactive TOFU confirmation prompt displaying the OpenSSH `SHA256:` fingerprint and
 /// persisting the newly trusted host key to `known_hosts` on explicit user confirmation.
 /// Never bypasses an existing `known_hosts` key mismatch or `@revoked` entry.
+#[cold]
 #[inline(never)]
 pub fn tofu_confirm_and_save(
     kh_path: &Path,
@@ -1049,6 +1113,7 @@ fn sort_archive_entries(v: &mut [(&str, u8)]) {
     }
 }
 
+#[cold]
 #[inline(never)]
 fn read_file_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, RtErr> {
     let mut opts = OpenOptions::new();
@@ -1090,6 +1155,7 @@ fn push_archive_entry_hdr(out: &mut Vec<u8>, kind: u8, rel: &[u8], mode: u32) {
     out.extend_from_slice(&mode.to_le_bytes());
 }
 
+#[cold]
 #[inline(never)]
 fn pack_dir_walk(
     dir_path: &Path,
@@ -1196,6 +1262,7 @@ fn pack_dir_archive_inner(src_dir: &Path) -> Result<Vec<u8>, RtErr> {
 }
 
 /// Ensure each directory component along `rel` under `base` exists as a real (non-symlink) directory.
+#[cold]
 #[inline(never)]
 fn ensure_safe_dir_components(base: &Path, rel: &str) -> Result<PathBuf, RtErr> {
     let mut cur = base.to_path_buf();
@@ -1248,11 +1315,14 @@ pub(crate) fn check_unpack_dst_dir(dst_dir: &Path) -> Result<(), RtErr> {
 
 /// Unpack a `MOTEDIR1` archive safely into `dst_dir`, rejecting traversal, symlinks,
 /// conflicting/duplicate entries, and overflows fail-closed BEFORE touching disk.
+#[cold]
 #[inline(never)]
 pub fn unpack_dir_archive(bytes: &[u8], dst_dir: &Path) -> Result<usize, String> {
     unpack_dir_archive_inner(bytes, dst_dir).map_err(fmt_rt_err)
 }
 
+#[cold]
+#[inline(never)]
 fn unpack_dir_archive_inner(bytes: &[u8], dst_dir: &Path) -> Result<usize, RtErr> {
     if bytes.len() < 9 || &bytes[..8] != ARCHIVE_MAGIC {
         return Err(RtErr::Msg("invalid MOTEDIR1 archive header"));
@@ -1339,7 +1409,7 @@ fn unpack_dir_archive_inner(bytes: &[u8], dst_dir: &Path) -> Result<usize, RtErr
     // Now safe to inspect/create destination root directory.
     check_unpack_dst_dir(dst_dir)?;
     if !dst_dir.exists() {
-        fs::create_dir_all(dst_dir).map_err(|e| RtErr::Io("create_dir_all", e))?;
+        create_dir_all_mode(dst_dir, 0o755).map_err(|e| RtErr::Io("create_dir_all", e))?;
     }
 
     // Pass 2: extract validated entries safely without following symlinks.
@@ -1492,7 +1562,9 @@ fn socks5_handshake_target(conn: &mut TcpStream) -> Result<(String, u16), RtErr>
             let mut ip = [0u8; 16];
             conn.read_exact(&mut ip)
                 .map_err(|e| RtErr::Io("socks5 ipv6", e))?;
-            IpAddr::V6(Ipv6Addr::from(ip)).to_string()
+            let mut s = String::with_capacity(39);
+            fmt_ipv6_into(Ipv6Addr::from(ip), &mut s);
+            s
         }
         _ => {
             let _ = write_socks5_reply(conn, 0x08);
@@ -1511,6 +1583,7 @@ fn socks5_handshake_target(conn: &mut TcpStream) -> Result<(String, u16), RtErr>
 }
 
 /// Run an RFC 1928 SOCKS5 dynamic proxy (`-D [bind_ip:]port`) tunneling CONNECT streams over PQ Mote.
+#[cold]
 #[inline(never)]
 pub fn run_socks5_proxy(
     local_bind: SocketAddr,
@@ -1531,6 +1604,8 @@ pub fn run_socks5_proxy(
     .map_err(fmt_rt_err)
 }
 
+#[cold]
+#[inline(never)]
 fn run_socks5_proxy_inner(
     local_bind: SocketAddr,
     target_spec: &str,
@@ -1544,7 +1619,7 @@ fn run_socks5_proxy_inner(
     let actual = listener
         .local_addr()
         .map_err(|e| RtErr::Io("socks5 local_addr", e))?;
-    eprintln!("mote-socks5: -D {actual}");
+    eprintln!("mote-socks5: -D {}", fmt_sock_addr(actual));
     let active = Arc::new(AtomicUsize::new(0));
 
     while !stop.load(Ordering::Relaxed) {
@@ -1606,6 +1681,7 @@ fn run_socks5_proxy_inner(
 /// Open an ephemeral loopback `ProxyJump` (`-J`) tunnel through a jump daemon to `(dst_host, dst_port)`.
 /// The outer client then runs an end-to-end PQ handshake directly with the final destination;
 /// the jump host only forwards opaque encrypted bytes.
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn open_proxy_jump_tunnel(
@@ -1627,6 +1703,8 @@ pub fn open_proxy_jump_tunnel(
     .map_err(fmt_rt_err)
 }
 
+#[cold]
+#[inline(never)]
 fn open_proxy_jump_inner(
     jump_target_spec: &str,
     jump_key_or_agent: &str,
@@ -1683,9 +1761,12 @@ pub(crate) fn validate_unix_sock_path(path: &str) -> Result<(), RtErr> {
 }
 
 #[cfg(unix)]
+#[cold]
 #[inline(never)]
 fn bind_unix_socket_0600(local_sock_path: &str) -> Result<std::os::unix::net::UnixListener, RtErr> {
-    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
 
     if let Ok(m) = fs::symlink_metadata(local_sock_path) {
@@ -1730,20 +1811,20 @@ fn bind_unix_socket_0600(local_sock_path: &str) -> Result<std::os::unix::net::Un
         .to_str()
         .is_some_and(|s| s.len() <= 100);
     if use_stage {
-        let mut db = fs::DirBuilder::new();
-        db.mode(0o700);
-        if db.create(&stage_dir).is_ok() {
-            let bound = UnixListener::bind(&stage_sock);
-            if let Ok(listener) = bound {
-                if fs::set_permissions(&stage_sock, fs::Permissions::from_mode(0o600)).is_ok()
-                    && fs::rename(&stage_sock, sock_p).is_ok()
-                {
-                    let _ = fs::remove_dir(&stage_dir);
-                    return Ok(listener);
+        if let Ok(c_dir) = CString::new(stage_dir.as_os_str().as_bytes()) {
+            if unsafe { libc::mkdir(c_dir.as_ptr(), 0o700) } == 0 {
+                let bound = UnixListener::bind(&stage_sock);
+                if let Ok(listener) = bound {
+                    if fs::set_permissions(&stage_sock, fs::Permissions::from_mode(0o600)).is_ok()
+                        && fs::rename(&stage_sock, sock_p).is_ok()
+                    {
+                        let _ = fs::remove_dir(&stage_dir);
+                        return Ok(listener);
+                    }
+                    let _ = fs::remove_file(&stage_sock);
                 }
-                let _ = fs::remove_file(&stage_sock);
+                let _ = fs::remove_dir(&stage_dir);
             }
-            let _ = fs::remove_dir(&stage_dir);
         }
     }
 
@@ -1756,6 +1837,7 @@ fn bind_unix_socket_0600(local_sock_path: &str) -> Result<std::os::unix::net::Un
 }
 
 /// Forward a local Unix domain socket to a remote Unix domain socket (`-L /local.sock:/remote.sock`).
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn run_unix_socket_forward(
@@ -1779,6 +1861,8 @@ pub fn run_unix_socket_forward(
     .map_err(fmt_rt_err)
 }
 
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn run_unix_socket_forward_inner(
     local_sock_path: &str,
@@ -1900,6 +1984,7 @@ fn send_raw_pty_chunk(ch: &mut TcpV2Channel, chan_id: u64, data: &[u8]) -> bool 
 
 /// Daemon side of `--raw` encrypted passthrough PTY: streams raw PTY bytes over 16 KiB
 /// encrypted TCP records without VT stripping (supports Kitty/Sixel/OSC 52/OSC 8/mouse).
+#[cold]
 #[inline(never)]
 pub(crate) fn serve_raw_pty_channel(
     mut ch: TcpV2Channel,
@@ -2068,6 +2153,7 @@ pub(crate) fn serve_raw_pty_channel(
 }
 
 /// Client side of `--raw` encrypted passthrough PTY (`mote --raw host`).
+#[cold]
 #[inline(never)]
 pub fn run_raw_pty_client(
     target_spec: &str,
@@ -2079,6 +2165,8 @@ pub fn run_raw_pty_client(
         .map_err(fmt_rt_err)
 }
 
+#[cold]
+#[inline(never)]
 fn run_raw_pty_client_inner(
     target_spec: &str,
     key_or_agent: &str,
@@ -2282,6 +2370,7 @@ fn run_raw_pty_scripted_inner(
 // 8. `MoteCert` Capability Parsing, Loading & Formatting (`mote cert`)
 // ============================================================================
 
+#[cold]
 #[inline(never)]
 pub fn parse_caps_csv(spec: &str) -> Result<u32, String> {
     let mut mask = 0u32;
@@ -2304,42 +2393,40 @@ pub fn parse_caps_csv(spec: &str) -> Result<u32, String> {
     Ok(mask)
 }
 
+#[cold]
 #[inline(never)]
 pub fn format_caps_mask(mask: u32) -> String {
-    let mut names = Vec::new();
-    if (mask & CAP_PTY) != 0 {
-        names.push("pty");
+    let mut out = String::new();
+    for (bit, name) in [
+        (CAP_PTY, "pty"),
+        (CAP_EXEC, "exec"),
+        (CAP_PORT_FWD, "fwd"),
+        (CAP_BULK_CP, "cp"),
+        (CAP_READ_ONLY, "ro"),
+        (CAP_AGENT_STREAM, "agent"),
+        (CAP_COLLAB_WRITE, "collab"),
+    ] {
+        if (mask & bit) != 0 {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(name);
+        }
     }
-    if (mask & CAP_EXEC) != 0 {
-        names.push("exec");
+    if out.is_empty() {
+        out.push_str("none");
     }
-    if (mask & CAP_PORT_FWD) != 0 {
-        names.push("fwd");
-    }
-    if (mask & CAP_BULK_CP) != 0 {
-        names.push("cp");
-    }
-    if (mask & CAP_READ_ONLY) != 0 {
-        names.push("ro");
-    }
-    if (mask & CAP_AGENT_STREAM) != 0 {
-        names.push("agent");
-    }
-    if (mask & CAP_COLLAB_WRITE) != 0 {
-        names.push("collab");
-    }
-    if names.is_empty() {
-        "none".into()
-    } else {
-        names.join(",")
-    }
+    out
 }
 
+#[cold]
 #[inline(never)]
 pub fn load_cert_file(path: &str) -> Result<Vec<u8>, String> {
     load_cert_file_inner(path).map_err(fmt_rt_err)
 }
 
+#[cold]
+#[inline(never)]
 fn load_cert_file_inner(path: &str) -> Result<Vec<u8>, RtErr> {
     let mut f = File::open(path).map_err(|e| RtErr::Io("open cert", e))?;
     let mut raw = Vec::new();
@@ -2358,6 +2445,7 @@ fn load_cert_file_inner(path: &str) -> Result<Vec<u8>, RtErr> {
     Ok(raw)
 }
 
+#[cold]
 #[inline(never)]
 pub fn load_subject_pubkey(arg: &str) -> Result<[u8; 32], String> {
     if let Ok(pk) = hex_decode_32(arg.trim()) {
@@ -2373,6 +2461,7 @@ pub fn load_subject_pubkey(arg: &str) -> Result<[u8; 32], String> {
     Err("subject must be a 64-hex Ed25519 public key or .pub file".into())
 }
 
+#[cold]
 #[inline(never)]
 pub fn issue_cert_to_file(
     ca_key: &IdentityKey,
@@ -2395,6 +2484,8 @@ pub fn issue_cert_to_file(
     .map_err(fmt_rt_err)
 }
 
+#[cold]
+#[inline(never)]
 fn issue_cert_to_file_inner(
     ca_key: &IdentityKey,
     subject_pub: [u8; 32],

@@ -20,33 +20,40 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::collab::{
+    drain_collab_input, new_shared_collab_hub, publish_session_snapshot, record_output_blob,
+    serve_collab_channel, SharedCollabHub, BLOB_AUTO_THRESHOLD,
+};
 use crate::crypto::{random_bytes, IdentityKey};
 use crate::mote2_crypto::{
     authorize_capability, ct_eq_32, decode_client_confirm2, Mote2CryptoError, SessionKeysV2,
     CAP_ALL_INTERACTIVE, CAP_BULK_CP, CAP_EXEC, CAP_PORT_FWD, CAP_PTY, HS2_MSG_CLIENT_CONFIRM,
-    HS2_MSG_CLIENT_HELLO, PKT_V2_DATA, PKT_V2_HANDSHAKE_FRAG, PKT_V2_PUBKEY_PROBE, PROTO_V2,
+    HS2_MSG_CLIENT_HELLO, PKT_V2_DATA, PKT_V2_HANDSHAKE_FRAG,
 };
 use crate::mote2_features::{
-    decode_mote2_frame, Mote2Frame, CHAN_KIND_BULK_CP, CHAN_KIND_RAW_PTY, CHAN_KIND_REV_FWD,
-    CHAN_KIND_TCP_FWD, CHAN_KIND_UNIX_FWD, MAX_DAEMON_SESSIONS, MAX_TCP_EXT_DATA,
+    decode_mote2_frame, Mote2Frame, CHAN_KIND_BULK_CP, CHAN_KIND_COLLAB_ATTACH, CHAN_KIND_RAW_PTY,
+    CHAN_KIND_REV_FWD, CHAN_KIND_TCP_FWD, CHAN_KIND_UNIX_FWD, MAX_DAEMON_SESSIONS,
+    MAX_TCP_EXT_DATA,
 };
 use crate::mote2_runtime::{
     accept_pq_tcp_handshake, addr_tag, connect_pq_tcp_with_cert, fmt_rt_err, is_would_block,
-    new_daemon_hub, poll_tcp_nb, serve_tcp_exec_req, wall_unix_seconds, write_tcp_frame, RtErr,
-    TcpV2Channel, EXEC_IO_TIMEOUT,
+    new_daemon_hub, poll_tcp_nb, serve_tcp_exec_req_with_broker, wall_unix_seconds,
+    write_tcp_frame, RtErr, TcpV2Channel, EXEC_IO_TIMEOUT,
 };
 use crate::openssh_compat::resolve_host_addr;
+use crate::privsep::{apply_daemon_seccomp, apply_strict_worker_sandbox, ExecBrokerClient};
 use crate::pty_sys::{create_exclusive_file_0600, LocalTty, PtyExit, PtyProcess};
 use crate::runtime::{handle_udp_client_hello2, pump_server_pty_step, ClientTtyDriver};
 use crate::session::{ClientSession, Lifecycle, ServerEvent, ServerSession};
 use crate::sync::StateSyncServer;
 use crate::v03_ops::{
     apply_process_hardening, check_unpack_dst_dir, current_reload_epoch, drop_privileges_to_user,
-    install_sighup_handler, pack_dir_archive, poll_sighup_reload, push_u64_str,
+    fmt_sock_addr, install_sighup_handler, pack_dir_archive, poll_sighup_reload, push_u64_str,
     serve_raw_pty_channel, snapshot_auth, unpack_dir_archive, validate_unix_sock_path, AuthStore,
-    PersistentAuditLog, SharedAuthStore, UDP_PUBKEY_PROBE_LEN,
+    PersistentAuditLog, SharedAuthStore,
 };
 use crate::varint::hex_encode;
+use crate::vt::VirtualTerminal;
 
 pub const CP_MODE_UPLOAD: u16 = 1;
 pub const CP_MODE_DOWNLOAD: u16 = 2;
@@ -166,6 +173,78 @@ pub struct DaemonOptions {
     pub audit_log_path: Option<PathBuf>,
     pub run_as_user: Option<String>,
     pub sandbox: bool,
+    pub strict_worker_sandbox: bool,
+    pub exec_broker: Option<ExecBrokerClient>,
+}
+
+#[cold]
+#[inline(never)]
+fn vt_clean_text(term: &VirtualTerminal) -> String {
+    let rows = term.rows();
+    let mut out = String::with_capacity((rows as usize).min(64) * 48);
+    let mut last_non_empty = 0usize;
+    for r in 0..rows {
+        if r > 0 {
+            out.push('\n');
+        }
+        let line = term.row_text(r);
+        let trimmed = line.trim_end();
+        out.push_str(trimmed);
+        if !trimmed.is_empty() {
+            last_non_empty = out.len();
+        }
+    }
+    out.truncate(last_non_empty);
+    out
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sync_collab_if_dirty(
+    collab: &SharedCollabHub,
+    session_name: &str,
+    owner_pub: [u8; 32],
+    term: &VirtualTerminal,
+    exit_code: Option<u32>,
+    active: bool,
+    last_gen: &mut u64,
+    last_exit: &mut Option<u32>,
+    last_active: &mut bool,
+) {
+    let cur_gen = term.mod_gen();
+    if cur_gen != *last_gen || exit_code != *last_exit || active != *last_active {
+        let _ = publish_session_snapshot(
+            collab,
+            session_name,
+            owner_pub,
+            vt_clean_text(term),
+            exit_code,
+            active,
+        );
+        *last_gen = cur_gen;
+        *last_exit = exit_code;
+        *last_active = active;
+    }
+}
+
+fn audit_rec(
+    audit_log: &Option<Arc<PersistentAuditLog>>,
+    audit_id: Option<&IdentityKey>,
+    cid: u64,
+    actor: &str,
+    kind: &str,
+    detail: &str,
+) {
+    if let (Some(ref alog), Some(id)) = (audit_log, audit_id) {
+        alog.record(id, wall_unix_seconds(), cid, actor, kind, detail);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn deny_privsep_pty(aud: &ClientAudit<'_>, detail: &str) -> RtErr {
+    aud.rec("privsep_pty_denied", detail);
+    RtErr::Msg("interactive PTY disabled in --privsep worker")
 }
 
 struct DetachedPty {
@@ -286,6 +365,7 @@ pub(crate) fn validate_fwd_host(host: &str) -> Result<(), RtErr> {
     Ok(())
 }
 
+#[cold]
 #[inline(never)]
 fn open_exclusive_temp_sibling(dst_path: &Path) -> Result<(TempFileGuard, File), RtErr> {
     if fs::symlink_metadata(dst_path)
@@ -355,6 +435,7 @@ fn send_cp_reader(
     Ok((total, digest))
 }
 
+#[cold]
 #[inline(never)]
 fn send_cp_from_file(
     ch: &mut TcpV2Channel,
@@ -433,6 +514,7 @@ fn recv_cp_writer(
     }
 }
 
+#[cold]
 #[inline(never)]
 fn recv_cp_to_file(
     ch: &mut TcpV2Channel,
@@ -472,6 +554,7 @@ fn recv_cp_to_bytes(
     Ok((out, sha))
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn open_or_attach_pty(
@@ -508,8 +591,12 @@ struct ActiveUdpPty {
     vt_replies: VecDeque<Vec<u8>>,
     child_exit: Option<PtyExit>,
     eof_seen_at_us: Option<u64>,
+    last_pub_gen: u64,
+    last_pub_exit: Option<u32>,
+    last_pub_active: bool,
 }
 
+#[cold]
 #[inline(never)]
 fn poll_and_log_sighup(auth_store: &SharedAuthStore) -> bool {
     let Some(res) = poll_sighup_reload(auth_store) else {
@@ -522,6 +609,7 @@ fn poll_and_log_sighup(auth_store: &SharedAuthStore) -> bool {
     true
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn run_udp_daemon_loop(
@@ -529,12 +617,13 @@ fn run_udp_daemon_loop(
     server_id_seed: Zeroizing<[u8; 32]>,
     auth_store: SharedAuthStore,
     audit_log: Option<Arc<PersistentAuditLog>>,
+    collab: SharedCollabHub,
+    strict_worker_sandbox: bool,
     shell: String,
     detached: SharedDetached,
     stop: Arc<AtomicBool>,
 ) -> Result<(), RtErr> {
     let server_id = IdentityKey::from_seed(*server_id_seed);
-    let server_pub = server_id.public;
     drop(server_id_seed);
     let (init_auth, init_cas) = snapshot_auth(&auth_store);
     let cookie_secret = Zeroizing::new(random_bytes::<32>()?);
@@ -567,20 +656,7 @@ fn run_udp_daemon_loop(
                     }
                     let pkt = &rx_buf[..n];
                     let tag = addr_tag(src);
-                    if pkt.len() == UDP_PUBKEY_PROBE_LEN
-                        && pkt[0] == PKT_V2_PUBKEY_PROBE
-                        && pkt[1] == PROTO_V2
-                        && pkt[2..].iter().all(|&b| b == 0)
-                    {
-                        if rate.allow(src.ip(), now / 1_000_000) {
-                            let mut resp = [0u8; UDP_PUBKEY_PROBE_LEN];
-                            resp[0] = PKT_V2_PUBKEY_PROBE;
-                            resp[1] = PROTO_V2;
-                            resp[2..34].copy_from_slice(&server_pub);
-                            let _ = sock.send_to(&resp, src);
-                        }
-                        continue;
-                    }
+                    // Unauthenticated UDP TOFU probes are intentionally dropped (TCP-only TOFU).
                     if pkt[0] == PKT_V2_HANDSHAKE_FRAG {
                         if !rate.allow(src.ip(), now / 1_000_000) {
                             continue;
@@ -608,6 +684,19 @@ fn run_udp_daemon_loop(
                                     hub.take_confirmed_interactive_named(&body, tag, now, now_s)
                                 {
                                     let cid = keys.cid;
+                                    if strict_worker_sandbox {
+                                        if let Some(ref alog) = audit_log {
+                                            alog.record(
+                                                &hub.server_id,
+                                                now_s,
+                                                cid,
+                                                &hex_encode(&cli_pub[..8]),
+                                                "privsep_pty_denied",
+                                                &sess_name,
+                                            );
+                                        }
+                                        continue;
+                                    }
                                     let Ok((proc, sess)) = open_or_attach_pty(
                                         &detached,
                                         &sess_name,
@@ -641,6 +730,9 @@ fn run_udp_daemon_loop(
                                         vt_replies: VecDeque::new(),
                                         child_exit: None,
                                         eof_seen_at_us: None,
+                                        last_pub_gen: 0,
+                                        last_pub_exit: None,
+                                        last_pub_active: false,
                                     });
                                 }
                             }
@@ -665,6 +757,9 @@ fn run_udp_daemon_loop(
         while i < active.len() {
             let now = epoch.elapsed().as_micros() as u64;
             let st = &mut active[i];
+            for chunk in drain_collab_input(&collab, &st.session_name, &st.sess.peer_identity) {
+                let _ = st.proc.write_nonblocking(&chunk);
+            }
             let pty_dead = pump_server_pty_step(
                 &mut st.sess,
                 &mut st.proc,
@@ -674,6 +769,17 @@ fn run_udp_daemon_loop(
                 &mut st.eof_seen_at_us,
                 now,
                 300_000,
+            );
+            sync_collab_if_dirty(
+                &collab,
+                &st.session_name,
+                st.sess.peer_identity,
+                &st.sess.sync.term,
+                st.child_exit.map(|e| e.to_exit_code()),
+                !pty_dead && !st.sess.is_closed(),
+                &mut st.last_pub_gen,
+                &mut st.last_pub_exit,
+                &mut st.last_pub_active,
             );
             if let Ok(pkts) = st.sess.poll_tx(now) {
                 for p in pkts {
@@ -710,16 +816,27 @@ fn run_udp_daemon_loop(
     Ok(())
 }
 
-fn audit_rec(
-    audit_log: &Option<Arc<PersistentAuditLog>>,
-    audit_id: Option<&IdentityKey>,
+#[cold]
+#[inline(never)]
+fn require_cap(granted: u32, need: u32) -> Result<(), RtErr> {
+    if (granted & need) == 0 {
+        return Err(RtErr::V2(Mote2CryptoError::CapabilityDenied));
+    }
+    Ok(())
+}
+
+struct ClientAudit<'a> {
+    log: &'a Option<Arc<PersistentAuditLog>>,
+    id: &'a IdentityKey,
     cid: u64,
-    actor: &str,
-    kind: &str,
-    detail: &str,
-) {
-    if let (Some(ref alog), Some(id)) = (audit_log, audit_id) {
-        alog.record(id, wall_unix_seconds(), cid, actor, kind, detail);
+    actor: &'a str,
+}
+
+impl ClientAudit<'_> {
+    #[cold]
+    #[inline(never)]
+    fn rec(&self, kind: &str, detail: &str) {
+        audit_rec(self.log, Some(self.id), self.cid, self.actor, kind, detail);
     }
 }
 
@@ -731,6 +848,7 @@ fn fmt_host_port_plain(host: &str, port: u16) -> String {
     s
 }
 
+#[cold]
 #[inline(never)]
 fn serve_tcp_rev_fwd(
     mut ch: TcpV2Channel,
@@ -774,6 +892,7 @@ fn serve_tcp_rev_fwd(
     Ok(())
 }
 
+#[cold]
 #[inline(never)]
 fn serve_tcp_bulk_cp(
     mut ch: TcpV2Channel,
@@ -815,6 +934,7 @@ fn serve_tcp_bulk_cp(
     }
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn handle_tcp_client(
@@ -823,14 +943,15 @@ fn handle_tcp_client(
     authorized_clients: Vec<[u8; 32]>,
     trusted_cas: Vec<[u8; 32]>,
     audit_log: Option<Arc<PersistentAuditLog>>,
+    collab: SharedCollabHub,
+    strict_worker_sandbox: bool,
+    exec_broker: Option<ExecBrokerClient>,
     shell: String,
     detached: SharedDetached,
     stop: Arc<AtomicBool>,
 ) -> Result<(), RtErr> {
     let server_id = IdentityKey::from_seed(*server_id_seed);
-    let audit_id = audit_log
-        .is_some()
-        .then(|| IdentityKey::from_seed(*server_id_seed));
+    let audit_id = IdentityKey::from_seed(*server_id_seed);
     drop(server_id_seed);
 
     let Some((link, confirm_mac, mut ch)) =
@@ -840,6 +961,12 @@ fn handle_tcp_client(
     };
     let cid = ch.keys.cid;
     let actor = hex_encode(&link.client_pub[..8]);
+    let aud = ClientAudit {
+        log: &audit_log,
+        id: &audit_id,
+        cid,
+        actor: &actor,
+    };
 
     let Some(first_pkt) = ch.recv_raw_pkt()? else {
         return Ok(());
@@ -851,10 +978,11 @@ fn handle_tcp_client(
 
     // Tag < 0x20 => Interactive PTY state-sync fallback over TCP
     if first_plain[0] < 0x20 {
-        if (link.granted_caps & CAP_PTY) == 0 {
-            return Err(RtErr::V2(Mote2CryptoError::CapabilityDenied));
+        require_cap(link.granted_caps, CAP_PTY)?;
+        if strict_worker_sandbox {
+            return Err(deny_privsep_pty(&aud, &link.session_name));
         }
-        audit_rec(&audit_log, audit_id.as_ref(), cid, &actor, "tcp_pty_open", &link.session_name);
+        aud.rec("tcp_pty_open", &link.session_name);
         return run_tcp_interactive_pty(
             ch,
             link.client_pub,
@@ -863,6 +991,7 @@ fn handle_tcp_client(
             link.session_name,
             shell,
             detached,
+            collab,
             (first_ep, first_num, first_pkt.len(), first_plain),
             stop,
         );
@@ -876,28 +1005,60 @@ fn handle_tcp_client(
                 &link.allowed_cmd_prefix,
                 &command,
             ) {
-                audit_rec(&audit_log, audit_id.as_ref(), cid, &actor, "exec_denied", &command);
+                aud.rec("exec_denied", &command);
                 return Err(e.into());
             }
-            audit_rec(&audit_log, audit_id.as_ref(), cid, &actor, "exec", &command);
+            aud.rec("exec", &command);
             let restricted = !link.allowed_cmd_prefix.is_empty();
-            serve_tcp_exec_req(&mut ch, req_id, &command, restricted)
+            let stdout_b = serve_tcp_exec_req_with_broker(
+                &mut ch,
+                req_id,
+                &command,
+                restricted,
+                exec_broker.as_ref(),
+            )?;
+            if stdout_b.len() >= BLOB_AUTO_THRESHOLD {
+                let _ = record_output_blob(
+                    &collab,
+                    Some(&link.session_name),
+                    link.client_pub,
+                    &stdout_b,
+                    &command,
+                );
+            }
+            Ok(())
         }
+        Mote2Frame::ChanOpen {
+            chan_id,
+            kind: CHAN_KIND_COLLAB_ATTACH,
+            target_host,
+            target_port,
+        } => serve_collab_channel(
+            ch,
+            chan_id,
+            &target_host,
+            target_port,
+            link.client_pub,
+            link.granted_caps,
+            link.used_cert,
+            &audit_id,
+            audit_log.as_ref(),
+            &collab,
+            stop,
+        ),
         Mote2Frame::ChanOpen {
             chan_id,
             kind: CHAN_KIND_TCP_FWD,
             target_host,
             target_port,
         } => {
-            if (link.granted_caps & CAP_PORT_FWD) == 0 {
-                return Err(RtErr::V2(Mote2CryptoError::CapabilityDenied));
-            }
+            require_cap(link.granted_caps, CAP_PORT_FWD)?;
             if target_port == 0 {
                 return Err(RtErr::Msg("invalid forward target port 0"));
             }
             validate_fwd_host(&target_host)?;
             let det = fmt_host_port_plain(&target_host, target_port);
-            audit_rec(&audit_log, audit_id.as_ref(), cid, &actor, "tcp_fwd", &det);
+            aud.rec("tcp_fwd", &det);
             let dst_addr = resolve_host_addr(&target_host, target_port)?;
             let dst = TcpStream::connect_timeout(&dst_addr, Duration::from_secs(10))
                 .map_err(|e| RtErr::Io("connect forward target", e))?;
@@ -909,14 +1070,12 @@ fn handle_tcp_client(
             target_host,
             target_port: _,
         } => {
-            if (link.granted_caps & CAP_PORT_FWD) == 0 {
-                return Err(RtErr::V2(Mote2CryptoError::CapabilityDenied));
-            }
+            require_cap(link.granted_caps, CAP_PORT_FWD)?;
             validate_unix_sock_path(&target_host)?;
-            audit_rec(&audit_log, audit_id.as_ref(), cid, &actor, "unix_fwd", &target_host);
+            aud.rec("unix_fwd", &target_host);
             #[cfg(unix)]
             {
-                let dst = std::os::unix::net::UnixStream::connect(&target_host)
+                let dst = std::os::unix::net::UnixStream::connect(target_host.as_str())
                     .map_err(|e| RtErr::Io("connect unix forward target", e))?;
                 relay_encrypted_peer(ch, RelayPeer::Unix(dst), chan_id, stop)
             }
@@ -932,10 +1091,11 @@ fn handle_tcp_client(
             target_host,
             target_port: _,
         } => {
-            if (link.granted_caps & CAP_PTY) == 0 {
-                return Err(RtErr::V2(Mote2CryptoError::CapabilityDenied));
+            require_cap(link.granted_caps, CAP_PTY)?;
+            if strict_worker_sandbox {
+                return Err(deny_privsep_pty(&aud, &target_host));
             }
-            audit_rec(&audit_log, audit_id.as_ref(), cid, &actor, "raw_pty_open", &target_host);
+            aud.rec("raw_pty_open", &target_host);
             serve_raw_pty_channel(ch, chan_id, &target_host, &shell, stop)
         }
         Mote2Frame::ChanOpen {
@@ -944,12 +1104,10 @@ fn handle_tcp_client(
             target_host,
             target_port,
         } => {
-            if (link.granted_caps & CAP_PORT_FWD) == 0 {
-                return Err(RtErr::V2(Mote2CryptoError::CapabilityDenied));
-            }
+            require_cap(link.granted_caps, CAP_PORT_FWD)?;
             validate_fwd_host(&target_host)?;
             let det = fmt_host_port_plain(&target_host, target_port);
-            audit_rec(&audit_log, audit_id.as_ref(), cid, &actor, "rev_fwd", &det);
+            aud.rec("rev_fwd", &det);
             serve_tcp_rev_fwd(ch, chan_id, &target_host, target_port, stop)
         }
         Mote2Frame::ChanOpen {
@@ -958,22 +1116,21 @@ fn handle_tcp_client(
             target_host,
             target_port,
         } => {
-            if (link.granted_caps & CAP_BULK_CP) == 0 {
-                return Err(RtErr::V2(Mote2CryptoError::CapabilityDenied));
-            }
+            require_cap(link.granted_caps, CAP_BULK_CP)?;
             let path = validate_cp_path(&target_host)?;
             let mut det = String::with_capacity(12 + target_host.len());
             det.push_str("mode=");
             push_u64_str(&mut det, target_port as u64);
             det.push(':');
             det.push_str(&target_host);
-            audit_rec(&audit_log, audit_id.as_ref(), cid, &actor, "bulk_cp", &det);
+            aud.rec("bulk_cp", &det);
             serve_tcp_bulk_cp(ch, chan_id, path, target_port)
         }
         _ => Err(RtErr::Msg("unsupported daemon TCP frame")),
     }
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn run_tcp_interactive_pty(
@@ -984,6 +1141,7 @@ fn run_tcp_interactive_pty(
     session_name: String,
     shell: String,
     detached: SharedDetached,
+    collab: SharedCollabHub,
     first_packet: (u32, u64, usize, Vec<u8>),
     stop: Arc<AtomicBool>,
 ) -> Result<(), RtErr> {
@@ -1003,6 +1161,17 @@ fn run_tcp_interactive_pty(
 
     let (first_ep, first_num, first_wire_len, first_plain) = first_packet;
     let _ = sess.on_decrypted_payload(first_ep, first_num, first_wire_len, &first_plain, 1, now);
+    let mut last_pub_gen = sess.sync.term.mod_gen();
+    let mut last_pub_exit: Option<u32> = None;
+    let mut last_pub_active = true;
+    let _ = publish_session_snapshot(
+        &collab,
+        &session_name,
+        client_pub,
+        vt_clean_text(&sess.sync.term),
+        None,
+        true,
+    );
 
     let mut pty_buf = [0u8; 8192];
     let mut rx_buf = [0u8; 8192];
@@ -1022,8 +1191,11 @@ fn run_tcp_interactive_pty(
         while let Some(p) = ch.pending.pop_front() {
             let _ = sess.on_packet(&p, 1, now);
         }
+        for chunk in drain_collab_input(&collab, &session_name, &client_pub) {
+            let _ = proc.write_nonblocking(&chunk);
+        }
 
-        let _ = pump_server_pty_step(
+        let pty_dead = pump_server_pty_step(
             &mut sess,
             &mut proc,
             &mut vt_replies,
@@ -1032,6 +1204,17 @@ fn run_tcp_interactive_pty(
             &mut eof_seen_at_us,
             now,
             300_000,
+        );
+        sync_collab_if_dirty(
+            &collab,
+            &session_name,
+            client_pub,
+            &sess.sync.term,
+            child_exit.map(|e| e.to_exit_code()),
+            !pty_dead && !sess.is_closed(),
+            &mut last_pub_gen,
+            &mut last_pub_exit,
+            &mut last_pub_active,
         );
 
         if let Ok(pkts) = sess.poll_tx(now) {
@@ -1158,6 +1341,7 @@ fn wait_relay_peer(mote_conn: &TcpStream, raw_peer: &RelayPeer, mote_eof: bool, 
 
 /// Unified encrypted MOTE/2 relay loop shared by TCP `-L`/`-R`, SOCKS5 `-D`, ProxyJump `-J`,
 /// and Unix domain socket forwarding (`CHAN_KIND_UNIX_FWD`).
+#[cold]
 #[inline(never)]
 pub(crate) fn relay_encrypted_peer(
     mut ch: TcpV2Channel,
@@ -1331,6 +1515,7 @@ pub(crate) fn spawn_fwd_channel(
     });
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn run_tcp_accept_loop(
@@ -1338,6 +1523,9 @@ fn run_tcp_accept_loop(
     seed: Zeroizing<[u8; 32]>,
     auth_store: SharedAuthStore,
     audit_log: Option<Arc<PersistentAuditLog>>,
+    collab: SharedCollabHub,
+    strict_worker_sandbox: bool,
+    exec_broker: Option<ExecBrokerClient>,
     sh: String,
     det: SharedDetached,
     st: Arc<AtomicBool>,
@@ -1358,12 +1546,26 @@ fn run_tcp_accept_loop(
                 let s_seed = Zeroizing::new(*seed);
                 let (a, c) = snapshot_auth(&auth_store);
                 let alog = audit_log.clone();
+                let col_c = collab.clone();
+                let brk_c = exec_broker.clone();
                 let shell_c = sh.clone();
                 let det_c = det.clone();
                 let st_c = st.clone();
                 std::thread::spawn(move || {
                     let _slot = slot;
-                    let _ = handle_tcp_client(conn, s_seed, a, c, alog, shell_c, det_c, st_c);
+                    let _ = handle_tcp_client(
+                        conn,
+                        s_seed,
+                        a,
+                        c,
+                        alog,
+                        col_c,
+                        strict_worker_sandbox,
+                        brk_c,
+                        shell_c,
+                        det_c,
+                        st_c,
+                    );
                 });
             }
             Err(e) if is_would_block(&e) => {
@@ -1389,6 +1591,7 @@ pub fn run_daemon_with_options(cfg: DaemonConfig, opts: DaemonOptions) -> Result
     run_daemon_inner(cfg, opts).map_err(fmt_rt_err)
 }
 
+#[cold]
 #[inline(never)]
 fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr> {
     if cfg.authorized_clients.is_empty() && cfg.trusted_cas.is_empty() {
@@ -1404,7 +1607,7 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
         sock.set_nonblocking(true)
             .map_err(|e| RtErr::Io("udp nonblocking", e))?;
         let local = sock.local_addr().map_err(|e| RtErr::Io("udp local", e))?;
-        eprintln!("mote-daemon: UDP {local} pub={host_pub}");
+        eprintln!("mote-daemon: UDP {} pub={host_pub}", fmt_sock_addr(local));
         Some(sock)
     } else {
         None
@@ -1418,7 +1621,7 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
         let local = listener
             .local_addr()
             .map_err(|e| RtErr::Io("tcp local", e))?;
-        eprintln!("mote-daemon: TCP {local} pub={host_pub}");
+        eprintln!("mote-daemon: TCP {} pub={host_pub}", fmt_sock_addr(local));
         Some(listener)
     } else {
         None
@@ -1434,7 +1637,16 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
     if let Some(ref user) = opts.run_as_user {
         drop_privileges_to_user(user).map_err(RtErr::Owned)?;
     }
-    apply_process_hardening(opts.sandbox).map_err(RtErr::Owned)?;
+    if opts.strict_worker_sandbox {
+        apply_process_hardening(!cfg!(windows)).map_err(RtErr::Owned)?;
+        apply_strict_worker_sandbox().map_err(RtErr::Owned)?;
+        eprintln!("mote-daemon: privsep worker locked (no-exec/no-fork; exec via Monitor broker)");
+    } else if opts.sandbox {
+        apply_process_hardening(true).map_err(RtErr::Owned)?;
+        apply_daemon_seccomp().map_err(RtErr::Owned)?;
+    } else {
+        apply_process_hardening(false).map_err(RtErr::Owned)?;
+    }
     install_sighup_handler();
 
     let auth_store: SharedAuthStore = Arc::new(std::sync::RwLock::new(AuthStore {
@@ -1444,34 +1656,32 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
         ca_path: opts.ca_path,
         reloaded_epoch: current_reload_epoch(),
     }));
+    let collab = new_shared_collab_hub();
+    let strict_worker = opts.strict_worker_sandbox;
 
     let has_udp = udp_sock.is_some();
-    let udp_handle = match (udp_sock, tcp_listener.is_some()) {
-        (Some(sock), true) => {
-            let seed = Zeroizing::new(*cfg.server_id_seed);
-            let astore = auth_store.clone();
-            let alog = audit_log.clone();
-            let sh = cfg.shell.clone();
-            let det = detached.clone();
-            let st = cfg.stop.clone();
-            Some(std::thread::spawn(move || {
-                let _ = run_udp_daemon_loop(sock, seed, astore, alog, sh, det, st);
-            }))
-        }
-        (Some(sock), false) => {
+    let udp_handle = udp_sock.map(|sock| {
+        let seed = Zeroizing::new(*cfg.server_id_seed);
+        let astore = auth_store.clone();
+        let alog = audit_log.clone();
+        let col = collab.clone();
+        let sh = cfg.shell.clone();
+        let det = detached.clone();
+        let st = cfg.stop.clone();
+        std::thread::spawn(move || {
             let _ = run_udp_daemon_loop(
                 sock,
-                Zeroizing::new(*cfg.server_id_seed),
-                auth_store.clone(),
-                audit_log.clone(),
-                cfg.shell.clone(),
-                detached.clone(),
-                cfg.stop.clone(),
+                seed,
+                astore,
+                alog,
+                col,
+                strict_worker,
+                sh,
+                det,
+                st,
             );
-            None
-        }
-        (None, _) => None,
-    };
+        })
+    });
 
     if let Some(listener) = tcp_listener {
         run_tcp_accept_loop(
@@ -1479,6 +1689,9 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
             Zeroizing::new(*cfg.server_id_seed),
             auth_store,
             audit_log,
+            collab,
+            strict_worker,
+            opts.exec_broker,
             cfg.shell,
             detached.clone(),
             cfg.stop,
@@ -1522,6 +1735,7 @@ pub fn run_live_tcp_client_with_cert(
     .map_err(fmt_rt_err)
 }
 
+#[cold]
 #[inline(never)]
 fn run_live_tcp_client_inner(
     target_spec: &str,
@@ -1681,6 +1895,7 @@ pub(crate) fn run_tcp_fwd_accept_loop(
     Ok(())
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn run_local_port_forward_inner(
@@ -1703,7 +1918,10 @@ fn run_local_port_forward_inner(
     let actual_bind = listener
         .local_addr()
         .map_err(|e| RtErr::Io("local_addr", e))?;
-    eprintln!("mote-forward: -L {actual_bind} -> {dst_host}:{dst_port}");
+    eprintln!(
+        "mote-forward: -L {} -> {dst_host}:{dst_port}",
+        fmt_sock_addr(actual_bind)
+    );
     run_tcp_fwd_accept_loop(
         listener,
         target_spec,
@@ -1769,6 +1987,7 @@ pub fn run_remote_port_forward_with_cert(
     .map_err(fmt_rt_err)
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn run_remote_port_forward_inner(
@@ -1920,6 +2139,7 @@ fn open_cp_channel(
     Ok(ch)
 }
 
+#[cold]
 #[inline(never)]
 fn run_cp_upload_inner(
     local_path: &str,
@@ -1989,6 +2209,7 @@ pub fn run_cp_download_with_cert(
     .map_err(fmt_rt_err)
 }
 
+#[cold]
 #[inline(never)]
 fn run_cp_download_inner(
     target_spec: &str,
@@ -2033,6 +2254,7 @@ pub fn run_cp_dir_upload(
     .map_err(fmt_rt_err)
 }
 
+#[cold]
 #[inline(never)]
 fn run_cp_dir_upload_inner(
     local_dir: &str,
@@ -2078,6 +2300,7 @@ pub fn run_cp_dir_download(
     .map_err(fmt_rt_err)
 }
 
+#[cold]
 #[inline(never)]
 fn run_cp_dir_download_inner(
     target_spec: &str,

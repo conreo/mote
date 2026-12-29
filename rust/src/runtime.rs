@@ -28,6 +28,7 @@ use crate::pty_sys::{
 };
 use crate::session::{ClientEvent, ClientSession, Lifecycle, ServerEvent, ServerSession};
 use crate::sync::{render_scrollback_overlay_ansi, render_viewport_ansi};
+use crate::v03_ops::fmt_sock_addr;
 use crate::varint::{hex_decode_32, hex_encode, CodecError};
 
 const MAX_RX_PER_TICK: usize = 32;
@@ -40,11 +41,14 @@ fn now_us(epoch: Instant) -> u64 {
     epoch.elapsed().as_micros() as u64
 }
 
+#[cold]
+#[inline(never)]
 pub fn generate_identity_file(path: &str) -> Result<[u8; 32], String> {
     let mut seed = random_bytes::<32>().map_err(|e| fmt_rt_err(e.into()))?;
     let id = IdentityKey::from_seed(seed);
     let pub_key = id.public;
-    let mut hex = format!("{}\n", hex_encode(&seed));
+    let mut hex = hex_encode(&seed);
+    hex.push('\n');
     seed.zeroize();
     let res = write_secret_file_0600(path, hex.as_bytes());
     hex.zeroize();
@@ -453,6 +457,7 @@ pub fn run_live_server(
     run_live_server_inner(bind_addr, shell, server_id, authorized_clients).map_err(fmt_rt_err)
 }
 
+#[cold]
 #[inline(never)]
 fn run_live_server_inner(
     bind_addr: SocketAddr,
@@ -468,7 +473,8 @@ fn run_live_server_inner(
         .map_err(|e| RtErr::Io("set_nonblocking", e))?;
     let local = sock.local_addr().map_err(|e| RtErr::Io("local_addr", e))?;
     eprintln!(
-        "mote-server: listening on UDP {local} (PQ ML-KEM-768+X25519) pub={}",
+        "mote-server: listening on UDP {} (PQ ML-KEM-768+X25519) pub={}",
+        fmt_sock_addr(local),
         hex_encode(&server_id.public)
     );
 
@@ -476,8 +482,9 @@ fn run_live_server_inner(
     let (mut sess, mut client_addr) =
         wait_for_confirmed_session(&sock, server_id, authorized_clients, epoch)?;
     eprintln!(
-        "mote-server: confirmed session cid={} peer={client_addr}",
-        sess.keys.cid
+        "mote-server: confirmed session cid={} peer={}",
+        sess.keys.cid,
+        fmt_sock_addr(client_addr)
     );
 
     let mut proc = PtyProcess::spawn(shell, &[], 24, 80).map_err(|e| RtErr::Io("spawn pty", e))?;
@@ -500,7 +507,10 @@ fn run_live_server_inner(
                         for ev in evs {
                             if matches!(ev, ServerEvent::Roamed { .. }) {
                                 client_addr = src;
-                                eprintln!("mote-server: authenticated roam -> {client_addr}");
+                                eprintln!(
+                                    "mote-server: authenticated roam -> {}",
+                                    fmt_sock_addr(client_addr)
+                                );
                             }
                         }
                     }
@@ -586,6 +596,7 @@ pub fn run_live_client_with_cert(
     .map_err(fmt_rt_err)
 }
 
+#[cold]
 #[inline(never)]
 fn run_live_client_inner(
     target_spec: &str,

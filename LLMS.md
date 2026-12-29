@@ -8,17 +8,18 @@
 
 ## Executive Summary (Machine-Checkable Facts)
 
-- **Repository:** `conreo/mote` (`mote v0.3.0-beta.1`, unified single PQ protocol + multi-session hardened daemon)
-- **Implementations (100% wire-compatible):**
-  - **Production:** Rust `2021` ([rust/](rust/)), **`1,036,832 B`** (`1.01 MB`) stripped `x86_64-unknown-linux-gnu` binary, **`43/43`** release tests (`0` warnings), cross-checked (`0` errors, `0` warnings) for `x86_64-pc-windows-msvc` and built natively on Linux (glibc + musl), macOS (arm64 + x86_64), and Windows (MSVC) in GitHub Actions.
+- **Repository:** `conreo/mote` (`mote v0.4.0-beta.1`, unified single PQ protocol + `--privsep` hardened pure-Rust daemon + live Human ↔ AI co-pilot)
+- **Implementations (100% pure Rust production + Blood reference oracle):**
+  - **Production:** Rust `2021` ([rust/](rust/)), **`1,012,128 B`** (`988 KB`) stripped `x86_64-unknown-linux-gnu` binary (**zero C dependencies** — pure-Rust `miniz_oxide` DEFLATE with 1 MiB zip-bomb ceiling), **`48/48`** release tests (`0` warnings), cross-checked (`0` errors, `0` warnings) for `aarch64-apple-darwin`, `x86_64-apple-darwin`, and `x86_64-pc-windows-msvc` and built natively on Linux (glibc + musl), macOS (arm64 + x86_64), and Windows (MSVC) in GitHub Actions.
   - **Reference Prototype:** Blood `0.0.26` ([src/](src/)), `blood check` (`ok`), `blood lint` (`0` findings), `16/16` tests.
-  - **Formal Verification:** Lean `4.35.0` ([proofs/MoteProtocol.lean](proofs/MoteProtocol.lean)), **`31/31`** theorems machine-checked, `0` `sorryAx`, only standard kernel axioms (`propext`, `Classical.choice`, `Quot.sound`).
+  - **Formal Verification:** Lean `4.35.0` ([proofs/MoteProtocol.lean](proofs/MoteProtocol.lean)), **`33/33`** theorems machine-checked, `0` `sorryAx`, only standard kernel axioms (`propext`, `Classical.choice`, `Quot.sound`).
 - **FIPS 203 ML-KEM-768 differential check:** Pure-Blood [src/mlkem768.blood](src/mlkem768.blood) matched RustCrypto `ml-kem 0.3.8` on **`75,776 / 75,776` bytes** across 16 deterministic vectors (`ek`, expanded `dk`, `ct`, normal `ss`, implicit-rejection `ss`).
 - **Bandwidth (2,000-line / `160,660 B` log burst on `24×80`):**
-  - Raw SSH: `160,660 B` | Raw + zstd (`-C` equiv): `6,495 B`
-  - **MOTE/1 steady-state (diff + ACK):** **`313 B`** (`-99.8%` vs raw SSH, `-95.2%` vs zstd)
-  - **MOTE/1 VT throughput (warmed):** `~115 us` (`~1.4 GB/s`) | Sync RTT: `12.5–17.7 us`
-  - **MOTE/2 PQ handshake (`ML-KEM-768 + X25519 + Ed25519`):** `2,896 B` (`<= 1,200 B` MTU frags, `~431–457 us` quiet) | AEAD frame RTT: `11.5–15.1 us` | Stateless cookie retry: `34 B`
+  - Raw SSH: `160,660 B` | Raw + DEFLATE (`-C` equiv): `9,301 B`
+  - **Mote steady-state (diff + ACK):** **`354 B`** (`-99.8%` vs raw SSH, `-96.2%` vs DEFLATE)
+  - **Live PTY vs OpenSSH 10.2p1:** **`4,734 B`** (`13.9 ms`) vs `172,028 B` (`199.5 ms`) raw / `17,812 B` (`168.7 ms`) `-C`
+  - **VT throughput (warmed):** `110.3 us` (`~1,388 MB/s`) | Incremental sync RTT: `40.6 us` (`154 B/sync avg`)
+  - **PQ handshake (`ML-KEM-768 + X25519 + Ed25519`):** `2,737 B` (`<= 1,200 B` MTU frags, `450.1 us` warmed median) | Stateless cookie retry: `34 B` | UDP TOFU amplification: **`0.0×` (TCP-only)**
 
 ---
 
@@ -69,11 +70,14 @@
 
 ---
 
-## CLI Interface (`mote v0.3.0-beta.1`)
+## CLI Interface (`mote v0.4.0-beta.1`)
 
 ```text
-mote [opts] [user@]<host[:port]> [-- <cmd>]     # --tofu, --raw, -s <name>, -J <jump>, -L/-R/-D, --cert
-mote daemon --key <f> --auth <f> [--ca <f>] [--audit-log <f>] [--run-as u] [--sandbox] [--udp ip:p] [--tcp ip:p]
+mote [opts] [user@]<host[:port]> [-- <cmd>]     # --tofu (TCP-only), --raw, -s <name>, -J <jump>, -L/-R/-D, --cert
+mote daemon --key <f> --auth <f> [--ca <f>] [--audit-log <f>] [--run-as u] [--sandbox|--privsep] [--udp ip:p] [--tcp ip:p]
+mote attach -s <name> [--read-only] [--json] <host[:port]>   # Live Human <-> AI observer / AgentSync JSONL
+mote handoff -s <name> --to human|agent|shared <host[:port]> # Owner-enforced control handoff (audited)
+mote blob fetch <sha256> [--offset N] [--len M] <host[:port]># Lazy content-addressed output range fetch
 mote cp [-r] [opts] <src> <dst>                 # Encrypted SHA-256 verified file or recursive directory copy
 mote forward -L|-R|-D <spec> <host[:port]>      # TCP, Unix socket, or SOCKS5 dynamic forwarding
 mote cert issue --ca <key> --subject <pub> --ttl <sec> [--caps csv] [--cmd-prefix s] -o <file>
@@ -93,19 +97,18 @@ Environment variables:
 ## Verification Gate Commands
 
 ```bash
-# Rust tests + release build + benchmarks
+# Rust tests + release build + benchmarks (zero C dependencies)
 cd rust && cargo test --release && cargo build --release
 ./target/release/mote bench && ./target/release/mote bench-v2
 
-# Cross-target Rust check (macOS ARM64/x86_64 + Windows MSVC/GNU)
-PKG_CONFIG_ALLOW_CROSS=1 ZSTD_SYS_USE_PKG_CONFIG=1 cargo check --tests --target aarch64-apple-darwin
-PKG_CONFIG_ALLOW_CROSS=1 ZSTD_SYS_USE_PKG_CONFIG=1 cargo check --tests --target x86_64-apple-darwin
-PKG_CONFIG_ALLOW_CROSS=1 ZSTD_SYS_USE_PKG_CONFIG=1 cargo check --tests --target x86_64-pc-windows-msvc
-PKG_CONFIG_ALLOW_CROSS=1 ZSTD_SYS_USE_PKG_CONFIG=1 cargo check --tests --target x86_64-pc-windows-gnu
+# Cross-target Rust check (macOS ARM64/x86_64 + Windows MSVC — no C cross-compiler needed)
+cargo check --tests --target aarch64-apple-darwin
+cargo check --tests --target x86_64-apple-darwin
+cargo check --tests --target x86_64-pc-windows-msvc
 
 # Blood check + lint + uncached tests
 blood --frozen check && blood --frozen lint && BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --offline
 
-# Lean 4.35.0 formal proof check (must print 26 axioms lines, 0 sorryAx)
+# Lean 4.35.0 formal proof check (must print 33 axioms lines, 0 sorryAx)
 cd proofs && lean MoteProtocol.lean
 ```

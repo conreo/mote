@@ -570,6 +570,31 @@ theorem auth_reload_fail_closed (curAuth curCa newAuth newCa : Nat) (parsedOk : 
     | inr hz => omega
   · simp [h, hcur]
 
+/-- Theorem 23 (Human ↔ AI Handoff Write-Gating Safety):
+    When `controlOwner = human` (0), an agent write is ALWAYS denied regardless of write capability;
+    only when `controlOwner` is `agent` (1) or `shared` (2) AND the agent holds write cap is it allowed. -/
+def agentWriteAllowed (controlOwner : Nat) (hasWriteCap : Bool) : Bool :=
+  hasWriteCap && (controlOwner == 1 || controlOwner == 2)
+
+theorem handoff_blocks_agent_when_human_owns (hasWriteCap : Bool) :
+    agentWriteAllowed 0 hasWriteCap = false := by
+  unfold agentWriteAllowed
+  simp
+
+/-- Theorem 24 (Bounded Pure-Rust Decompression Zip-Bomb Defense):
+    Any frame accepted by `boundedDecompress` has expanded size `≤ maxLimit`. -/
+def boundedDecompress (expandedSize maxLimit : Nat) : Option Nat :=
+  if expandedSize ≤ maxLimit then some expandedSize else none
+
+theorem decompression_respects_hard_limit (expandedSize maxLimit outSize : Nat)
+    (h : boundedDecompress expandedSize maxLimit = some outSize) :
+    outSize ≤ maxLimit := by
+  unfold boundedDecompress at h
+  split at h
+  · injection h with heq
+    omega
+  · cases h
+
 -- ============================================================================
 -- Axiom Audit (must list ONLY standard Lean kernel axioms, ZERO sorryAx!)
 -- ============================================================================
@@ -605,5 +630,7 @@ theorem auth_reload_fail_closed (curAuth curCa newAuth newCa : Nat) (parsedOk : 
 #print axioms rate_limiter_never_exceeds_cap
 #print axioms archive_path_safe_no_traversal
 #print axioms auth_reload_fail_closed
+#print axioms handoff_blocks_agent_when_human_owns
+#print axioms decompression_respects_hard_limit
 
 end MoteProtocol

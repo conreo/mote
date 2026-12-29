@@ -14,7 +14,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use mote::crypto::IdentityKey;
 use mote::daemon::{
@@ -208,9 +208,12 @@ fn tofu_live_udp_tcp_probe_fingerprint_and_known_hosts() {
     wait_tcp_ready(tcp_addr);
 
     let tcp_pub = probe_server_pub_tcp(&tcp_addr.to_string(), tcp_addr.port()).expect("tcp probe");
-    let udp_pub = probe_server_pub_udp(&udp_addr.to_string(), udp_addr.port()).expect("udp probe");
     assert_eq!(tcp_pub, srv_id.public);
-    assert_eq!(udp_pub, srv_id.public);
+    // v0.4: UDP TOFU probe is intentionally disabled (TCP-only TOFU -> 0.0x UDP reflection)
+    assert!(
+        probe_server_pub_udp(&udp_addr.to_string(), udp_addr.port()).is_err(),
+        "UDP TOFU probe must be ignored (TCP-only TOFU)"
+    );
 
     let fp = format_openssh_fingerprint_sha256(&tcp_pub);
     assert!(fp.starts_with("SHA256:"));
@@ -613,6 +616,7 @@ fn cert_caps_sighup_hot_reload_audit_log_and_raw_pty_e2e() {
                 audit_log_path: Some(aud_c),
                 run_as_user: None,
                 sandbox: false,
+                ..DaemonOptions::default()
             },
         );
     });
@@ -942,21 +946,24 @@ fn sec_tofu_revoked_mismatch_known_hosts_injection_and_udp_zero_amplification() 
 
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     sock.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
-    // 2-byte probe must be ignored (no 17x amplification!)
+    // Both 2-byte and 34-byte UDP probes must be silently dropped (0.0x UDP amplification; TCP-only TOFU!)
     sock.send_to(&[PKT_V2_PUBKEY_PROBE, PROTO_V2], udp_addr).unwrap();
     let mut rx = [0u8; 64];
     assert!(
         sock.recv_from(&mut rx).is_err(),
-        "daemon must NOT amplify 2-byte UDP probe"
+        "daemon must NOT reply to 2-byte UDP probe"
     );
-    // 34-byte padded probe gets exact 34-byte response (1.0x)
     let mut padded = [0u8; UDP_PUBKEY_PROBE_LEN];
     padded[0] = PKT_V2_PUBKEY_PROBE;
     padded[1] = PROTO_V2;
     sock.send_to(&padded, udp_addr).unwrap();
-    let (n, _) = sock.recv_from(&mut rx).expect("34-byte probe reply");
-    assert_eq!(n, 34);
-    assert_eq!(&rx[2..34], &srv_id.public);
+    assert!(
+        sock.recv_from(&mut rx).is_err(),
+        "daemon must drop all UDP TOFU probes (TCP-only TOFU)"
+    );
+    // TCP TOFU probe works cleanly after 3-way TCP handshake
+    let tcp_pub = probe_server_pub_tcp(&tcp_addr.to_string(), tcp_addr.port()).expect("tcp probe");
+    assert_eq!(tcp_pub, srv_id.public);
 
     stop.store(true, Ordering::Relaxed);
     let _ = h.join();

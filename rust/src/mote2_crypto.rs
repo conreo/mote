@@ -258,6 +258,8 @@ fn write_cert_signing_bytes<'a>(
 }
 
 impl MoteCert {
+    #[cold]
+    #[inline(never)]
     pub fn issue(
         ca_key: &IdentityKey,
         subject_pub: [u8; 32],
@@ -296,6 +298,7 @@ impl MoteCert {
         })
     }
 
+    #[cold]
     #[inline(never)]
     pub fn encode(&self) -> Result<Vec<u8>, Mote2CryptoError> {
         let pb = self.allowed_cmd_prefix.as_bytes();
@@ -319,6 +322,7 @@ impl MoteCert {
         Ok(b)
     }
 
+    #[cold]
     #[inline(never)]
     pub fn decode(src: &[u8]) -> Result<Self, Mote2CryptoError> {
         if src.len() < 159 || src[0] != 1 {
@@ -354,6 +358,7 @@ impl MoteCert {
         })
     }
 
+    #[cold]
     #[inline(never)]
     pub fn verify(&self, trusted_cas: &[[u8; 32]], now_s: u64) -> Result<(), Mote2CryptoError> {
         if self.version != 1 {
@@ -391,6 +396,8 @@ impl MoteCert {
 }
 
 /// R1: Splits a restricted command into safe direct-exec argv tokens, rejecting all shell metacharacters.
+#[cold]
+#[inline(never)]
 pub fn split_safe_argv(cmd: &str) -> Result<Vec<&str>, Mote2CryptoError> {
     if cmd.is_empty() {
         return Err(Mote2CryptoError::CommandNotAllowed);
@@ -425,6 +432,8 @@ pub fn split_safe_argv(cmd: &str) -> Result<Vec<&str>, Mote2CryptoError> {
     Ok(parts)
 }
 
+#[cold]
+#[inline(never)]
 pub fn authorize_capability(
     granted_caps: u32,
     required_cap: u32,
@@ -453,6 +462,7 @@ pub fn authorize_capability(
 // 3. MTU-Safe Handshake Fragmentation & Peer-Scoped Reassembler (R13)
 // ============================================================================
 
+#[inline(never)]
 pub fn fragment_handshake_msg(
     msg_type: u8,
     hs_id: u64,
@@ -789,6 +799,7 @@ impl SessionKeysV2 {
         self.epoch_start_us = now_us;
     }
 
+    #[inline(never)]
     pub fn rekey_advance(&mut self, is_server: bool, now_us: u64) -> Result<(), Mote2CryptoError> {
         if self.epoch == u32::MAX {
             return Err(Mote2CryptoError::NonceExhausted);
@@ -1350,6 +1361,7 @@ pub fn decode_client_confirm2(raw: &[u8]) -> Result<(u64, [u8; 32]), Mote2Crypto
     Ok((cid, mac))
 }
 
+#[inline(never)]
 pub fn mlkem768_encaps_deterministic(
     ek_bytes: &[u8],
     m: &[u8; 32],
@@ -1378,6 +1390,7 @@ pub struct ClientHandshakeV2 {
 impl ZeroizeOnDrop for ClientHandshakeV2 {}
 
 impl ClientHandshakeV2 {
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         client_id: &IdentityKey,
@@ -1462,6 +1475,7 @@ impl ClientHandshakeV2 {
         ))
     }
 
+    #[inline(never)]
     pub fn attach_external_sig(&mut self, sig: &[u8; 64]) -> Result<Vec<Vec<u8>>, Mote2CryptoError> {
         if self.sig_attached {
             return Err(Mote2CryptoError::BadPacket);
@@ -1539,6 +1553,7 @@ pub struct AuditLog {
     pub head_hash: [u8; 32],
 }
 
+#[cold]
 #[inline(never)]
 pub(crate) fn compute_audit_hash(
     prev_hash: &[u8; 32],
@@ -1575,6 +1590,7 @@ impl AuditLog {
         }
     }
 
+    #[cold]
     #[inline(never)]
     pub fn append(
         &mut self,
@@ -1609,6 +1625,7 @@ impl AuditLog {
         });
     }
 
+    #[cold]
     #[inline(never)]
     pub fn verify(&self, server_pub: &[u8; 32]) -> bool {
         let mut expected_prev = [0u8; 32];

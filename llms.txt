@@ -1,16 +1,16 @@
-# Mote (`v0.3.0-beta.1`)
+# Mote (`v0.4.0-beta.1`)
 
-> Ultra-low-bandwidth, unified post-quantum (`ML-KEM-768 + X25519`) roaming remote shell (own wire protocol; reuses existing `~/.ssh` Ed25519 keys, config, and `ssh-agent`) with multi-session daemon, TCP fallback, `--raw` PTY, encrypted OpenSSH key decryption, `--tofu`, `-L`/`-R`/`-D` SOCKS5, Unix socket forwarding, `-J` ProxyJump, SHA-256 `mote cp -r`, scoped `MoteCert`, `SIGHUP` hot-reload, and signed JSONL audit logs — formally verified in Lean 4 (4.35.0, 31 theorems) and implemented in Rust (1,036,832 B stripped binary, 43/43 release tests).
+> Pure-Rust (zero C dependencies), ultra-low-bandwidth, unified post-quantum (`ML-KEM-768 + X25519`) roaming remote shell (own wire protocol; reuses existing `~/.ssh` Ed25519 keys, config, and `ssh-agent`) with multi-session `--privsep` daemon (`seccomp-bpf`/Seatbelt/Job Object sandbox), TCP-only `--tofu`, live Human ↔ AI Agent co-pilot (`attach --read-only --json`, owner-gated `handoff`, SHA-256 `blob fetch`), `--raw` PTY, encrypted OpenSSH key decryption, `-L`/`-R`/`-D` SOCKS5, Unix socket forwarding, `-J` ProxyJump, SHA-256 `mote cp -r`, scoped `MoteCert`, `SIGHUP` hot-reload, and signed JSONL audit logs — formally verified in Lean 4 (4.35.0, 33 theorems) and implemented in Rust (1,012,128 B / 988 KB stripped binary, 48/48 release tests).
 
 ## LLM & Agent Documentation
-- [LLMS.md](LLMS.md): Full machine-oriented technical reference, 39-row comparison matrix, exact benchmarks, CLI flags, and verification commands.
+- [LLMS.md](LLMS.md): Full machine-oriented technical reference, comparison matrix, exact benchmarks, CLI flags, and verification commands.
 - [docs/llm/protocol.md](docs/llm/protocol.md): Exact MOTE/1 & MOTE/2 byte-level wire specification, packet headers, frame tags, KDF labels, capability bits, and invariants.
 - [docs/llm/architecture.md](docs/llm/architecture.md): 1:1 module map across Blood (`src/`), Rust (`rust/src/`), and Lean 4 (`proofs/MoteProtocol.lean`), build/test commands, and invariants checklist.
-- [SECURITY.md](SECURITY.md): Cryptographic suite, dropped OpenSSH legacy algorithms, and zeroization/constant-time guarantees.
+- [SECURITY.md](SECURITY.md): Cryptographic suite, zero-C pure-Rust stack, `--privsep` OS sandboxing, dropped legacy algorithms, and zeroization/constant-time guarantees.
 - [benchmarks/RESULTS.md](benchmarks/RESULTS.md): Live head-to-head wire & latency benchmark comparing Mote vs OpenSSH 10.2p1.
-- [proofs/MoteProtocol.lean](proofs/MoteProtocol.lean): 31 machine-checked Lean 4.35.0 theorems (zero `sorryAx`).
+- [proofs/MoteProtocol.lean](proofs/MoteProtocol.lean): 33 machine-checked Lean 4.35.0 theorems (zero `sorryAx`).
 
 ## Human Documentation
 - [README.md](README.md): Human-friendly overview, visual summary, comparison table, and 30-second Quick Start.
-- [docs/humans/getting-started.md](docs/humans/getting-started.md): Step-by-step installation, key setup, daemon operations, and side-by-side cohabitation with OpenSSH.
+- [docs/humans/getting-started.md](docs/humans/getting-started.md): Step-by-step installation, key setup, `--privsep` daemon operations, Human ↔ AI co-pilot commands, and side-by-side cohabitation with OpenSSH.
 - [docs/humans/concepts.md](docs/humans/concepts.md): Plain-English explanation of viewport state-sync, UDP roaming, ML-KEM-768 post-quantum KEX, Human ↔ AI Agent handoff, and Lean 4 proofs.

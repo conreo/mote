@@ -718,6 +718,7 @@ impl Screen {
         }
     }
 
+    #[cold]
     fn resize(&mut self, new_rows: usize, new_cols: usize, next_id: &mut u64, mod_gen: u64) {
         self.linearize();
         let old_cols = self.cols;
@@ -826,6 +827,7 @@ impl Screen {
         self.ascii_slab[top * c..(bot + 1) * c].rotate_left(n * c);
     }
 
+    #[cold]
     fn scroll_down(&mut self, count: usize, next_id: &mut u64, mod_gen: u64) {
         let top = self.scroll_top;
         let bot = self.scroll_bottom.min(self.rows.saturating_sub(1));
@@ -1040,6 +1042,11 @@ impl VirtualTerminal {
     #[inline]
     pub fn scrollback_len(&self) -> u64 {
         self.primary.scrollback.len() as u64
+    }
+
+    #[inline]
+    pub const fn mod_gen(&self) -> u64 {
+        self.mod_counter
     }
 
     #[inline]
@@ -1333,6 +1340,7 @@ impl VirtualTerminal {
         }
     }
 
+    #[cold]
     fn dispatch_csi(&mut self, final_b: u8, mg: u64) {
         if self.csi_private {
             let set = final_b == b'h';
@@ -1531,7 +1539,12 @@ impl VirtualTerminal {
             b'n' => {
                 if self.csi_param_len > 0 && self.csi_params[0] == 6 {
                     let s = self.active();
-                    let reply = format!("\x1b[{};{}R", s.cursor_row + 1, s.cursor_col + 1);
+                    let mut reply = String::with_capacity(16);
+                    reply.push_str("\x1b[");
+                    crate::v03_ops::push_u64_str(&mut reply, (s.cursor_row + 1) as u64);
+                    reply.push(';');
+                    crate::v03_ops::push_u64_str(&mut reply, (s.cursor_col + 1) as u64);
+                    reply.push('R');
                     self.replies.push(reply.into_bytes());
                 }
             }
@@ -1540,6 +1553,7 @@ impl VirtualTerminal {
         }
     }
 
+    #[cold]
     fn apply_sgr(&mut self) {
         let count = self.csi_param_len;
         let params = self.csi_params;

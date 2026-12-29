@@ -1,16 +1,19 @@
-//! Shared MOTE/1 terminal zstd dictionary and adaptive bulk compression helpers.
-//! Dictionary bytes match Blood `src/dict.blood` byte-for-byte for cross-language wire interop.
+//! Pure-Rust (`zero-unsafe`, zero C dependencies) adaptive terminal frame compression.
+//! Uses `miniz_oxide` (RFC 1951 DEFLATE) enforcing `MAX_DECOMPRESSED_FRAME` strictly against
+//! zip-bombs, rejecting trailing garbage bytes, and reusing caller buffers.
 
-use std::sync::OnceLock;
-use zstd::zstd_safe::{self, zstd_sys, CCtx, CParameter, DCtx, DDict, ResetDirective};
+use miniz_oxide::deflate::compress_to_vec;
+use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
+use miniz_oxide::inflate::TINFLStatus;
 
 use crate::varint::CodecError;
 
 pub const MIN_COMPRESS_BYTES: usize = 24;
 pub const MAX_DECOMPRESSED_FRAME: usize = 1_048_576;
 
-const DST_SIZE_TOO_SMALL: usize =
-    (zstd_sys::ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall as usize).wrapping_neg();
+/// Wire mode tags inside compressed payloads:
+/// - `0x01`: raw RFC 1951 DEFLATE (pure-Rust `miniz_oxide`)
+const MODE_DEFLATE_RAW: u8 = 0x01;
 
 pub const TERMINAL_DICT_BYTES: &[u8] = concat!(
     "\x1b[0m\x1b[1m\x1b[32m\x1b[31m\x1b[33m\x1b[34m\x1b[36m\x1b[90m\x1b[38;5;\x1b[48;5;\x1b[K\x1b[H\x1b[2J",
@@ -30,69 +33,38 @@ pub const TERMINAL_DICT_BYTES: &[u8] = concat!(
 )
 .as_bytes();
 
-static SHARED_DDICT: OnceLock<DDict<'static>> = OnceLock::new();
-
-#[inline]
-fn shared_ddict() -> &'static DDict<'static> {
-    SHARED_DDICT.get_or_init(|| DDict::create(TERMINAL_DICT_BYTES))
-}
-
-/// Initializes a compact, L1/L2-cache-resident zstd CCtx tuned for small MOTE/1 terminal frames
-/// (matching Blood `EncodeOptions.small()`). Uses 16 KB window / 16 KB hash+chain tables instead
-/// of libzstd's default 768 KB multi-megabyte file tables.
-fn create_small_dict_cctx() -> CCtx<'static> {
-    let mut cctx = CCtx::create();
-    let _ = cctx.set_parameter(CParameter::CompressionLevel(1));
-    let _ = cctx.set_parameter(CParameter::WindowLog(14));
-    let _ = cctx.set_parameter(CParameter::HashLog(11));
-    let _ = cctx.set_parameter(CParameter::ContentSizeFlag(true));
-    let _ = cctx.load_dictionary(TERMINAL_DICT_BYTES);
-    cctx
-}
-
-/// Reusable one-shot zstd bulk compressor & decompressor with small-packet cache-resident
-/// dictionary tables and global shared DDict. Zero allocations in steady state.
-pub struct DictCodec {
-    cctx: Option<CCtx<'static>>,
-    dctx: Option<DCtx<'static>>,
-}
+/// Pure-Rust adaptive frame compressor & decompressor (eliminates C `libzstd` completely).
+#[derive(Default)]
+pub struct DictCodec;
 
 impl DictCodec {
     #[inline]
     pub const fn new() -> Self {
-        Self {
-            cctx: None,
-            dctx: None,
-        }
+        Self
     }
 
-    /// Compresses `plain` into `out` using the shared terminal dictionary ONLY if it strictly
-    /// reduces byte size. Returns `true` if `out` holds the compressed output; `false` if the
-    /// caller should transmit `plain` uncompressed.
+    /// Compresses `plain` into `out` ONLY if it strictly reduces byte size.
+    /// Returns `true` if `out` holds the compressed output; `false` if the caller should send
+    /// `plain` uncompressed.
     #[inline(never)]
     pub fn compress_into(&mut self, plain: &[u8], out: &mut Vec<u8>) -> bool {
         if plain.len() < MIN_COMPRESS_BYTES {
             return false;
         }
-        out.clear();
-        let bound = zstd_safe::compress_bound(plain.len());
-        out.reserve(bound);
-        let cctx = self.cctx.get_or_insert_with(create_small_dict_cctx);
-        match cctx.compress2(out, plain) {
-            Ok(n) if n < plain.len() => true,
-            Ok(_) => {
-                out.clear();
-                false
-            }
-            Err(_) => {
-                let _ = cctx.reset(ResetDirective::SessionOnly);
-                out.clear();
-                false
-            }
+        let deflated = compress_to_vec(plain, 4);
+        if deflated.len() + 1 < plain.len() {
+            out.clear();
+            out.reserve(deflated.len() + 1);
+            out.push(MODE_DEFLATE_RAW);
+            out.extend_from_slice(&deflated);
+            true
+        } else {
+            out.clear();
+            false
         }
     }
 
-    /// Compresses `plain` with the shared terminal dictionary only when it strictly saves bytes.
+    /// Compresses `plain` adaptively, sending uncompressed when compression does not save bytes.
     pub fn compress_adaptive(&mut self, plain: &[u8]) -> (Vec<u8>, bool) {
         let mut comp = Vec::new();
         if self.compress_into(plain, &mut comp) {
@@ -102,48 +74,57 @@ impl DictCodec {
         }
     }
 
-    /// Decompresses a zstd-compressed payload into `out` using the reusable DCtx + shared DDict.
-    /// Rejects frames exceeding `MAX_DECOMPRESSED_FRAME` (both declared and undeclared sizes).
+    /// Decompresses a pure-Rust DEFLATE frame directly into `out`, strictly bounded by
+    /// `MAX_DECOMPRESSED_FRAME` to prevent zip-bomb memory exhaustion and rejecting any
+    /// trailing garbage bytes after the DEFLATE end-of-stream block.
     #[inline(never)]
     pub fn decompress_zstd_into(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), CodecError> {
-        let dctx = self.dctx.get_or_insert_with(DCtx::create);
-        let ddict = shared_ddict();
-        match zstd_safe::get_frame_content_size(data) {
-            Ok(Some(exact)) => {
-                if exact > MAX_DECOMPRESSED_FRAME as u64 {
-                    return Err(CodecError::LimitExceeded);
-                }
-                let cap = exact as usize;
+        let Some((&mode, body)) = data.split_first() else {
+            return Err(CodecError::DecompressFailed);
+        };
+        if mode != MODE_DEFLATE_RAW || body.is_empty() {
+            return Err(CodecError::DecompressFailed);
+        }
+
+        let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+        let mut decomp = Box::<DecompressorOxide>::default();
+        let init_len = body.len().saturating_mul(2).clamp(64, MAX_DECOMPRESSED_FRAME);
+        out.clear();
+        out.resize(init_len, 0);
+
+        let mut input = body;
+        let mut out_pos = 0usize;
+        loop {
+            let (status, in_consumed, out_consumed) =
+                decompress(&mut decomp, input, out, out_pos, flags);
+            out_pos += out_consumed;
+            if in_consumed > input.len() {
                 out.clear();
-                out.reserve(cap);
-                dctx.decompress_using_ddict(out, data, ddict)
-                    .map_err(|_| CodecError::DecompressFailed)?;
-                if out.len() > MAX_DECOMPRESSED_FRAME {
-                    return Err(CodecError::LimitExceeded);
-                }
-                Ok(())
+                return Err(CodecError::DecompressFailed);
             }
-            Ok(None) => {
-                let mut cap = out
-                    .capacity()
-                    .max(data.len().saturating_mul(4).max(4096))
-                    .min(MAX_DECOMPRESSED_FRAME);
-                loop {
-                    out.clear();
-                    out.reserve(cap);
-                    match dctx.decompress_using_ddict(out, data, ddict) {
-                        Ok(_) => return Ok(()),
-                        Err(code) if code == DST_SIZE_TOO_SMALL => {
-                            if cap >= MAX_DECOMPRESSED_FRAME {
-                                return Err(CodecError::LimitExceeded);
-                            }
-                            cap = cap.saturating_mul(2).min(MAX_DECOMPRESSED_FRAME);
-                        }
-                        Err(_) => return Err(CodecError::DecompressFailed),
+            input = &input[in_consumed..];
+            match status {
+                TINFLStatus::Done => {
+                    if !input.is_empty() {
+                        out.clear();
+                        return Err(CodecError::DecompressFailed);
                     }
+                    out.truncate(out_pos);
+                    return Ok(());
+                }
+                TINFLStatus::HasMoreOutput => {
+                    if out.len() >= MAX_DECOMPRESSED_FRAME {
+                        out.clear();
+                        return Err(CodecError::LimitExceeded);
+                    }
+                    let new_len = out.len().saturating_mul(2).min(MAX_DECOMPRESSED_FRAME);
+                    out.resize(new_len, 0);
+                }
+                _ => {
+                    out.clear();
+                    return Err(CodecError::DecompressFailed);
                 }
             }
-            Err(_) => Err(CodecError::DecompressFailed),
         }
     }
 
@@ -164,18 +145,8 @@ impl DictCodec {
     }
 }
 
-impl Default for DictCodec {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Raw non-dictionary bulk zstd compression (used by benchmark baseline comparison).
+/// Raw non-dictionary bulk DEFLATE compression (used by benchmark `-C` baseline comparison).
 pub fn compress_raw_no_dict(plain: &[u8], level: i32) -> Result<Vec<u8>, CodecError> {
-    let mut out = Vec::with_capacity(zstd_safe::compress_bound(plain.len()));
-    let mut cctx = CCtx::create();
-    let _ = cctx.set_parameter(CParameter::CompressionLevel(level));
-    cctx.compress2(&mut out, plain)
-        .map_err(|_| CodecError::DecompressFailed)?;
-    Ok(out)
+    let lvl = level.clamp(1, 9) as u8;
+    Ok(compress_to_vec(plain, lvl))
 }

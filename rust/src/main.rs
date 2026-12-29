@@ -5,6 +5,9 @@ use std::process::ExitCode;
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Instant;
 
+use mote::collab::{
+    owner_name, parse_control_owner, run_attach_client, run_blob_fetch_client, run_handoff_client,
+};
 use mote::crypto::IdentityKey;
 use mote::daemon::{
     run_cp_dir_download, run_cp_dir_upload, run_cp_download_with_cert, run_cp_upload_with_cert,
@@ -12,30 +15,25 @@ use mote::daemon::{
     run_remote_port_forward_with_cert, DaemonConfig, DaemonOptions,
 };
 use mote::dict::compress_raw_no_dict;
-use mote::mote2_crypto::{
-    decode_cookie_retry, ClientHandshakeV2, HandshakeReassembler, Mote2CryptoError, MoteCert,
-    CAP_ALL_INTERACTIVE,
-};
-use mote::mote2_features::Mote2DaemonHub;
+use mote::mote2_crypto::{Mote2CryptoError, MoteCert};
 use mote::mote2_runtime::{
-    load_authorized_keys_any, load_identity_any, read_text_file_bounded,
-    run_mote2_benchmark_report, run_mote2_tcp_exec_client_with_options,
-    run_mote2_tcp_exec_client_with_stdin, run_mote2_tcp_exec_server, sort_u64_small,
-    MAX_EXEC_CAPTURE_BYTES,
+    bench_pq_handshake_pair, load_authorized_keys_any, load_identity_any, read_text_file_bounded,
+    run_mote2_benchmark_report, run_mote2_tcp_exec_client_with_options, run_mote2_tcp_exec_server,
+    sort_u64_small, MAX_EXEC_CAPTURE_BYTES,
 };
 use mote::openssh_compat::{
     lookup_known_host_ed25519, parse_target_spec, resolve_ssh_config, ssh_agent_list_ed25519,
     verify_known_hosts, OpenSshError,
 };
+use mote::privsep::{read_privsep_bootstrap_from_stdin, spawn_exec_broker, spawn_privsep_worker};
 use mote::pty_sys::default_shell;
 use mote::runtime::{
-    generate_identity_file, parse_hex_32, run_live_client_with_cert,
-    run_live_client_with_options, run_live_server,
+    generate_identity_file, parse_hex_32, run_live_client_with_cert, run_live_server,
 };
 use mote::session::{ClientSession, ProtocolError, ServerSession};
 use mote::v03_ops::{
-    format_caps_mask, issue_cert_to_file, load_cert_file, load_subject_pubkey,
-    open_proxy_jump_tunnel, parse_caps_csv, probe_server_pub_tcp, probe_server_pub_udp,
+    apply_process_hardening, fmt_sock_addr, format_caps_mask, issue_cert_to_file, load_cert_file,
+    load_subject_pubkey, open_proxy_jump_tunnel, parse_caps_csv, probe_server_pub_tcp,
     push_u64_str, run_raw_pty_client, run_socks5_proxy, run_unix_socket_forward,
     tofu_confirm_and_save, verify_audit_jsonl,
 };
@@ -45,32 +43,36 @@ use mote::vt::VirtualTerminal;
 const MAX_CONFIG_FILE_BYTES: usize = 1_048_576;
 
 enum CliErr {
-    V2(Mote2CryptoError),
-    Proto(ProtocolError),
-    Codec(CodecError),
-    Ssh(OpenSshError),
     Msg(&'static str),
     Owned(String),
 }
 
 impl From<Mote2CryptoError> for CliErr {
+    #[cold]
+    #[inline(never)]
     fn from(e: Mote2CryptoError) -> Self {
-        Self::V2(e)
+        Self::Owned(e.to_string())
     }
 }
 impl From<ProtocolError> for CliErr {
+    #[cold]
+    #[inline(never)]
     fn from(e: ProtocolError) -> Self {
-        Self::Proto(e)
+        Self::Owned(e.to_string())
     }
 }
 impl From<CodecError> for CliErr {
+    #[cold]
+    #[inline(never)]
     fn from(e: CodecError) -> Self {
-        Self::Codec(e)
+        Self::Owned(e.to_string())
     }
 }
 impl From<OpenSshError> for CliErr {
+    #[cold]
+    #[inline(never)]
     fn from(e: OpenSshError) -> Self {
-        Self::Ssh(e)
+        Self::Owned(e.to_string())
     }
 }
 impl From<&'static str> for CliErr {
@@ -88,10 +90,6 @@ impl From<String> for CliErr {
 #[inline(never)]
 fn print_cli_err(e: CliErr) {
     match e {
-        CliErr::V2(x) => eprintln!("mote: {x}"),
-        CliErr::Proto(x) => eprintln!("mote: {x}"),
-        CliErr::Codec(x) => eprintln!("mote: {x}"),
-        CliErr::Ssh(x) => eprintln!("mote: {x}"),
         CliErr::Msg(s) => eprintln!("mote: {s}"),
         CliErr::Owned(s) => eprintln!("mote: {s}"),
     }
@@ -117,17 +115,20 @@ fn expand_tilde(path: &str) -> String {
     path.to_owned()
 }
 
+#[cold]
 #[inline(never)]
 fn parse_u16_arg(s: &str) -> Result<u16, CliErr> {
     s.parse::<u16>().map_err(|_| CliErr::Msg("invalid port"))
 }
 
+#[cold]
 #[inline(never)]
 fn parse_sock_addr(s: &str) -> Result<SocketAddr, CliErr> {
     s.parse::<SocketAddr>()
         .map_err(|_| CliErr::Msg("invalid socket address"))
 }
 
+#[cold]
 #[inline(never)]
 fn format_host_port(host: &str, port: u16) -> String {
     let mut s = String::with_capacity(host.len() + 9);
@@ -143,6 +144,7 @@ fn format_host_port(host: &str, port: u16) -> String {
     s
 }
 
+#[cold]
 #[inline(never)]
 fn read_piped_stdin_bounded() -> Result<Vec<u8>, CliErr> {
     let stdin = io::stdin();
@@ -178,49 +180,34 @@ struct CommonSshOpts<'a> {
     tofu: bool,
 }
 
+#[cold]
+#[inline(never)]
+fn next_opt<'a>(args: &'a [String], i: &mut usize) -> Result<&'a str, CliErr> {
+    let v = args.get(*i + 1).ok_or("missing option value")?;
+    *i += 2;
+    Ok(v.as_str())
+}
+
 impl<'a> CommonSshOpts<'a> {
+    #[cold]
+    #[inline(never)]
     fn try_consume(&mut self, args: &'a [String], i: &mut usize) -> Result<bool, CliErr> {
-        if args[*i] == "--tofu" {
+        let a = args[*i].as_str();
+        if a == "--tofu" {
             self.tofu = true;
             *i += 1;
             return Ok(true);
         }
-        if *i + 1 >= args.len() {
-            return Ok(false);
+        match a {
+            "-i" | "--key" => self.key = Some(next_opt(args, i)?),
+            "--server-pub" => self.server_pub = Some(next_opt(args, i)?),
+            "-p" | "--port" => self.port = Some(parse_u16_arg(next_opt(args, i)?)?),
+            "--cert" => self.cert = Some(next_opt(args, i)?),
+            "-J" | "--jump" => self.jump = Some(next_opt(args, i)?),
+            "--jump-pub" => self.jump_pub = Some(next_opt(args, i)?),
+            _ => return Ok(false),
         }
-        match args[*i].as_str() {
-            "-i" | "--key" => {
-                self.key = Some(&args[*i + 1]);
-                *i += 2;
-                Ok(true)
-            }
-            "--server-pub" => {
-                self.server_pub = Some(&args[*i + 1]);
-                *i += 2;
-                Ok(true)
-            }
-            "-p" | "--port" => {
-                self.port = Some(parse_u16_arg(&args[*i + 1])?);
-                *i += 2;
-                Ok(true)
-            }
-            "--cert" => {
-                self.cert = Some(&args[*i + 1]);
-                *i += 2;
-                Ok(true)
-            }
-            "-J" | "--jump" => {
-                self.jump = Some(&args[*i + 1]);
-                *i += 2;
-                Ok(true)
-            }
-            "--jump-pub" => {
-                self.jump_pub = Some(&args[*i + 1]);
-                *i += 2;
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
+        Ok(true)
     }
 }
 
@@ -232,6 +219,7 @@ struct ResolvedCliTarget {
     cert_bytes: Vec<u8>,
 }
 
+#[cold]
 #[inline(never)]
 fn resolve_ssh_style_target(
     raw_target: &str,
@@ -299,16 +287,14 @@ fn resolve_ssh_style_target(
         match lookup_known_host_ed25519(&kh_text, &host, port)? {
             Some(pk) => pk,
             None if opts.tofu => {
-                let probe_target = format_host_port(&host, port);
-                let probed = if default_port == 4242 {
-                    let tcp_port = if port == 4242 { 4443 } else { port };
-                    let tcp_target = format_host_port(&host, tcp_port);
-                    probe_server_pub_udp(&probe_target, port)
-                        .or_else(|_| probe_server_pub_tcp(&tcp_target, tcp_port))?
+                // TOFU probes run strictly over TCP (zero UDP reflection/amplification surface).
+                let tcp_port = if default_port == 4242 && port == 4242 {
+                    4443
                 } else {
-                    probe_server_pub_tcp(&probe_target, port)
-                        .or_else(|_| probe_server_pub_udp(&probe_target, port))?
+                    port
                 };
+                let tcp_target = format_host_port(&host, tcp_port);
+                let probed = probe_server_pub_tcp(&tcp_target, tcp_port)?;
                 match verify_known_hosts(&kh_text, &host, port, &probed) {
                     Ok(()) => probed,
                     Err(OpenSshError::UnknownHostKey) => {
@@ -347,6 +333,7 @@ impl Drop for JumpGuard {
     }
 }
 
+#[cold]
 #[inline(never)]
 fn resolve_jump_target(
     opts: &CommonSshOpts<'_>,
@@ -374,7 +361,19 @@ fn resolve_jump_target(
         &r.host,
         r.port,
     )?;
-    Ok((local_addr.to_string(), JumpGuard(Some((stop, handle)))))
+    Ok((fmt_sock_addr(local_addr), JumpGuard(Some((stop, handle)))))
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_with_jump(
+    raw_target: &str,
+    default_port: u16,
+    opts: &CommonSshOpts<'_>,
+) -> Result<(ResolvedCliTarget, String, JumpGuard), CliErr> {
+    let r = resolve_ssh_style_target(raw_target, default_port, opts)?;
+    let (target, jump) = resolve_jump_target(opts, &r)?;
+    Ok((r, target, jump))
 }
 
 fn parse_socks_bind(spec: &str) -> Result<SocketAddr, CliErr> {
@@ -394,6 +393,7 @@ fn split_unix_fwd_spec(spec: &str) -> Option<(&str, &str)> {
     None
 }
 
+#[cold]
 #[inline(never)]
 fn parse_fwd_spec(spec: &str) -> Result<(String, u16, String, u16), CliErr> {
     let mut it = spec.split(':');
@@ -427,18 +427,10 @@ fn split_remote_cp_spec(arg: &str) -> Option<(String, String)> {
     Some((arg[..first].to_owned(), arg[first + 1..].to_owned()))
 }
 
-fn push_u64_ascii(buf: &mut Vec<u8>, mut n: u64) {
-    let mut tmp = [0u8; 20];
-    let mut idx = 20usize;
-    loop {
-        idx -= 1;
-        tmp[idx] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    buf.extend_from_slice(&tmp[idx..]);
+fn push_u64_ascii(buf: &mut Vec<u8>, n: u64) {
+    let mut s = String::with_capacity(20);
+    push_u64_str(&mut s, n);
+    buf.extend_from_slice(s.as_bytes());
 }
 
 fn build_log_burst(lines_count: usize) -> (Vec<u8>, Vec<(usize, usize)>) {
@@ -464,25 +456,7 @@ fn pct_tenths(saved: usize, total: usize) -> (u64, u64) {
     (tenths / 10, tenths % 10)
 }
 
-#[inline(never)]
-fn feed_hs_frags(
-    reasm: &mut HandshakeReassembler,
-    peer: u64,
-    frags: &[Vec<u8>],
-    now: u64,
-) -> Result<(u8, u64, Vec<u8>, usize), CliErr> {
-    let mut wire = 0usize;
-    let mut out = None;
-    for f in frags {
-        wire += f.len();
-        if let Some(m) = reasm.push(peer, f, now)? {
-            out = Some(m);
-        }
-    }
-    let (mt, id, body) = out.ok_or("handshake reassembly")?;
-    Ok((mt, id, body, wire))
-}
-
+#[cold]
 #[inline(never)]
 fn establish_pq_pair(
     c_id: &IdentityKey,
@@ -491,51 +465,11 @@ fn establish_pq_pair(
     require_cookie: bool,
 ) -> Result<(ServerSession, ClientSession, usize, usize), CliErr> {
     let srv_pub = s_id.public;
-    let mut hub = Mote2DaemonHub::new(s_id, [0x99; 32], require_cookie, vec![c_id.public], vec![]);
-
-    let mut cookie = [0u8; 16];
-    let mut cookie_bytes = 0usize;
-    let mut wire = 0usize;
-    let (hs, sh_frags) = loop {
-        let now = if cookie_bytes == 0 && require_cookie {
-            1000
-        } else {
-            2000
-        };
-        let (hs, ch_frags) = ClientHandshakeV2::start(
-            c_id,
-            srv_pub,
-            [0x33; 32],
-            [0x34; 32],
-            [0x35; 32],
-            nonce,
-            cookie,
-            CAP_ALL_INTERACTIVE,
-            "main",
-            &[],
-        )?;
-        let (_, hs_id, ch_body, w1) = feed_hs_frags(&mut hub.reassembler, 1001, &ch_frags, now)?;
-        let resp = hub.on_client_hello2(
-            &ch_body, hs_id, 1001, [0x44; 32], [0x45; 32], [0x66; 16], now, 500,
-        )?;
-        if now == 1000 {
-            cookie_bytes = resp[0].len();
-            cookie = decode_cookie_retry(&resp[0])?.1;
-            continue;
-        }
-        wire += w1;
-        break (hs, resp);
-    };
-
-    let mut cli_reasm = HandshakeReassembler::new();
-    let (_, _, sh_body, w2) = feed_hs_frags(&mut cli_reasm, 2002, &sh_frags, 3000)?;
-    let (cli_keys, _, cc_frags) = hs.finish(&sh_body, 3000)?;
-    let (_, _, cc_body, w3) = feed_hs_frags(&mut hub.reassembler, 1001, &cc_frags, 4000)?;
-    let (srv_keys, cli_pub, confirm_mac) =
-        hub.take_confirmed_interactive(&cc_body, 1001, 4000, 500)?;
-    let srv = ServerSession::from_v2(srv_keys, 1001, cli_pub, confirm_mac, 24, 80, 4000);
-    let cli = ClientSession::from_v2(cli_keys, srv_pub, cc_frags[0].clone(), 24, 80, 4000);
-    Ok((srv, cli, wire + w2 + w3, cookie_bytes))
+    let (cli_keys, srv_keys, confirm_mac, cc0, wire, cookie_bytes) =
+        bench_pq_handshake_pair(c_id, s_id, Vec::new(), nonce, [0x66; 16], require_cookie, &[])?;
+    let srv = ServerSession::from_v2(srv_keys, 1001, c_id.public, confirm_mac, 24, 80, 4000);
+    let cli = ClientSession::from_v2(cli_keys, srv_pub, cc0, 24, 80, 4000);
+    Ok((srv, cli, wire, cookie_bytes))
 }
 
 #[inline(never)]
@@ -559,9 +493,10 @@ fn pump_pair_once(
     Ok((s_wire, c_wire))
 }
 
+#[cold]
 #[inline(never)]
 fn run_benchmark_report() -> Result<(), CliErr> {
-    println!("Mote Unified Post-Quantum Benchmark Report [v0.3.0-beta.1]");
+    println!("Mote Unified Post-Quantum Benchmark Report [v0.4.0-beta.1]");
     println!("==========================================================");
 
     let c_id = IdentityKey::from_seed([0x11; 32]);
@@ -602,14 +537,14 @@ fn run_benchmark_report() -> Result<(), CliErr> {
     println!(
         "Scenario: 2,000-line build log burst on 24x80 terminal\n\
          \x20 Raw SSH byte stream:            {total_raw} bytes\n\
-         \x20 Raw stream + zstd (-C equiv):   {} bytes\n\
+         \x20 Raw stream + DEFLATE (-C equiv): {} bytes\n\
          \x20 Stateless DoS retry cookie:     {cookie_bytes} bytes\n\
          \x20 PQ ML-KEM-768+X25519 handshake: {handshake_bytes} bytes ({t_hs_us} us, <=1200B MTU)\n\
          \x20 Mote steady-state (diff+ACK):   {steady_bidir} bytes (diff={diff_wire}, ack={ack_wire}, {sync_us} us)\n\
          \x20 Mote lazy scrollback (24 ln):   {sb_wire} bytes (on demand only)\n\
          \x20 VT feed 2,000 lines time:       {feed_us} us\n\
          \x20 Savings vs raw SSH (steady):    {raw_w}.{raw_f}%\n\
-         \x20 Savings vs zstd stream:         {zstd_w}.{zstd_f}%\n\
+         \x20 Savings vs DEFLATE stream:      {zstd_w}.{zstd_f}%\n\
          \x20 Coalesced intermediate feeds:   {}\n\
          \x20 Server scrollback retained:     {} lines\n\
          \x20 All 24 viewport rows exact?:    {all_rows_match}",
@@ -697,25 +632,22 @@ fn run_benchmark_report() -> Result<(), CliErr> {
 #[inline(never)]
 fn print_usage() {
     eprintln!(
-        "mote v0.3.0-beta.1 — Post-quantum, ultra-low-bandwidth roaming remote shell\n\
+        "mote v0.4.0-beta.1 — Pure-Rust post-quantum remote shell\n\
          Usage:\n\
-         \x20 mote [opts] [user@]<host[:port]> [-- <cmd>]     SSH-style connect (--tofu, --raw, -J jump, -D socks5, -L/-R, --cert)\n\
-         \x20 mote daemon --key <f> --auth <f> [--ca <f>] [--audit-log <f>] [--run-as u] [--sandbox] [--udp ip:p] [--tcp ip:p]\n\
-         \x20 mote cp [-r] [opts] <local> <host[:port]>:<dst> Encrypted SHA-256 verified file/directory upload\n\
-         \x20 mote cp [-r] [opts] <host[:port]>:<src> <local> Encrypted SHA-256 verified file/directory download\n\
-         \x20 mote forward -L|-R|-D <spec> <host[:port]>      TCP, Unix socket, or SOCKS5 dynamic forwarding\n\
-         \x20 mote cert issue --ca <key> --subject <pub> --ttl <sec> [--caps exec,pty,cp,fwd] [--cmd-prefix p] -o <f>\n\
-         \x20 mote cert inspect <cert_file>                   Inspect a signed Mote capability certificate\n\
-         \x20 mote audit verify <jsonl> --server-pub <hex>    Verify tamper-evident Ed25519 hash-chained audit log\n\
-         \x20 mote keygen <file>                              Create 0600 Ed25519 key\n\
-         \x20 mote serve <ip:port> <key> <auth_keys> [shell]  Single-session PQ UDP PTY server\n\
-         \x20 mote connect <host:port> <key|agent> <pub_hex>  Interactive PQ UDP client (--tcp / --raw / -s <name>)\n\
-         \x20 mote exec-serve <ip:port> <key> <auth_keys>     Single-session PQ TCP exec server\n\
-         \x20 mote exec <host:port> <key|agent> <pub_hex> <cmd>\n\
-         \x20 mote bench                                      Run unified PQ benchmark"
+         \x20 mote [opts] [user@]<host[:port]> [-- <cmd>]\n\
+         \x20 mote daemon --key <f> --auth <f> [--ca <f>] [--audit-log <f>] [--run-as u] [--sandbox] [--privsep] [--udp ip:p] [--tcp ip:p]\n\
+         \x20 mote attach -s <name> [--read-only] [--json] [opts] <host[:port]>\n\
+         \x20 mote handoff -s <name> --to human|agent|shared [opts] <host[:port]>\n\
+         \x20 mote blob fetch <sha256> [--offset N] [--len M] [opts] <host[:port]>\n\
+         \x20 mote cp [-r] [opts] <src> <dst>\n\
+         \x20 mote forward -L|-R|-D <spec> <host[:port]>\n\
+         \x20 mote cert issue|inspect ...\n\
+         \x20 mote audit verify <jsonl> --server-pub <hex>\n\
+         \x20 mote keygen <file> | mote bench"
     );
 }
 
+#[cold]
 #[inline(never)]
 fn run_forward_resolved(
     local_spec: Option<&str>,
@@ -724,8 +656,7 @@ fn run_forward_resolved(
     host_arg: &str,
     opts: &CommonSshOpts<'_>,
 ) -> Result<ExitCode, CliErr> {
-    let r = resolve_ssh_style_target(host_arg, 4443, opts)?;
-    let (target, _jump) = resolve_jump_target(opts, &r)?;
+    let (r, target, _jump) = resolve_with_jump(host_arg, 4443, opts)?;
     let stop = Arc::new(AtomicBool::new(false));
     if let Some(ds) = socks_spec {
         let bind_addr = parse_socks_bind(ds)?;
@@ -781,8 +712,9 @@ fn run_forward_resolved(
     Ok(ExitCode::SUCCESS)
 }
 
+#[cold]
 #[inline(never)]
-fn cmd_daemon(args: &[String]) -> Result<ExitCode, CliErr> {
+fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliErr> {
     let mut udp_bind: Option<SocketAddr> = Some(SocketAddr::from(([0, 0, 0, 0], 4242)));
     let mut tcp_bind: Option<SocketAddr> = Some(SocketAddr::from(([0, 0, 0, 0], 4443)));
     let mut key_path: Option<&str> = None;
@@ -791,64 +723,63 @@ fn cmd_daemon(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut audit_log_path: Option<PathBuf> = None;
     let mut run_as_user: Option<String> = None;
     let mut sandbox = false;
+    let mut privsep = false;
     let mut shell = default_shell().to_owned();
 
+    let usage = "usage: mote daemon --key <f> --auth <f> [--ca <f>]";
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--udp" if i + 1 < args.len() => {
-                udp_bind = Some(parse_sock_addr(&args[i + 1])?);
-                i += 2;
-            }
+            "--udp" => udp_bind = Some(parse_sock_addr(next_opt(args, &mut i)?)?),
             "--no-udp" => {
                 udp_bind = None;
                 i += 1;
             }
-            "--tcp" if i + 1 < args.len() => {
-                tcp_bind = Some(parse_sock_addr(&args[i + 1])?);
-                i += 2;
-            }
+            "--tcp" => tcp_bind = Some(parse_sock_addr(next_opt(args, &mut i)?)?),
             "--no-tcp" => {
                 tcp_bind = None;
                 i += 1;
             }
-            "--key" | "-k" if i + 1 < args.len() => {
-                key_path = Some(&args[i + 1]);
-                i += 2;
-            }
-            "--auth" | "-a" if i + 1 < args.len() => {
-                auth_path = Some(&args[i + 1]);
-                i += 2;
-            }
-            "--ca" if i + 1 < args.len() => {
-                ca_path = Some(&args[i + 1]);
-                i += 2;
-            }
-            "--audit-log" if i + 1 < args.len() => {
-                audit_log_path = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--run-as" if i + 1 < args.len() => {
-                run_as_user = Some(args[i + 1].clone());
-                i += 2;
-            }
+            "--key" | "-k" => key_path = Some(next_opt(args, &mut i)?),
+            "--auth" | "-a" => auth_path = Some(next_opt(args, &mut i)?),
+            "--ca" => ca_path = Some(next_opt(args, &mut i)?),
+            "--audit-log" => audit_log_path = Some(PathBuf::from(next_opt(args, &mut i)?)),
+            "--run-as" => run_as_user = Some(next_opt(args, &mut i)?.to_owned()),
             "--sandbox" => {
                 sandbox = true;
                 i += 1;
             }
-            "--shell" if i + 1 < args.len() => {
-                shell = args[i + 1].clone();
-                i += 2;
+            "--privsep" => {
+                privsep = true;
+                i += 1;
             }
-            _ => return Err(CliErr::Msg("usage: mote daemon --key <f> --auth <f> [--ca <f>]")),
+            "--shell" => shell = next_opt(args, &mut i)?.to_owned(),
+            _ => return Err(CliErr::Msg(usage)),
         }
     }
-    let Some(kp) = key_path else {
-        return Err(CliErr::Msg("usage: mote daemon --key <f> --auth <f> [--ca <f>]"));
-    };
+    let kp = key_path.ok_or(usage)?;
     if auth_path.is_none() && ca_path.is_none() {
         return Err(CliErr::Msg("daemon requires --auth <f> and/or --ca <f>"));
     }
+
+    // Monitor parent process for `--privsep`: disables core dumps, starts the Monitor exec broker,
+    // and launches an isolated worker receiving the broker token strictly over stdin pipe (never env).
+    if privsep && !is_privsep_worker {
+        apply_process_hardening(false)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (broker_client, broker_h) = spawn_exec_broker(stop.clone())?;
+        let code = spawn_privsep_worker(args, &broker_client)?;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = broker_h.join();
+        return Ok(ExitCode::from(code));
+    }
+
+    let exec_broker = if is_privsep_worker {
+        Some(read_privsep_bootstrap_from_stdin()?)
+    } else {
+        None
+    };
+
     let srv_id = load_identity_any(kp)?;
     let auth = match auth_path {
         Some(ap) => load_authorized_keys_any(ap)?,
@@ -874,11 +805,136 @@ fn cmd_daemon(args: &[String]) -> Result<ExitCode, CliErr> {
             audit_log_path,
             run_as_user,
             sandbox,
+            strict_worker_sandbox: is_privsep_worker,
+            exec_broker,
         },
     )?;
     Ok(ExitCode::SUCCESS)
 }
 
+#[cold]
+#[inline(never)]
+fn cmd_collab_ctl(args: &[String], is_handoff: bool) -> Result<ExitCode, CliErr> {
+    let mut opts = CommonSshOpts::default();
+    let mut session: Option<&str> = None;
+    let mut to_owner: Option<&str> = None;
+    let mut json_mode = false;
+    let mut read_only = false;
+    let mut host_arg: Option<&str> = None;
+    let mut i = 0;
+    let usage = if is_handoff {
+        "usage: mote handoff -s <name> --to human|agent|shared [opts] <host[:port]>"
+    } else {
+        "usage: mote attach -s <name> [--read-only] [--json] [opts] <host[:port]>"
+    };
+    while i < args.len() {
+        if opts.try_consume(args, &mut i)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "-s" | "--session" => session = Some(next_opt(args, &mut i)?),
+            "--to" if is_handoff => to_owner = Some(next_opt(args, &mut i)?),
+            "--json" if !is_handoff => {
+                json_mode = true;
+                i += 1;
+            }
+            "--read-only" | "--ro" if !is_handoff => {
+                read_only = true;
+                i += 1;
+            }
+            other if host_arg.is_none() && !other.starts_with('-') => {
+                host_arg = Some(other);
+                i += 1;
+            }
+            _ => return Err(CliErr::Msg(usage)),
+        }
+    }
+    let (Some(sess), Some(host)) = (session, host_arg) else {
+        return Err(CliErr::Msg(usage));
+    };
+    let (r, target, _jump) = resolve_with_jump(host, 4443, &opts)?;
+    if is_handoff {
+        let owner = parse_control_owner(to_owner.ok_or(usage)?)?;
+        let (gen, new_o) = run_handoff_client(
+            &target,
+            &r.key_or_agent,
+            r.server_pub,
+            &r.cert_bytes,
+            sess,
+            owner,
+        )?;
+        println!("mote handoff: session={sess} owner={} gen={gen}", owner_name(new_o));
+    } else {
+        let _ = run_attach_client(
+            &target,
+            &r.key_or_agent,
+            r.server_pub,
+            &r.cert_bytes,
+            sess,
+            json_mode,
+            read_only || !json_mode,
+            None,
+            None,
+        )?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cold]
+#[inline(never)]
+fn cmd_blob(args: &[String]) -> Result<ExitCode, CliErr> {
+    let usage = "usage: mote blob fetch <sha256> [--offset N] [--len M] [opts] <host[:port]>";
+    if args.first().map(String::as_str) != Some("fetch") {
+        return Err(CliErr::Msg(usage));
+    }
+    let mut opts = CommonSshOpts::default();
+    let mut offset = 0u64;
+    let mut max_len = 65_536u32;
+    let mut pos: Vec<&str> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        if opts.try_consume(args, &mut i)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "--offset" => {
+                offset = next_opt(args, &mut i)?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --offset")?;
+            }
+            "--len" => {
+                max_len = next_opt(args, &mut i)?
+                    .parse::<u32>()
+                    .map_err(|_| "invalid --len")?;
+            }
+            other => {
+                pos.push(other);
+                i += 1;
+            }
+        }
+    }
+    if pos.len() != 2 {
+        return Err(CliErr::Msg(usage));
+    }
+    let hash = parse_hex_32(pos[0])?;
+    let (r, target, _jump) = resolve_with_jump(pos[1], 4443, &opts)?;
+    let bytes = run_blob_fetch_client(
+        &target,
+        &r.key_or_agent,
+        r.server_pub,
+        &r.cert_bytes,
+        hash,
+        offset,
+        max_len,
+    )?;
+    use std::io::Write;
+    let mut out = io::stdout().lock();
+    out.write_all(&bytes).map_err(|_| "write stdout failed")?;
+    let _ = out.flush();
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cold]
 #[inline(never)]
 fn cmd_cp(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut opts = CommonSshOpts::default();
@@ -908,8 +964,7 @@ fn cmd_cp(args: &[String]) -> Result<ExitCode, CliErr> {
             (Some((h, rp)), None) => (false, h, rp, pos[1]),
             _ => return Err(CliErr::Msg("specify exactly one remote side (host:path)")),
         };
-    let r = resolve_ssh_style_target(&host_spec, 4443, &opts)?;
-    let (target, _jump) = resolve_jump_target(&opts, &r)?;
+    let (r, target, _jump) = resolve_with_jump(&host_spec, 4443, &opts)?;
     let (label, (bytes, sha)) = if is_upload {
         let r_op = if recursive {
             run_cp_dir_upload(
@@ -957,6 +1012,7 @@ fn cmd_cp(args: &[String]) -> Result<ExitCode, CliErr> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[cold]
 #[inline(never)]
 fn cmd_forward(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut opts = CommonSshOpts::default();
@@ -965,39 +1021,33 @@ fn cmd_forward(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut socks_spec: Option<&str> = None;
     let mut host_arg: Option<&str> = None;
 
+    let usage = "usage: mote forward -L|-R|-D <spec> <host[:port]>";
     let mut i = 0;
     while i < args.len() {
         if opts.try_consume(args, &mut i)? {
             continue;
         }
         match args[i].as_str() {
-            "-L" if i + 1 < args.len() => {
-                local_spec = Some(&args[i + 1]);
-                i += 2;
-            }
-            "-R" if i + 1 < args.len() => {
-                remote_spec = Some(&args[i + 1]);
-                i += 2;
-            }
-            "-D" if i + 1 < args.len() => {
-                socks_spec = Some(&args[i + 1]);
-                i += 2;
-            }
+            "-L" => local_spec = Some(next_opt(args, &mut i)?),
+            "-R" => remote_spec = Some(next_opt(args, &mut i)?),
+            "-D" => socks_spec = Some(next_opt(args, &mut i)?),
             other if host_arg.is_none() => {
                 host_arg = Some(other);
                 i += 1;
             }
-            _ => return Err(CliErr::Msg("usage: mote forward -L|-R|-D <spec> <host[:port]>")),
+            _ => return Err(CliErr::Msg(usage)),
         }
     }
-    let host = host_arg.ok_or("usage: mote forward -L|-R|-D <spec> <host[:port]>")?;
+    let host = host_arg.ok_or(usage)?;
     run_forward_resolved(local_spec, remote_spec, socks_spec, host, &opts)
 }
 
+#[cold]
 #[inline(never)]
 fn cmd_cert(args: &[String]) -> Result<ExitCode, CliErr> {
     match args.first().map(String::as_str) {
         Some("issue") => {
+            let usage = "usage: mote cert issue --ca <key> --subject <pub> --ttl <sec> -o <file>";
             let mut ca_key_path: Option<&str> = None;
             let mut subject_arg: Option<&str> = None;
             let mut ttl_secs: u64 = 3600;
@@ -1008,45 +1058,26 @@ fn cmd_cert(args: &[String]) -> Result<ExitCode, CliErr> {
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--ca" if i + 1 < args.len() => {
-                        ca_key_path = Some(&args[i + 1]);
-                        i += 2;
+                    "--ca" => ca_key_path = Some(next_opt(args, &mut i)?),
+                    "--subject" => subject_arg = Some(next_opt(args, &mut i)?),
+                    "--ttl" => {
+                        ttl_secs = next_opt(args, &mut i)?
+                            .parse::<u64>()
+                            .map_err(|_| "invalid --ttl")?;
                     }
-                    "--subject" if i + 1 < args.len() => {
-                        subject_arg = Some(&args[i + 1]);
-                        i += 2;
+                    "--caps" => caps_spec = next_opt(args, &mut i)?,
+                    "--cmd-prefix" => cmd_prefix = next_opt(args, &mut i)?,
+                    "--serial" => {
+                        serial = next_opt(args, &mut i)?
+                            .parse::<u64>()
+                            .map_err(|_| "invalid --serial")?;
                     }
-                    "--ttl" if i + 1 < args.len() => {
-                        ttl_secs = args[i + 1].parse::<u64>().map_err(|_| "invalid --ttl")?;
-                        i += 2;
-                    }
-                    "--caps" if i + 1 < args.len() => {
-                        caps_spec = &args[i + 1];
-                        i += 2;
-                    }
-                    "--cmd-prefix" if i + 1 < args.len() => {
-                        cmd_prefix = &args[i + 1];
-                        i += 2;
-                    }
-                    "--serial" if i + 1 < args.len() => {
-                        serial = args[i + 1].parse::<u64>().map_err(|_| "invalid --serial")?;
-                        i += 2;
-                    }
-                    "-o" | "--out" if i + 1 < args.len() => {
-                        out_path = Some(&args[i + 1]);
-                        i += 2;
-                    }
-                    _ => {
-                        return Err(CliErr::Msg(
-                            "usage: mote cert issue --ca <key> --subject <pub> --ttl <sec> [--caps csv] [--cmd-prefix s] -o <file>",
-                        ));
-                    }
+                    "-o" | "--out" => out_path = Some(next_opt(args, &mut i)?),
+                    _ => return Err(CliErr::Msg(usage)),
                 }
             }
             let (Some(cak), Some(sub), Some(outp)) = (ca_key_path, subject_arg, out_path) else {
-                return Err(CliErr::Msg(
-                    "usage: mote cert issue --ca <key> --subject <pub> --ttl <sec> -o <file>",
-                ));
+                return Err(CliErr::Msg(usage));
             };
             let ca_id = load_identity_any(cak)?;
             let sub_pub = load_subject_pubkey(sub)?;
@@ -1099,24 +1130,21 @@ fn cmd_cert(args: &[String]) -> Result<ExitCode, CliErr> {
     }
 }
 
+#[cold]
 #[inline(never)]
 fn cmd_audit(args: &[String]) -> Result<ExitCode, CliErr> {
+    let usage = "usage: mote audit verify <jsonl_file> --server-pub <64-hex>";
     if args.first().map(String::as_str) != Some("verify") || args.len() < 4 {
-        return Err(CliErr::Msg(
-            "usage: mote audit verify <jsonl_file> --server-pub <64-hex>",
-        ));
+        return Err(CliErr::Msg(usage));
     }
     let file_path = &args[1];
     let mut srv_pub_hex: Option<&str> = None;
     let mut i = 2;
     while i < args.len() {
-        if args[i] == "--server-pub" && i + 1 < args.len() {
-            srv_pub_hex = Some(&args[i + 1]);
-            i += 2;
+        if args[i] == "--server-pub" {
+            srv_pub_hex = Some(next_opt(args, &mut i)?);
         } else {
-            return Err(CliErr::Msg(
-                "usage: mote audit verify <jsonl_file> --server-pub <64-hex>",
-            ));
+            return Err(CliErr::Msg(usage));
         }
     }
     let pub_key = parse_hex_32(srv_pub_hex.ok_or("missing --server-pub")?)?;
@@ -1127,6 +1155,7 @@ fn cmd_audit(args: &[String]) -> Result<ExitCode, CliErr> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[cold]
 #[inline(never)]
 fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut opts = CommonSshOpts::default();
@@ -1165,26 +1194,11 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
                 force_tcp = true;
                 i += 1;
             }
-            "--tcp-port" if i + 1 < args.len() => {
-                tcp_port_opt = Some(parse_u16_arg(&args[i + 1])?);
-                i += 2;
-            }
-            "-s" | "--session" if i + 1 < args.len() => {
-                session = &args[i + 1];
-                i += 2;
-            }
-            "-L" if i + 1 < args.len() => {
-                local_fwd = Some(&args[i + 1]);
-                i += 2;
-            }
-            "-R" if i + 1 < args.len() => {
-                remote_fwd = Some(&args[i + 1]);
-                i += 2;
-            }
-            "-D" if i + 1 < args.len() => {
-                socks_fwd = Some(&args[i + 1]);
-                i += 2;
-            }
+            "--tcp-port" => tcp_port_opt = Some(parse_u16_arg(next_opt(args, &mut i)?)?),
+            "-s" | "--session" => session = next_opt(args, &mut i)?,
+            "-L" => local_fwd = Some(next_opt(args, &mut i)?),
+            "-R" => remote_fwd = Some(next_opt(args, &mut i)?),
+            "-D" => socks_fwd = Some(next_opt(args, &mut i)?),
             "-h" | "--help" => {
                 print_usage();
                 return Ok(ExitCode::SUCCESS);
@@ -1215,11 +1229,16 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
     let is_exec = !cmd_parts.is_empty();
     let use_tcp = is_exec || force_tcp || opts.jump.is_some();
     let default_port = if use_tcp { 4443 } else { 4242 };
-    let r = resolve_ssh_style_target(harg, default_port, &opts)?;
-    let (target, _jump) = resolve_jump_target(&opts, &r)?;
+    let (r, target, _jump) = resolve_with_jump(harg, default_port, &opts)?;
 
     let code = if is_exec {
-        let cmd = cmd_parts.join(" ");
+        let mut cmd = String::new();
+        for (idx, part) in cmd_parts.iter().enumerate() {
+            if idx > 0 {
+                cmd.push(' ');
+            }
+            cmd.push_str(part);
+        }
         let stdin_data = read_piped_stdin_bounded()?;
         run_mote2_tcp_exec_client_with_options(
             &target,
@@ -1253,6 +1272,7 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
     Ok(ExitCode::from(code))
 }
 
+#[cold]
 #[inline(never)]
 fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
     if args.is_empty() || args[0] == "bench" {
@@ -1260,7 +1280,11 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
         return Ok(ExitCode::SUCCESS);
     }
     match args[0].as_str() {
-        "daemon" => cmd_daemon(&args[1..]),
+        "daemon" => cmd_daemon(&args[1..], false),
+        "_privsep-worker" => cmd_daemon(&args[1..], true),
+        "attach" => cmd_collab_ctl(&args[1..], false),
+        "handoff" => cmd_collab_ctl(&args[1..], true),
+        "blob" => cmd_blob(&args[1..]),
         "cp" => cmd_cp(&args[1..]),
         "forward" => cmd_forward(&args[1..]),
         "cert" => cmd_cert(&args[1..]),
@@ -1274,9 +1298,22 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
                 return Err(CliErr::Msg("usage: mote exec-serve <ip:port> <key> <auth_keys>"));
             }
             let addr = parse_sock_addr(&args[1])?;
-            let auth = load_authorized_keys_any(&args[3])?;
             let srv_id = load_identity_any(&args[2])?;
+            let auth = load_authorized_keys_any(&args[3])?;
             run_mote2_tcp_exec_server(addr, srv_id, auth, Vec::new())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "serve" => {
+            if args.len() < 4 {
+                return Err(CliErr::Msg(
+                    "usage: mote serve <ip:port> <key> <auth_keys> [shell]",
+                ));
+            }
+            let addr = parse_sock_addr(&args[1])?;
+            let srv_id = load_identity_any(&args[2])?;
+            let auth = load_authorized_keys_any(&args[3])?;
+            let shell = args.get(4).map(String::as_str).unwrap_or(default_shell());
+            run_live_server(addr, shell, srv_id, &auth)?;
             Ok(ExitCode::SUCCESS)
         }
         "exec" => {
@@ -1285,12 +1322,13 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
             }
             let expected_srv = parse_hex_32(&args[3])?;
             let stdin_data = read_piped_stdin_bounded()?;
-            let code = run_mote2_tcp_exec_client_with_stdin(
+            let code = run_mote2_tcp_exec_client_with_options(
                 &args[1],
                 &args[2],
                 expected_srv,
                 &args[4],
                 &stdin_data,
+                &[],
             )?;
             Ok(ExitCode::from(code))
         }
@@ -1298,17 +1336,6 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
             let path = args.get(1).ok_or("usage: mote keygen <key_file>")?;
             let pk = generate_identity_file(path)?;
             println!("public={}", hex_encode(&pk));
-            Ok(ExitCode::SUCCESS)
-        }
-        "serve" => {
-            if args.len() < 4 {
-                return Err(CliErr::Msg("usage: mote serve <ip:port> <key> <auth_keys> [shell]"));
-            }
-            let addr = parse_sock_addr(&args[1])?;
-            let shell = args.get(4).map(String::as_str).unwrap_or(default_shell());
-            let auth = load_authorized_keys_any(&args[3])?;
-            let srv_id = load_identity_any(&args[2])?;
-            run_live_server(addr, shell, srv_id, &auth)?;
             Ok(ExitCode::SUCCESS)
         }
         "connect" => {
@@ -1332,10 +1359,7 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
                         use_raw = true;
                         i += 1;
                     }
-                    "-s" | "--session" if i + 1 < args.len() => {
-                        session = &args[i + 1];
-                        i += 2;
-                    }
+                    "-s" | "--session" => session = next_opt(args, &mut i)?,
                     _ => i += 1,
                 }
             }
@@ -1344,7 +1368,7 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
             } else if use_tcp {
                 run_live_tcp_client_with_cert(&args[1], &args[2], expected_srv, session, &[])?
             } else {
-                run_live_client_with_options(&args[1], &args[2], expected_srv, session, None)?
+                run_live_client_with_cert(&args[1], &args[2], expected_srv, session, None, &[])?
             };
             Ok(ExitCode::from(code))
         }

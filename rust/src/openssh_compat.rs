@@ -16,6 +16,7 @@ use crate::varint::hex_decode_32;
 const MAX_OPENSSH_PRIV_PEM_LEN: usize = 16_384;
 const MAX_BCRYPT_ROUNDS: u32 = 4_096;
 
+#[cold]
 #[inline(never)]
 fn sha1_compress(h: &mut [u32; 5], blk: &[u8; 64]) {
     let mut w = [0u32; 80];
@@ -53,6 +54,7 @@ fn sha1_compress(h: &mut [u32; 5], blk: &[u8; 64]) {
 }
 
 /// Compact RFC 3174 SHA-1 used exclusively for OpenSSH `known_hosts` `|1|salt|hash` matching.
+#[cold]
 #[inline(never)]
 fn sha1_digest(chunks: &[&[u8]]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
@@ -164,6 +166,7 @@ fn b64_val(c: u8) -> Result<u32, OpenSshError> {
     }
 }
 
+#[cold]
 #[inline(never)]
 pub fn base64_encode(src: &[u8]) -> String {
     let mut out = Vec::with_capacity(src.len().div_ceil(3) * 4);
@@ -189,6 +192,7 @@ pub fn base64_encode(src: &[u8]) -> String {
 }
 
 /// R22: Strict RFC 4648 Base64 decoder (rejects all whitespace & non-canonical padding; accepts `""`).
+#[cold]
 #[inline(never)]
 pub fn base64_decode(text: &str) -> Result<Vec<u8>, OpenSshError> {
     let s = text.as_bytes();
@@ -263,6 +267,7 @@ fn is_known_key_type(tok: &str) -> bool {
         || tok.starts_with("sk-ecdsa-")
 }
 
+#[cold]
 #[inline(never)]
 fn split_horiz_quote_aware(line: &str) -> Result<Vec<&str>, OpenSshError> {
     let raw = line.as_bytes();
@@ -303,13 +308,18 @@ pub fn encode_openssh_ed25519_blob(pub_key: &[u8; 32]) -> Vec<u8> {
     b
 }
 
+#[cold]
+#[inline(never)]
 pub fn format_openssh_ed25519_pub(pub_key: &[u8; 32], comment: &str) -> String {
     let b64 = base64_encode(&encode_openssh_ed25519_blob(pub_key));
-    if comment.is_empty() {
-        format!("ssh-ed25519 {b64}")
-    } else {
-        format!("ssh-ed25519 {b64} {comment}")
+    let mut s = String::with_capacity(14 + b64.len() + comment.len());
+    s.push_str("ssh-ed25519 ");
+    s.push_str(&b64);
+    if !comment.is_empty() {
+        s.push(' ');
+        s.push_str(comment);
     }
+    s
 }
 
 fn parse_openssh_ed25519_algo_b64(algo: &str, b64: &str) -> Result<[u8; 32], OpenSshError> {
@@ -352,6 +362,8 @@ pub fn parse_openssh_ed25519_pub(line: &str) -> Result<[u8; 32], OpenSshError> {
     parse_openssh_ed25519_algo_b64(toks[algo_idx], toks[algo_idx + 1])
 }
 
+#[cold]
+#[inline(never)]
 pub fn parse_authorized_keys_mixed(text: &str) -> Result<Vec<[u8; 32]>, OpenSshError> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -433,6 +445,7 @@ pub(crate) fn parse_openssh_ed25519_private_key_prompt(
     parse_openssh_pem_inner(pem, None, Some(get_passphrase))
 }
 
+#[cold]
 #[inline(never)]
 fn parse_openssh_pem_inner(
     pem: &str,
@@ -485,6 +498,8 @@ fn parse_openssh_pem_inner(
     res
 }
 
+#[cold]
+#[inline(never)]
 fn parse_openssh_key_raw(
     raw: &[u8],
     passphrase: Option<&[u8]>,
@@ -739,6 +754,7 @@ fn parse_ssh_config_line(line: &str) -> Option<(String, Vec<String>)> {
     (!args.is_empty()).then_some((kw, args))
 }
 
+#[cold]
 #[inline(never)]
 pub fn resolve_ssh_config(config_text: &str, alias: &str) -> SshHostConfig {
     let mut res = SshHostConfig {
@@ -867,6 +883,7 @@ fn known_host_targets(host: &str, port: u16) -> Result<(String, String), OpenSsh
     Ok((host_lc, port_target))
 }
 
+#[cold]
 #[inline(never)]
 pub fn verify_known_hosts(
     known_hosts_text: &str,
@@ -932,6 +949,7 @@ pub fn verify_known_hosts(
 /// Look up a unique non-revoked Ed25519 host key for `host:port` in `known_hosts`.
 /// Respects `[host]:port` precedence over bare `host`, rejects revoked keys, and fails
 /// closed if multiple distinct non-revoked keys are pinned for the same host.
+#[cold]
 #[inline(never)]
 pub fn lookup_known_host_ed25519(
     known_hosts_text: &str,
@@ -980,12 +998,16 @@ pub fn lookup_known_host_ed25519(
 }
 
 /// Format OpenSSH `SHA256:<unpadded-base64>` fingerprint (matches `ssh-keygen -lf`).
+#[cold]
 #[inline(never)]
 pub fn format_openssh_fingerprint_sha256(pub_key: &[u8; 32]) -> String {
     let blob = encode_openssh_ed25519_blob(pub_key);
     let digest = Sha256::digest(&blob);
     let b64 = base64_encode(&digest);
-    format!("SHA256:{}", b64.trim_end_matches('='))
+    let mut s = String::with_capacity(7 + b64.len());
+    s.push_str("SHA256:");
+    s.push_str(b64.trim_end_matches('='));
+    s
 }
 
 fn is_safe_known_host_name(host: &str) -> bool {
@@ -1010,6 +1032,8 @@ pub fn append_known_host_ed25519(
         .map_err(crate::mote2_runtime::fmt_rt_err)
 }
 
+#[cold]
+#[inline(never)]
 fn append_known_host_ed25519_inner(
     path: &std::path::Path,
     host: &str,
@@ -1022,14 +1046,7 @@ fn append_known_host_ed25519_inner(
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
-            let mut db = std::fs::DirBuilder::new();
-            db.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                db.mode(0o700);
-            }
-            db.create(parent)
+            crate::v03_ops::create_dir_all_mode(parent, 0o700)
                 .map_err(|e| RtErr::Io("create known_hosts dir", e))?;
         }
     }
@@ -1096,6 +1113,7 @@ fn parse_decimal_port(s: &str) -> Result<u16, OpenSshError> {
     Ok(p)
 }
 
+#[cold]
 #[inline(never)]
 pub fn parse_target_spec(spec: &str, default_port: u16) -> Result<ParsedTarget, OpenSshError> {
     let t = spec.trim();
@@ -1135,6 +1153,7 @@ pub fn parse_target_spec(spec: &str, default_port: u16) -> Result<ParsedTarget, 
     Ok(ParsedTarget { user, host, port })
 }
 
+#[cold]
 #[inline(never)]
 pub fn resolve_host_addr(host: &str, port: u16) -> Result<SocketAddr, OpenSshError> {
     (host, port)
@@ -1162,6 +1181,8 @@ mod agent_imp {
     const SSH_AGENT_READ_TIMEOUT: Duration = Duration::from_secs(15);
     const SSH_AGENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+    #[cold]
+    #[inline(never)]
     fn agent_roundtrip(sock_path: &str, req_body: &[u8]) -> Result<Vec<u8>, OpenSshError> {
         if req_body.is_empty() || req_body.len() > 262_144 {
             return Err(OpenSshError::AgentProtocolError);
@@ -1191,6 +1212,8 @@ mod agent_imp {
         Ok(resp)
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn ssh_agent_list_ed25519(sock_path: &str) -> Result<Vec<[u8; 32]>, OpenSshError> {
         let resp = agent_roundtrip(sock_path, &[SSH_AGENTC_REQUEST_IDENTITIES])?;
         if resp.len() < 5 || resp[0] != SSH_AGENT_IDENTITIES_ANSWER {
@@ -1226,6 +1249,8 @@ mod agent_imp {
         Ok(keys)
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn ssh_agent_sign_ed25519(
         sock_path: &str,
         pub_key: &[u8; 32],
@@ -1270,6 +1295,8 @@ mod agent_imp {
     pub fn ssh_agent_list_ed25519(_sock_path: &str) -> Result<Vec<[u8; 32]>, OpenSshError> {
         Err(OpenSshError::AgentUnavailable)
     }
+    #[cold]
+    #[inline(never)]
     pub fn ssh_agent_sign_ed25519(
         _sock_path: &str,
         _pub_key: &[u8; 32],
