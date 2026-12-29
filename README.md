@@ -71,7 +71,31 @@ Measured live over loopback sockets through transparent byte-counting proxies ag
 
 ## Quick Start
 
-Download a prebuilt binary from **[Releases](https://github.com/conreo/mote/releases)** (Linux, macOS, Windows), or build from source with Rust 1.85+ (no C compiler or OpenSSL needed):
+### Install
+
+**Debian / Ubuntu (`amd64` & `arm64`, universal static binary + systemd service + man page):**
+```bash
+curl -fsSLO https://github.com/conreo/mote/releases/download/v0.4.1-beta.1/mote_0.4.1-beta.1_amd64.deb
+sudo apt install ./mote_0.4.1-beta.1_amd64.deb
+```
+
+**RHEL / Fedora / Rocky / Alma (`x86_64` & `aarch64`):**
+```bash
+sudo dnf install https://github.com/conreo/mote/releases/download/v0.4.1-beta.1/mote-0.4.1-beta.1-1.x86_64.rpm
+```
+
+**Arch Linux (AUR-ready `PKGBUILD`):**
+```bash
+cd packaging/arch && makepkg -si
+```
+
+**Linux / macOS (checksum-verified installer, auto-detects `x86_64` / `arm64`):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/conreo/mote/main/packaging/install.sh | bash
+```
+
+**Homebrew / Windows / Build from source (Rust 1.85+, zero C dependencies):**
+Download prebuilt binaries (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `macos-x86_64`, `windows-x86_64.exe`, `.deb`, `.rpm`, `SHA256SUMS.txt`) from **[Releases](https://github.com/conreo/mote/releases)**, use [`packaging/mote.rb`](packaging/mote.rb), or build from source:
 
 ```bash
 git clone https://github.com/conreo/mote.git
@@ -143,8 +167,8 @@ See **[Getting Started](docs/humans/getting-started.md)** for Windows/macOS usag
 
 ## Beta Status & Roadmap
 
-- **Shipped (`v0.4.0-beta.1`):** 100% pure-Rust build (zero C dependencies, `miniz_oxide` DEFLATE with hard 1 MiB zip-bomb cap), TCP-only `--tofu` (zero UDP amplification), multi-process `--privsep` with Linux `seccomp-bpf` / macOS Seatbelt / Windows Job Object sandboxing, live Human ↔ AI Agent co-pilot (`mote attach --read-only --json`, owner-gated `mote handoff`, SHA-256 `mote blob fetch`), multi-session `mote daemon` (UDP + TCP), persistent owner-isolated named sessions (`-s`), automatic UDP → TCP fallback, `--raw` passthrough PTY, passphrase-encrypted OpenSSH `id_ed25519` (`aes256-ctr` + `bcrypt`), `-L`/`-R`/`-D` (SOCKS5)/Unix socket forwarding, end-to-end encrypted `ProxyJump` (`-J`), SHA-256 verified `mote cp` & recursive `mote cp -r`, `mote cert issue`/`inspect`, `mote audit verify`, `--run-as`/`--sandbox`/`SIGHUP` live auth reload, 33 Lean 4 theorems, 48 Rust release tests.
-- **Path to `v1.0`:** Native Linux distro packages (`.deb`/`.rpm`/AUR), FIDO2/YubiKey (`sk-ssh-ed25519`) hardware keys, continuous OSS-Fuzz, and an independent third-party cryptographic audit.
+- **Shipped (`v0.4.1-beta.1`):** Native Linux distro packages (`.deb` for Debian/Ubuntu `amd64`/`arm64`, `.rpm` for RHEL/Fedora/Rocky `x86_64`/`aarch64`, Arch `PKGBUILD`, `man 1 mote`, `sysusers.d`/`tmpfiles.d`, checksum-verified `install.sh`), native Linux ARM64 (`aarch64`) builds & tests, 100% pure-Rust build (zero C dependencies, `miniz_oxide` DEFLATE with hard 1 MiB zip-bomb cap), TCP-only `--tofu` (zero UDP amplification), multi-process `--privsep` with Linux `seccomp-bpf` / macOS Seatbelt / Windows Job Object sandboxing, live Human ↔ AI Agent co-pilot (`mote attach --read-only --json`, owner-gated `mote handoff`, SHA-256 `mote blob fetch`), multi-session `mote daemon` (UDP + TCP), persistent owner-isolated named sessions (`-s`), automatic UDP → TCP fallback, `--raw` passthrough PTY, passphrase-encrypted OpenSSH `id_ed25519` (`aes256-ctr` + `bcrypt`), `-L`/`-R`/`-D` (SOCKS5)/Unix socket forwarding, end-to-end encrypted `ProxyJump` (`-J`), SHA-256 verified `mote cp` & recursive `mote cp -r`, `mote cert issue`/`inspect`, `mote audit verify`, `--run-as`/`--sandbox`/`SIGHUP` live auth reload, 33 Lean 4 theorems, 48 Rust release tests.
+- **Path to `v1.0`:** FIDO2/YubiKey (`sk-ssh-ed25519`) hardware keys, signed APT/RPM/AUR repositories, continuous OSS-Fuzz, and an independent third-party cryptographic audit.
 
 ---
 

@@ -1,0 +1,4 @@
+# Type Path Mode User Group Age Argument
+d /etc/mote 0750 root mote -
+d /var/log/mote 0750 mote mote -
+d /var/lib/mote 0750 mote mote -

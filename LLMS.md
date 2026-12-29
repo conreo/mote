@@ -8,9 +8,9 @@
 
 ## Executive Summary (Machine-Checkable Facts)
 
-- **Repository:** `conreo/mote` (`mote v0.4.0-beta.1`, unified single PQ protocol + `--privsep` hardened pure-Rust daemon + live Human ↔ AI co-pilot)
+- **Repository:** `conreo/mote` (`mote v0.4.1-beta.1`, unified single PQ protocol + `--privsep` hardened pure-Rust daemon + live Human ↔ AI co-pilot + native Linux `.deb`/`.rpm`/Arch packages & ARM64)
 - **Implementations (100% pure Rust production + Blood reference oracle):**
-  - **Production:** Rust `2021` ([rust/](rust/)), **`1,012,128 B`** (`988 KB`) stripped `x86_64-unknown-linux-gnu` binary (**zero C dependencies** — pure-Rust `miniz_oxide` DEFLATE with 1 MiB zip-bomb ceiling), **`48/48`** release tests (`0` warnings), cross-checked (`0` errors, `0` warnings) for `aarch64-apple-darwin`, `x86_64-apple-darwin`, and `x86_64-pc-windows-msvc` and built natively on Linux (glibc + musl), macOS (arm64 + x86_64), and Windows (MSVC) in GitHub Actions.
+  - **Production:** Rust `2021` ([rust/](rust/)), **`984 KB`** (`mote-linux-x86_64`) / **`801 KB`** (`macos-arm64`) / **`839 KB`** (`windows-x86_64.exe`) stripped binaries (**zero C dependencies** — pure-Rust `miniz_oxide` DEFLATE with 1 MiB zip-bomb ceiling), **`48/48`** release tests (`0` warnings), tested natively in CI on Linux (`x86_64` + `aarch64`), macOS (`arm64`), and Windows (`x86_64`), plus `.deb` (amd64/arm64), `.rpm` (x86_64/aarch64), and Arch `PKGBUILD`.
   - **Reference Prototype:** Blood `0.0.26` ([src/](src/)), `blood check` (`ok`), `blood lint` (`0` findings), `16/16` tests.
   - **Formal Verification:** Lean `4.35.0` ([proofs/MoteProtocol.lean](proofs/MoteProtocol.lean)), **`33/33`** theorems machine-checked, `0` `sorryAx`, only standard kernel axioms (`propext`, `Classical.choice`, `Quot.sound`).
 - **FIPS 203 ML-KEM-768 differential check:** Pure-Blood [src/mlkem768.blood](src/mlkem768.blood) matched RustCrypto `ml-kem 0.3.8` on **`75,776 / 75,776` bytes** across 16 deterministic vectors (`ek`, expanded `dk`, `ct`, normal `ss`, implicit-rejection `ss`).

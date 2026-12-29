@@ -1,7 +1,7 @@
 class Mote < Formula
-  desc "Post-quantum, ultra-low-bandwidth roaming remote shell"
+  desc "Post-quantum, ultra-low-bandwidth roaming remote shell (pure Rust, zero C deps)"
   homepage "https://github.com/conreo/mote"
-  version "0.4.0-beta.1"
+  version "0.4.1-beta.1"
   license any_of: ["MIT", "Apache-2.0"]
 
   on_macos do
@@ -14,6 +14,9 @@ class Mote < Formula
   end
 
   on_linux do
+    on_arm do
+      url "https://github.com/conreo/mote/releases/download/v#{version}/mote-linux-aarch64-static"
+    end
     on_intel do
       url "https://github.com/conreo/mote/releases/download/v#{version}/mote-linux-x86_64-static"
     end

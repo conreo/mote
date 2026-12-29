@@ -20,7 +20,7 @@ jobs:
         run: |
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.35.0
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Machine-check MOTE/1 & MOTE/2 protocol theorems
+      - name: Machine-check Mote protocol theorems (33/33, 0 sorryAx)
         run: |
           cd proofs
           lean MoteProtocol.lean
@@ -35,17 +35,25 @@ jobs:
           - name: linux-x86_64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            extra_target: x86_64-unknown-linux-musl
             bin: mote
             artifact: mote-linux-x86_64
+            extra_artifact: mote-linux-x86_64-static
             run_tests: true
-            musl: false
-          - name: linux-x86_64-musl
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
+            build_linux_pkgs: true
+            deb_arch: amd64
+            rpm_arch: x86_64
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            extra_target: aarch64-unknown-linux-musl
             bin: mote
-            artifact: mote-linux-x86_64-static
-            run_tests: false
-            musl: true
+            artifact: mote-linux-aarch64
+            extra_artifact: mote-linux-aarch64-static
+            run_tests: true
+            build_linux_pkgs: true
+            deb_arch: arm64
+            rpm_arch: aarch64
           - name: macos-arm64-and-x86_64
             os: macos-latest
             target: aarch64-apple-darwin
@@ -54,32 +62,30 @@ jobs:
             artifact: mote-macos-arm64
             extra_artifact: mote-macos-x86_64
             run_tests: true
-            musl: false
+            build_linux_pkgs: false
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             bin: mote.exe
             artifact: mote-windows-x86_64.exe
             run_tests: true
-            musl: false
+            build_linux_pkgs: false
 
     steps:
       - uses: actions/checkout@v4
-      - name: Install musl-tools (static Linux build)
-        if: matrix.musl
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install Linux packaging tools (rpm, musl-tools)
+        if: matrix.build_linux_pkgs
+        run: sudo apt-get update && sudo apt-get install -y rpm musl-tools
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.extra_target && format('{0},{1}', matrix.target, matrix.extra_target) || matrix.target }}
-      - name: Run full Rust protocol, WAN roaming, and fuzz test suite
+      - name: Run full Rust protocol, WAN roaming, sandbox & collab test suite
         if: matrix.run_tests
         working-directory: rust
         run: cargo test --release --target ${{ matrix.target }}
       - name: Build optimized release binary
         working-directory: rust
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo build --release --target ${{ matrix.target }}
       - name: Build secondary target release binary
         if: matrix.extra_target != ''
@@ -89,7 +95,7 @@ jobs:
         if: matrix.run_tests
         working-directory: rust
         run: ./target/${{ matrix.target }}/release/${{ matrix.bin }} bench
-      - name: Stage artifact
+      - name: Stage binaries
         shell: bash
         run: |
           mkdir -p dist
@@ -98,9 +104,33 @@ jobs:
             cp "rust/target/${{ matrix.extra_target }}/release/${{ matrix.bin }}" "dist/${{ matrix.extra_artifact }}"
           fi
           ls -lh dist/
+      - name: Build & verify native .deb and .rpm packages (using universal static binary)
+        if: matrix.build_linux_pkgs
+        shell: bash
+        run: |
+          PKG_VER="$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -n 1)"
+          STATIC_BIN="dist/${{ matrix.extra_artifact }}"
+          ./packaging/build-deb.sh "$PKG_VER" "${{ matrix.deb_arch }}" "$STATIC_BIN" dist
+          ./packaging/build-rpm.sh "$PKG_VER" "${{ matrix.rpm_arch }}" "$STATIC_BIN" dist
+
+          DEB_FILE="dist/mote_${PKG_VER}_${{ matrix.deb_arch }}.deb"
+          RPM_FILE="dist/mote-${PKG_VER}-1.${{ matrix.rpm_arch }}.rpm"
+
+          dpkg-deb --info "$DEB_FILE"
+          dpkg-deb --contents "$DEB_FILE"
+          rpm -qip "$RPM_FILE"
+          rpm -qlvp "$RPM_FILE"
+
+          # Live install/verify/purge smoke test of the .deb package on this runner
+          sudo apt-get install -y "./$DEB_FILE"
+          /usr/bin/mote bench | head -n 6
+          sudo test -f /etc/mote/host_ed25519
+          sudo stat -c '%a %U:%G %n' /etc/mote/host_ed25519 /etc/mote/authorized_keys
+          sudo apt-get purge -y mote
+          ls -lh dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
+          name: ${{ matrix.name }}
           path: dist/*
 
   publish-release:
@@ -115,7 +145,7 @@ jobs:
           merge-multiple: true
       - name: Generate SHA256SUMS
         working-directory: dist
-        run: sha256sum mote-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+        run: sha256sum mote* > SHA256SUMS.txt && cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}

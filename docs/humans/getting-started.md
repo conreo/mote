@@ -10,7 +10,29 @@ This guide walks you through installing `mote`, configuring keys, running the mu
 
 ## 1. Install or Build
 
-Download a prebuilt binary for Linux, macOS, or Windows from **[GitHub Releases](https://github.com/conreo/mote/releases)**, use the Homebrew formula in [`packaging/mote.rb`](../../packaging/mote.rb), or build from source with Rust 1.85+ (no C compiler or OpenSSL needed):
+### Native Linux Distro Packages (Universal Static Binary + `moted.service` + `man 1 mote`)
+
+- **Debian / Ubuntu (`amd64` / `arm64`):**
+  ```bash
+  curl -fsSLO https://github.com/conreo/mote/releases/download/v0.4.1-beta.1/mote_0.4.1-beta.1_amd64.deb
+  sudo apt install ./mote_0.4.1-beta.1_amd64.deb
+  ```
+- **RHEL / Fedora / Rocky / Alma (`x86_64` / `aarch64`):**
+  ```bash
+  sudo dnf install https://github.com/conreo/mote/releases/download/v0.4.1-beta.1/mote-0.4.1-beta.1-1.x86_64.rpm
+  ```
+- **Arch Linux:**
+  ```bash
+  cd packaging/arch && makepkg -si
+  ```
+  All Linux packages automatically create the unprivileged `mote` system user, generate `/etc/mote/host_ed25519` (`0600`) on first install, preserve `/etc/mote/authorized_keys` across upgrades, and install `moted.service` running with `--privsep` (never starting as root). Enable with `sudo systemctl enable --now moted`.
+
+### Checksum-Verified Script / Homebrew / Windows / Source
+
+- **Linux & macOS (`x86_64` / `arm64`):** `curl -fsSL https://raw.githubusercontent.com/conreo/mote/main/packaging/install.sh | bash` (verifies `SHA256SUMS.txt` fail-closed before installing)
+- **Homebrew:** [`packaging/mote.rb`](../../packaging/mote.rb)
+- **Windows:** Download `mote-windows-x86_64.exe` from **[GitHub Releases](https://github.com/conreo/mote/releases)**
+- **From source (Rust 1.85+, zero C dependencies):**
 
 ```bash
 git clone https://github.com/conreo/mote.git
@@ -19,7 +41,7 @@ cargo build --release
 ./target/release/mote bench
 ```
 
-The stripped release binary is **`988 KB`** (`1,012,128 bytes`), 100% pure Rust with **zero C dependencies**.
+The stripped release binary is **`961 KB`** (`984 KB` CI glibc / `801 KB` macOS ARM64 / `839 KB` Windows), 100% pure Rust with **zero C dependencies**.
 
 ---
 

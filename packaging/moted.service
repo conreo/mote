@@ -1,27 +1,33 @@
 [Unit]
 Description=Mote Post-Quantum Roaming Remote Shell Daemon
-Documentation=https://github.com/conreo/mote
+Documentation=man:mote(1) https://github.com/conreo/mote
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/mote daemon \
+User=mote
+Group=mote
+ExecStart=/usr/bin/mote daemon \
   --key /etc/mote/host_ed25519 \
   --auth /etc/mote/authorized_keys \
   --audit-log /var/log/mote/audit.jsonl \
   --udp 0.0.0.0:4242 \
   --tcp 0.0.0.0:4443 \
-  --run-as mote \
   --privsep
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3s
 LimitCORE=0
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=/var/log/mote
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ReadWritePaths=/var/log/mote /var/lib/mote
 
 [Install]
 WantedBy=multi-user.target

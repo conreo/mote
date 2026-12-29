@@ -1,0 +1,47 @@
+# Maintainer: Mote Contributors <https://github.com/conreo/mote>
+pkgname=mote
+pkgver=0.4.1beta1
+_tagver=0.4.1-beta.1
+pkgrel=1
+pkgdesc='Post-quantum, ultra-low-bandwidth roaming remote shell (pure Rust, zero C dependencies)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/conreo/mote'
+license=('MIT' 'Apache-2.0')
+makedepends=('cargo')
+backup=('etc/mote/authorized_keys')
+source=("${pkgname}-${_tagver}.tar.gz::https://github.com/conreo/mote/archive/refs/tags/v${_tagver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/${pkgname}-${_tagver}/rust"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/${pkgname}-${_tagver}/rust"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "${srcdir}/${pkgname}-${_tagver}/rust"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${_tagver}"
+  install -Dm755 rust/target/release/mote "${pkgdir}/usr/bin/mote"
+  install -Dm644 packaging/moted.service "${pkgdir}/usr/lib/systemd/system/moted.service"
+  install -Dm644 packaging/systemd/mote.sysusers "${pkgdir}/usr/lib/sysusers.d/mote.conf"
+  install -Dm644 packaging/systemd/mote.tmpfiles "${pkgdir}/usr/lib/tmpfiles.d/mote.conf"
+  install -Dm644 packaging/mote.1 "${pkgdir}/usr/share/man/man1/mote.1"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -dm750 "${pkgdir}/etc/mote"
+  printf '# Add authorized Ed25519 client public keys (one per line)\n' \
+    > "${pkgdir}/etc/mote/authorized_keys"
+  chmod 640 "${pkgdir}/etc/mote/authorized_keys"
+}

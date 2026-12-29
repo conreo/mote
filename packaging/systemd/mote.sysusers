@@ -1,0 +1,2 @@
+# Type Name ID GECOS Home directory Shell
+u mote - "Mote Post-Quantum Remote Shell Daemon" /var/lib/mote /usr/sbin/nologin

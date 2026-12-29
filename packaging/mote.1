@@ -1,0 +1,144 @@
+.TH MOTE 1 "December 2026" "Mote 0.4.1-beta.1" "User Commands"
+.SH NAME
+mote \- post-quantum, ultra-low-bandwidth roaming remote shell
+.SH SYNOPSIS
+.B mote
+[\fIOPTIONS\fR] [\fIuser@\fR]\fIhost\fR[:\fIport\fR] [\-\- \fIcommand\fR]
+.br
+.B mote daemon
+\-\-key \fIFILE\fR \-\-auth \fIFILE\fR [\fIOPTIONS\fR]
+.br
+.B mote cp
+[\-r] [\fIOPTIONS\fR] \fISRC\fR \fIDST\fR
+.br
+.B mote attach
+\-s \fINAME\fR [\-\-read\-only] [\-\-json] \fIHOST\fR
+.br
+.B mote handoff
+\-s \fINAME\fR \-\-to human|agent|shared \fIHOST\fR
+.br
+.B mote blob fetch
+\fISHA256\fR [\-\-offset \fIN\fR] [\-\-len \fIM\fR] \fIHOST\fR
+.br
+.B mote cert
+issue|inspect [\fIOPTIONS\fR]
+.br
+.B mote audit verify
+\fIJSONL_FILE\fR \-\-server\-pub \fIHEX\fR
+.br
+.B mote keygen
+\fIKEY_FILE\fR
+.br
+.B mote bench
+.SH DESCRIPTION
+.B mote
+is a post-quantum (ML-KEM-768 + X25519 + Ed25519 + ChaCha20-Poly1305),
+ultra-low-bandwidth roaming remote shell written in 100% pure Rust with zero C
+dependencies.
+.PP
+Mote uses its own wire protocol (requiring \fBmote\fR on both client and server;
+it is not wire-compatible with \fBsshd\fR) while reusing existing
+\fI~/.ssh/id_ed25519\fR keys (plaintext or passphrase-encrypted),
+\fISSH_AUTH_SOCK\fR (\fBssh-agent\fR), \fI~/.ssh/config\fR, and
+\fI~/.ssh/known_hosts\fR.
+.PP
+Interactive sessions synchronize the visible terminal viewport over roaming UDP
+(default port 4242) with automatic encrypted TCP fallback (default port 4443).
+.SH CLIENT OPTIONS
+.TP
+.BR \-i " " \fIKEY\fR
+Path to an Ed25519 private key (Mote hex format or OpenSSH \fIid_ed25519\fR,
+including passphrase-encrypted \fIaes256-ctr\fR + \fIbcrypt\fR keys) or
+\fBagent\fR to sign via \fISSH_AUTH_SOCK\fR.
+.TP
+.BR \-\-tofu
+On first connection to an unknown host, probe the server public key over TCP
+(never UDP), display its SHA-256 fingerprint, prompt for confirmation, and
+save it to \fIknown_hosts\fR. Refuses revoked (\fB@revoked\fR) or mismatched keys.
+.TP
+.BR \-s " " \fINAME\fR
+Attach to or create an owner-isolated persistent named session that survives
+disconnects and IP roaming.
+.TP
+.BR \-\-raw
+Bypass viewport state-sync and stream raw encrypted PTY bytes over TCP for
+Kitty Graphics, Sixel, OSC 52 clipboard, OSC 8 hyperlinks, and mouse reporting.
+.TP
+.BR \-L " " \fISPEC\fR
+Local TCP (\fI[bind:]lport:rhost:rport\fR) or Unix domain socket
+(\fI/local.sock:/remote.sock\fR) port forward.
+.TP
+.BR \-R " " \fISPEC\fR
+Remote TCP port forward (\fI[bind:]rport:lhost:lport\fR).
+.TP
+.BR \-D " " \fI[bind:]port\fR
+Local RFC 1928 SOCKS5 dynamic proxy.
+.TP
+.BR \-J " " \fIBASTION\fR
+End-to-end encrypted ProxyJump through a bastion host running \fBmote daemon\fR.
+.TP
+.BR \-\-cert " " \fIFILE\fR
+Present a short-lived Ed25519 capability-scoped \fBMoteCert\fR.
+.SH DAEMON OPTIONS
+.TP
+.BR \-\-key " " \fIFILE\fR
+Server Ed25519 host key file (mode 0600).
+.TP
+.BR \-\-auth " " \fIFILE\fR
+Authorized Ed25519 client public keys file. Reloaded live on \fBSIGHUP\fR.
+.TP
+.BR \-\-ca " " \fIFILE\fR
+Trusted Ed25519 CA public keys for verifying \fBMoteCert\fR grants. Reloaded on \fBSIGHUP\fR.
+.TP
+.BR \-\-audit\-log " " \fIFILE\fR
+Append-only Ed25519-signed hash-chained JSONL audit log.
+.TP
+.BR \-\-udp " " \fIADDR\fR
+UDP bind address for roaming shells (default \fI0.0.0.0:4242\fR).
+.TP
+.BR \-\-tcp " " \fIADDR\fR
+TCP bind address for fallback shells, \fBexec\fR, forwarding, \fBcp\fR, and
+Human <-> AI collaboration channels (default \fI0.0.0.0:4443\fR).
+.TP
+.BR \-\-privsep
+Enable multi-process privilege separation: isolates the network-facing worker
+under Linux \fBseccomp-bpf\fR, macOS Seatbelt (\fBsandbox_init\fR), or a Windows
+Job Object (\fBActiveProcessLimit=1\fR), delegating command execution to a
+monitor broker over an authenticated stdin-bootstrapped loopback channel.
+.TP
+.BR \-\-sandbox
+Apply OS syscall hardening in single-process daemon mode.
+.TP
+.BR \-\-run\-as " " \fIUSER\fR
+Drop privileges to \fIUSER\fR after binding sockets (Unix only; refuses UID 0).
+.SH ENVIRONMENT
+.TP
+.B SSH_AUTH_SOCK
+Unix domain socket path for \fBssh-agent\fR Ed25519 signing.
+.TP
+.B MOTE_KNOWN_HOSTS
+Override path to \fIknown_hosts\fR (default \fI~/.ssh/known_hosts\fR).
+.TP
+.B MOTE_KEY_PASSPHRASE
+Non-interactive passphrase for encrypted OpenSSH \fIid_ed25519\fR keys.
+.SH FILES
+.TP
+.I /etc/mote/host_ed25519
+Default daemon host private key (mode 0600).
+.TP
+.I /etc/mote/authorized_keys
+Default daemon authorized Ed25519 client public keys.
+.TP
+.I /var/log/mote/audit.jsonl
+Default signed tamper-evident JSONL audit log.
+.SH SECURITY NOTICE
+Mote is early-beta software and has not undergone an independent third-party
+cryptographic audit. Run \fBmote daemon\fR side-by-side with OpenSSH
+(\fBsshd\fR on TCP/22) rather than as your sole production access path.
+.SH SEE ALSO
+.BR ssh (1),
+.BR ssh-agent (1),
+.BR systemd.service (5)
+.SH LICENSE
+Dual-licensed under MIT OR Apache-2.0.
+https://github.com/conreo/mote
