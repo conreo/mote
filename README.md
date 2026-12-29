@@ -15,6 +15,9 @@
 
 **Mote** is a post-quantum, ultra-low-bandwidth remote shell built for modern networks — mobile tethering, trains, hotel Wi-Fi, high-latency links, and servers shared by humans and AI agents.
 
+> [!WARNING]
+> **Early Alpha / Experimental Software:** Mote has **not** undergone an independent third-party cryptographic or security audit. Do **not** rely on it as your sole remote access path on production servers — run it alongside OpenSSH (`sshd` on `TCP/22`) and review [`SECURITY.md`](SECURITY.md) before exposing it to untrusted networks.
+
 Traditional SSH pushes every raw terminal byte over a single fragile TCP connection. Mote runs a fast virtual terminal on the server, synchronizes only the visible screen as tiny dictionary-compressed diffs over roaming UDP, and secures every connection with **ML-KEM-768 + X25519 + Ed25519 + ChaCha20-Poly1305** inside a single **~844 KB** dependency-free binary.
 
 ---
