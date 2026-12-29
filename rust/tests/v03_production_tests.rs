@@ -42,11 +42,17 @@ use mote::v03_ops::{
 use mote::varint::hex_encode;
 
 fn unique_tmp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let p = std::env::temp_dir().join(format!("mote_v03_{tag}_{}_{nanos}", std::process::id()));
+    use std::sync::atomic::AtomicU64;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let short_tag = &tag[..tag.len().min(10)];
+    let p = base.join(format!("m3_{short_tag}_{}_{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&p);
     let _ = fs::create_dir_all(&p);
     p
 }
