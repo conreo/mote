@@ -10,5 +10,6 @@ pub mod pty_sys;
 pub mod runtime;
 pub mod session;
 pub mod sync;
+pub mod v03_ops;
 pub mod varint;
 pub mod vt;

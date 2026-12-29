@@ -20,7 +20,7 @@ use crate::mote2_crypto::{
     authorize_capability, decode_client_confirm2, decode_cookie_retry, split_safe_argv,
     ClientHandshakeV2, HandshakeReassembler, Mote2CryptoError, MoteCert, SealV2Flags,
     SessionKeysV2, CAP_ALL_INTERACTIVE, CAP_EXEC, HS2_MSG_CLIENT_CONFIRM, HS2_MSG_CLIENT_HELLO,
-    HS2_MSG_SERVER_HELLO, MAX_TCP_PACKET, PKT_V2_HANDSHAKE_FRAG,
+    HS2_MSG_SERVER_HELLO, MAX_TCP_PACKET, PKT_V2_HANDSHAKE_FRAG, PKT_V2_PUBKEY_PROBE, PROTO_V2,
 };
 use crate::mote2_features::{
     decode_mote2_frame, encode_mote2_frame, encode_tcp_frame, format_agent_record_json,
@@ -29,8 +29,9 @@ use crate::mote2_features::{
 };
 use crate::openssh_compat::{
     format_openssh_ed25519_private_key, format_openssh_ed25519_pub, parse_authorized_keys_mixed,
-    parse_openssh_ed25519_private_key, parse_target_spec, resolve_host_addr, resolve_ssh_config,
-    ssh_agent_list_ed25519, ssh_agent_sign_ed25519, verify_known_hosts, OpenSshError,
+    parse_openssh_ed25519_private_key, parse_openssh_ed25519_private_key_prompt,
+    parse_target_spec, resolve_host_addr, resolve_ssh_config, ssh_agent_list_ed25519,
+    ssh_agent_sign_ed25519, verify_known_hosts, OpenSshError,
 };
 use crate::session::ProtocolError;
 use crate::varint::{hex_decode_32, CodecError};
@@ -139,6 +140,11 @@ pub(crate) fn addr_tag(a: SocketAddr) -> u64 {
     h
 }
 
+pub fn read_text_file_bounded(path: &std::path::Path, limit: usize) -> Option<String> {
+    path.to_str()
+        .and_then(|s| read_text_bounded(s, limit, "read").ok())
+}
+
 #[inline(never)]
 pub(crate) fn read_text_bounded(
     path: &str,
@@ -171,13 +177,26 @@ pub(crate) fn read_text_bounded(
     })
 }
 
+#[inline(never)]
 pub fn load_identity_any(path: &str) -> Result<IdentityKey, String> {
     let mut text = read_text_bounded(path, MAX_KEY_FILE_BYTES, "read key").map_err(fmt_rt_err)?;
     let is_openssh = text
         .lines()
         .any(|l| l.trim() == "-----BEGIN OPENSSH PRIVATE KEY-----");
     let res = if is_openssh {
-        parse_openssh_ed25519_private_key(&text).map_err(|e| fmt_rt_err(e.into()))
+        let mut get_pass = || {
+            if let Ok(env_p) = std::env::var("MOTE_KEY_PASSPHRASE") {
+                Some(Zeroizing::new(env_p))
+            } else {
+                let mut prompt = String::with_capacity(28 + path.len());
+                prompt.push_str("Enter passphrase for key '");
+                prompt.push_str(path);
+                prompt.push_str("': ");
+                crate::pty_sys::read_passphrase_no_echo(&prompt).ok()
+            }
+        };
+        parse_openssh_ed25519_private_key_prompt(&text, &mut get_pass)
+            .map_err(|e| fmt_rt_err(e.into()))
     } else {
         hex_decode_32(&text)
             .map(IdentityKey::from_seed)
@@ -286,18 +305,20 @@ mod exec_sys {
         stdin_data: &[u8],
     ) -> Result<(u32, Vec<u8>, Vec<u8>), RtErr> {
         let mut cargs: Vec<CString> = Vec::new();
+        let mut ptrs: Vec<*const libc::c_char> = Vec::new();
         if restricted {
             for tok in split_safe_argv(command)? {
                 cargs.push(CString::new(tok).map_err(|_| RtErr::Msg("invalid NUL in command"))?);
             }
+            ptrs.reserve(cargs.len() + 1);
+            for a in &cargs {
+                ptrs.push(a.as_ptr());
+            }
         } else {
-            cargs.push(CString::new("/bin/sh").unwrap());
-            cargs.push(CString::new("-c").unwrap());
             cargs.push(CString::new(command).map_err(|_| RtErr::Msg("invalid NUL in command"))?);
-        }
-        let mut ptrs: Vec<*const libc::c_char> = Vec::with_capacity(cargs.len() + 1);
-        for a in &cargs {
-            ptrs.push(a.as_ptr());
+            ptrs.push(b"/bin/sh\0".as_ptr().cast());
+            ptrs.push(b"-c\0".as_ptr().cast());
+            ptrs.push(cargs[0].as_ptr());
         }
         ptrs.push(core::ptr::null());
 
@@ -779,6 +800,7 @@ pub(crate) fn build_pq_client_hello(
     cookie: [u8; 16],
     requested_caps: u32,
     session_name: &str,
+    cert_bytes: &[u8],
 ) -> Result<(ClientHandshakeV2, Vec<Vec<u8>>), RtErr> {
     let x_sk = Zeroizing::new(random_bytes::<32>()?);
     let kem_d = Zeroizing::new(random_bytes::<32>()?);
@@ -795,7 +817,7 @@ pub(crate) fn build_pq_client_hello(
             cookie,
             requested_caps,
             session_name,
-            &[],
+            cert_bytes,
         )?;
         let sig = ssh_agent_sign_ed25519(sock_path, &pub_key, &sign_msg)?;
         let frags = hs.attach_external_sig(&sig)?;
@@ -812,7 +834,7 @@ pub(crate) fn build_pq_client_hello(
             cookie,
             requested_caps,
             session_name,
-            &[],
+            cert_bytes,
         )?)
     }
 }
@@ -1011,9 +1033,11 @@ pub(crate) fn accept_pq_tcp_handshake(
     trusted_cas: Vec<[u8; 32]>,
     stop: Option<&AtomicBool>,
 ) -> Result<Option<(ConfirmedClientMeta, Zeroizing<[u8; 32]>, TcpV2Channel)>, RtErr> {
+    let _ = conn.set_nonblocking(false);
     let _ = conn.set_nodelay(true);
     let _ = conn.set_read_timeout(Some(EXEC_HANDSHAKE_TIMEOUT));
     let _ = conn.set_write_timeout(Some(EXEC_IO_TIMEOUT));
+    let server_pub = server_id.public;
 
     let cookie_sec = Zeroizing::new(random_bytes::<32>()?);
     let mut hub = new_daemon_hub(
@@ -1052,6 +1076,15 @@ pub(crate) fn accept_pq_tcp_handshake(
 
         let mut confirmed = None;
         while let Some(p) = pending.pop_front() {
+            if !saw_ch && p.len() == 2 && p[0] == PKT_V2_PUBKEY_PROBE && p[1] == PROTO_V2 {
+                let mut resp = [0u8; 34];
+                resp[0] = PKT_V2_PUBKEY_PROBE;
+                resp[1] = PROTO_V2;
+                resp[2..34].copy_from_slice(&server_pub);
+                write_tcp_frame(&mut conn, &resp)?;
+                let _ = conn.flush();
+                return Ok(None);
+            }
             if p.is_empty() || p[0] != PKT_V2_HANDSHAKE_FRAG {
                 return Err(RtErr::Msg("unexpected packet before handshake confirm"));
             }
@@ -1104,13 +1137,14 @@ pub(crate) fn accept_pq_tcp_handshake(
 }
 
 #[inline(never)]
-pub(crate) fn connect_pq_tcp(
+pub(crate) fn connect_pq_tcp_with_cert(
     target_spec: &str,
     default_port: u16,
     key_or_agent: &str,
     expected_server_pub: [u8; 32],
     requested_caps: u32,
     session_name: &str,
+    cert_bytes: &[u8],
 ) -> Result<(TcpV2Channel, Vec<u8>), RtErr> {
     let pt = parse_target_spec(target_spec, default_port)?;
     verify_env_known_hosts(&pt.host, pt.port, &expected_server_pub)?;
@@ -1128,6 +1162,7 @@ pub(crate) fn connect_pq_tcp(
         [0u8; 16],
         requested_caps,
         session_name,
+        cert_bytes,
     )?;
 
     let mut conn = TcpStream::connect_timeout(&addr, EXEC_HANDSHAKE_TIMEOUT)
@@ -1324,12 +1359,31 @@ pub fn run_mote2_tcp_exec_client_with_stdin(
     command: &str,
     stdin_data: &[u8],
 ) -> Result<u8, String> {
+    run_mote2_tcp_exec_client_with_options(
+        target_spec,
+        key_path,
+        expected_server_pub,
+        command,
+        stdin_data,
+        &[],
+    )
+}
+
+pub fn run_mote2_tcp_exec_client_with_options(
+    target_spec: &str,
+    key_path: &str,
+    expected_server_pub: [u8; 32],
+    command: &str,
+    stdin_data: &[u8],
+    cert_bytes: &[u8],
+) -> Result<u8, String> {
     run_mote2_tcp_exec_client_inner(
         target_spec,
         key_path,
         expected_server_pub,
         command,
         stdin_data,
+        cert_bytes,
     )
     .map_err(fmt_rt_err)
 }
@@ -1341,14 +1395,16 @@ fn run_mote2_tcp_exec_client_inner(
     expected_server_pub: [u8; 32],
     command: &str,
     stdin_data: &[u8],
+    cert_bytes: &[u8],
 ) -> Result<u8, RtErr> {
-    let (mut ch, _) = connect_pq_tcp(
+    let (mut ch, _) = connect_pq_tcp_with_cert(
         target_spec,
         4242,
         key_path,
         expected_server_pub,
         CAP_EXEC,
         "exec",
+        cert_bytes,
     )?;
 
     ch.send_frame(&Mote2Frame::ExecReq {
@@ -1411,7 +1467,7 @@ fn run_mote2_tcp_exec_client_inner(
 }
 
 #[inline(never)]
-fn sort_u64_small(v: &mut [u64]) {
+pub fn sort_u64_small(v: &mut [u64]) {
     let mut gap = v.len() / 2;
     while gap > 0 {
         for i in gap..v.len() {
@@ -1480,6 +1536,27 @@ fn bench_pq_handshake_round(
 
 pub fn run_mote2_benchmark_report() -> Result<(), String> {
     run_mote2_benchmark_report_inner().map_err(fmt_rt_err)
+}
+
+fn bench_seal_mote2_frame(
+    cli_keys: &mut SessionKeysV2,
+    frame: &Mote2Frame,
+    now_us: u64,
+    raw_f: &mut Vec<u8>,
+    c_pkt: &mut Vec<u8>,
+) -> Result<(), RtErr> {
+    raw_f.clear();
+    encode_mote2_frame(frame, raw_f);
+    cli_keys.seal_packet_policy_into(
+        SealV2Flags {
+            is_server: false,
+            compressed: false,
+        },
+        raw_f,
+        now_us,
+        c_pkt,
+    )?;
+    Ok(())
 }
 
 #[inline(never)]
@@ -1551,20 +1628,14 @@ fn run_mote2_benchmark_report_inner() -> Result<(), RtErr> {
     let mut c_decomp = Vec::with_capacity(MAX_UDP_PACKET);
     let mut cli_codec = DictCodec::new();
 
-    encode_mote2_frame(
+    bench_seal_mote2_frame(
+        &mut cli_keys,
         &Mote2Frame::ExecReq {
             req_id: 1,
             command: "uname -a".into(),
         },
-        &mut raw_f,
-    );
-    cli_keys.seal_packet_policy_into(
-        SealV2Flags {
-            is_server: false,
-            compressed: false,
-        },
-        &raw_f,
         4000,
+        &mut raw_f,
         &mut c_pkt,
     )?;
     let tcp_wire = encode_tcp_frame(&c_pkt)?;
@@ -1604,21 +1675,14 @@ fn run_mote2_benchmark_report_inner() -> Result<(), RtErr> {
     sort_u64_small(&mut pq_ns);
     let pq_med_ns = pq_ns[PQ_ITERS / 2];
 
-    raw_f.clear();
-    encode_mote2_frame(
+    bench_seal_mote2_frame(
+        &mut cli_keys,
         &Mote2Frame::ExecReq {
             req_id: 1,
             command: "cat".into(),
         },
-        &mut raw_f,
-    );
-    cli_keys.seal_packet_policy_into(
-        SealV2Flags {
-            is_server: false,
-            compressed: false,
-        },
-        &raw_f,
         5000,
+        &mut raw_f,
         &mut c_pkt,
     )?;
     let _ = hub.on_data_packet(&c_pkt, 1, 5050)?;
@@ -1641,17 +1705,7 @@ fn run_mote2_benchmark_report_inner() -> Result<(), RtErr> {
     for slot in &mut aead_ns {
         now_t += 100;
         let t_it = Instant::now();
-        raw_f.clear();
-        encode_mote2_frame(&req_frame, &mut raw_f);
-        cli_keys.seal_packet_policy_into(
-            SealV2Flags {
-                is_server: false,
-                compressed: false,
-            },
-            &raw_f,
-            now_t,
-            &mut c_pkt,
-        )?;
+        bench_seal_mote2_frame(&mut cli_keys, &req_frame, now_t, &mut raw_f, &mut c_pkt)?;
         let _ = hub.on_data_packet(&c_pkt, 1, now_t + 10)?;
         hub.seal_to_client_into(cid, &resp_frame, now_t + 20, &mut s_pkt_buf)?;
         let (_, _, comp) = cli_keys.open_packet_into(false, &s_pkt_buf, now_t + 30, &mut c_open)?;

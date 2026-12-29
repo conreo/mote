@@ -557,12 +557,31 @@ pub fn run_live_client_with_options(
     session_name: &str,
     tcp_fallback_target: Option<&str>,
 ) -> Result<u8, String> {
+    run_live_client_with_cert(
+        target_spec,
+        key_or_agent,
+        expected_server_pub,
+        session_name,
+        tcp_fallback_target,
+        &[],
+    )
+}
+
+pub fn run_live_client_with_cert(
+    target_spec: &str,
+    key_or_agent: &str,
+    expected_server_pub: [u8; 32],
+    session_name: &str,
+    tcp_fallback_target: Option<&str>,
+    cert_bytes: &[u8],
+) -> Result<u8, String> {
     run_live_client_inner(
         target_spec,
         key_or_agent,
         expected_server_pub,
         session_name,
         tcp_fallback_target,
+        cert_bytes,
     )
     .map_err(fmt_rt_err)
 }
@@ -574,6 +593,7 @@ fn run_live_client_inner(
     expected_server_pub: [u8; 32],
     session_name: &str,
     tcp_fallback_target: Option<&str>,
+    cert_bytes: &[u8],
 ) -> Result<u8, RtErr> {
     let target = parse_target_spec(target_spec, 4242)?;
     verify_env_known_hosts(&target.host, target.port, &expected_server_pub)?;
@@ -615,6 +635,7 @@ fn run_live_client_inner(
             cookie,
             CAP_ALL_INTERACTIVE,
             session_name,
+            cert_bytes,
         )?;
         for f in &ch_frags {
             sock.send_to(f, remote_addr)
@@ -627,11 +648,12 @@ fn run_live_client_inner(
             if now >= start_us + hs_deadline_us {
                 if let Some(tcp_target) = tcp_fallback_target {
                     drop(tty);
-                    return crate::daemon::run_live_tcp_client(
+                    return crate::daemon::run_live_tcp_client_with_cert(
                         tcp_target,
                         key_or_agent,
                         expected_server_pub,
                         session_name,
+                        cert_bytes,
                     )
                     .map_err(RtErr::Owned);
                 }

@@ -529,6 +529,47 @@ theorem rate_limiter_never_exceeds_cap (count cap : Nat) (hle : count ≤ cap) :
   · simp [h]
     omega
 
+/-- Theorem 21 (`mote cp -r` Archive Path Traversal Safety):
+    Any component list accepted by `safeArchiveComponents` contains no empty, `"."`, or `".."` segment. -/
+def safeComp (c : String) : Bool :=
+  c != "" && c != "." && c != ".."
+
+def safeArchiveComponents (cs : List String) : Bool :=
+  !cs.isEmpty && cs.all safeComp
+
+theorem archive_path_safe_no_traversal (cs : List String) (h : safeArchiveComponents cs = true)
+    (c : String) (hmem : c ∈ cs) :
+    c ≠ "" ∧ c ≠ "." ∧ c ≠ ".." := by
+  unfold safeArchiveComponents at h
+  have hall : cs.all safeComp = true := (Bool.and_eq_true _ _).mp h |>.2
+  have hc : safeComp c = true := List.all_eq_true.mp hall c hmem
+  unfold safeComp at hc
+  have h12 : (c != "" && c != ".") = true ∧ (c != "..") = true := (Bool.and_eq_true _ _).mp hc
+  have h1 : (c != "") = true ∧ (c != ".") = true := (Bool.and_eq_true _ _).mp h12.1
+  exact ⟨bne_iff_ne.mp h1.1, bne_iff_ne.mp h1.2, bne_iff_ne.mp h12.2⟩
+
+/-- Theorem 22 (`SIGHUP` Hot-Reload Fail-Closed Non-Emptiness):
+    Atomic reload never replaces a non-empty authorization store with an empty or failed parse. -/
+def reloadAuthState (curAuth curCa : Nat) (parsedOk : Bool) (newAuth newCa : Nat) : (Nat × Nat) :=
+  if parsedOk && (newAuth + newCa > 0) then (newAuth, newCa) else (curAuth, curCa)
+
+theorem auth_reload_fail_closed (curAuth curCa newAuth newCa : Nat) (parsedOk : Bool)
+    (hcur : curAuth + curCa > 0) :
+    let res := reloadAuthState curAuth curCa parsedOk newAuth newCa
+    res.1 + res.2 > 0 ∧
+    ((parsedOk = false ∨ newAuth + newCa = 0) → res = (curAuth, curCa)) := by
+  unfold reloadAuthState
+  by_cases h : parsedOk && decide (newAuth + newCa > 0)
+  · simp [h]
+    have hp : parsedOk = true ∧ decide (newAuth + newCa > 0) = true := (Bool.and_eq_true _ _).mp h
+    have hgt : newAuth + newCa > 0 := of_decide_eq_true hp.2
+    refine ⟨hgt, ?_⟩
+    intro hor
+    cases hor with
+    | inl hf => simp [hf] at hp
+    | inr hz => omega
+  · simp [h, hcur]
+
 -- ============================================================================
 -- Axiom Audit (must list ONLY standard Lean kernel axioms, ZERO sorryAx!)
 -- ============================================================================
@@ -562,5 +603,7 @@ theorem rate_limiter_never_exceeds_cap (count cap : Nat) (hle : count ≤ cap) :
 #print axioms daemon_cid_isolation
 #print axioms cp_digest_integrity
 #print axioms rate_limiter_never_exceeds_cap
+#print axioms archive_path_safe_no_traversal
+#print axioms auth_reload_fail_closed
 
 end MoteProtocol

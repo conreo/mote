@@ -1,0 +1,19 @@
+[package]
+name = "mote-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mote = { path = ".." }
+
+[[bin]]
+name = "fuzz_parsers"
+path = "fuzz_targets/fuzz_parsers.rs"
+test = false
+doc = false
+bench = false

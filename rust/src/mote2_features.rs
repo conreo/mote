@@ -39,6 +39,8 @@ pub const STREAM_STDERR: u8 = 2;
 pub const CHAN_KIND_TCP_FWD: u8 = 1;
 pub const CHAN_KIND_BULK_CP: u8 = 2;
 pub const CHAN_KIND_REV_FWD: u8 = 3;
+pub const CHAN_KIND_UNIX_FWD: u8 = 4;
+pub const CHAN_KIND_RAW_PTY: u8 = 5;
 
 pub const OWNER_HUMAN: u8 = 0;
 pub const OWNER_AGENT: u8 = 1;
@@ -321,7 +323,12 @@ pub fn decode_mote2_frame(buf: &[u8]) -> Result<Mote2Frame, CodecError> {
         V2_FRAME_CHAN_OPEN => {
             let chan_id = decode_varint(buf, &mut pos)?;
             let kind = read_u8(buf, &mut pos)?;
-            if kind != CHAN_KIND_TCP_FWD && kind != CHAN_KIND_BULK_CP && kind != CHAN_KIND_REV_FWD {
+            if kind != CHAN_KIND_TCP_FWD
+                && kind != CHAN_KIND_BULK_CP
+                && kind != CHAN_KIND_REV_FWD
+                && kind != CHAN_KIND_UNIX_FWD
+                && kind != CHAN_KIND_RAW_PTY
+            {
                 return Err(CodecError::InvalidTag(kind));
             }
             let target_host = read_len_str(buf, &mut pos, 256)?;
@@ -657,6 +664,24 @@ pub struct Mote2DaemonHub {
     scratch_plain: Vec<u8>,
 }
 
+#[inline(never)]
+fn fmt_tag_u64(prefix: &str, v: u64) -> String {
+    let mut d = String::with_capacity(prefix.len() + 20);
+    d.push_str(prefix);
+    crate::v03_ops::push_u64_str(&mut d, v);
+    d
+}
+
+#[inline(never)]
+fn fmt_chan_target(prefix: &str, host: &str, port: u16) -> String {
+    let mut d = String::with_capacity(prefix.len() + host.len() + 7);
+    d.push_str(prefix);
+    d.push_str(host);
+    d.push(':');
+    crate::v03_ops::push_u64_str(&mut d, port as u64);
+    d
+}
+
 impl Mote2DaemonHub {
     pub fn new(
         server_id: IdentityKey,
@@ -944,14 +969,13 @@ impl Mote2DaemonHub {
         self.seen_nonces.push(consumed_nonce);
         self.ensure_durable_session(&sess_name, cid);
         let actor = if is_agent { "agent" } else { "human" };
-        self.audit.append(
-            &self.server_id,
-            now_us,
-            cid,
-            actor,
-            "auth_ok",
-            &format!("session={sess_name} caps={granted}"),
-        );
+        let mut detail = String::with_capacity(16 + sess_name.len());
+        detail.push_str("session=");
+        detail.push_str(&sess_name);
+        detail.push_str(" caps=");
+        crate::v03_ops::push_u64_str(&mut detail, granted as u64);
+        self.audit
+            .append(&self.server_id, now_us, cid, actor, "auth_ok", &detail);
         Ok(cid)
     }
 
@@ -1048,14 +1072,11 @@ impl Mote2DaemonHub {
                     &self.clients[idx].allowed_cmd_prefix,
                     command,
                 ) {
-                    self.audit.append(
-                        &self.server_id,
-                        now_us,
-                        cid,
-                        actor,
-                        "cap_denied",
-                        &format!("exec:{command}"),
-                    );
+                    let mut d = String::with_capacity(5 + command.len());
+                    d.push_str("exec:");
+                    d.push_str(command);
+                    self.audit
+                        .append(&self.server_id, now_us, cid, actor, "cap_denied", &d);
                     return Err(e);
                 }
                 if !self.clients[idx].open_execs.contains(req_id) {
@@ -1072,14 +1093,9 @@ impl Mote2DaemonHub {
                     || (caps & CAP_EXEC) == 0
                     || !self.clients[idx].open_execs.contains(req_id)
                 {
-                    self.audit.append(
-                        &self.server_id,
-                        now_us,
-                        cid,
-                        actor,
-                        "cap_denied",
-                        &format!("exec_data:{req_id}"),
-                    );
+                    let d = fmt_tag_u64("exec_data:", *req_id);
+                    self.audit
+                        .append(&self.server_id, now_us, cid, actor, "cap_denied", &d);
                     return Err(Mote2CryptoError::CapabilityDenied);
                 }
             }
@@ -1089,22 +1105,22 @@ impl Mote2DaemonHub {
                 target_host,
                 target_port,
             } => {
-                let req_cap = if *kind == CHAN_KIND_TCP_FWD || *kind == CHAN_KIND_REV_FWD {
+                let req_cap = if *kind == CHAN_KIND_TCP_FWD
+                    || *kind == CHAN_KIND_REV_FWD
+                    || *kind == CHAN_KIND_UNIX_FWD
+                {
                     CAP_PORT_FWD
                 } else if *kind == CHAN_KIND_BULK_CP {
                     CAP_BULK_CP
+                } else if *kind == CHAN_KIND_RAW_PTY {
+                    CAP_PTY
                 } else {
                     return Err(Mote2CryptoError::BadPacket);
                 };
                 if let Err(e) = authorize_capability(caps, req_cap, "", "") {
-                    self.audit.append(
-                        &self.server_id,
-                        now_us,
-                        cid,
-                        actor,
-                        "cap_denied",
-                        &format!("chan:{target_host}:{target_port}"),
-                    );
+                    let d = fmt_chan_target("chan:", target_host, *target_port);
+                    self.audit
+                        .append(&self.server_id, now_us, cid, actor, "cap_denied", &d);
                     return Err(e);
                 }
                 if self.clients[idx]
@@ -1119,14 +1135,9 @@ impl Mote2DaemonHub {
                     chan_id: *chan_id,
                     kind: *kind,
                 });
-                self.audit.append(
-                    &self.server_id,
-                    now_us,
-                    cid,
-                    actor,
-                    "chan_open",
-                    &format!("{target_host}:{target_port}"),
-                );
+                let d = fmt_chan_target("", target_host, *target_port);
+                self.audit
+                    .append(&self.server_id, now_us, cid, actor, "chan_open", &d);
             }
             Mote2Frame::ChanData { chan_id, .. } => {
                 let Some(rec) = self.clients[idx]
@@ -1134,22 +1145,21 @@ impl Mote2DaemonHub {
                     .iter()
                     .find(|c| c.chan_id == *chan_id)
                 else {
-                    self.audit.append(
-                        &self.server_id,
-                        now_us,
-                        cid,
-                        actor,
-                        "cap_denied",
-                        &format!("chan_data_unopened:{chan_id}"),
-                    );
+                    let d = fmt_tag_u64("chan_data_unopened:", *chan_id);
+                    self.audit
+                        .append(&self.server_id, now_us, cid, actor, "cap_denied", &d);
                     return Err(Mote2CryptoError::CapabilityDenied);
                 };
-                let req_cap =
-                    if rec.kind == CHAN_KIND_TCP_FWD || rec.kind == CHAN_KIND_REV_FWD {
-                        CAP_PORT_FWD
-                    } else {
-                        CAP_BULK_CP
-                    };
+                let req_cap = if rec.kind == CHAN_KIND_TCP_FWD
+                    || rec.kind == CHAN_KIND_REV_FWD
+                    || rec.kind == CHAN_KIND_UNIX_FWD
+                {
+                    CAP_PORT_FWD
+                } else if rec.kind == CHAN_KIND_RAW_PTY {
+                    CAP_PTY
+                } else {
+                    CAP_BULK_CP
+                };
                 if (caps & req_cap) == 0 {
                     return Err(Mote2CryptoError::CapabilityDenied);
                 }
@@ -1160,14 +1170,9 @@ impl Mote2DaemonHub {
                     .iter()
                     .position(|c| c.chan_id == *chan_id)
                 else {
-                    self.audit.append(
-                        &self.server_id,
-                        now_us,
-                        cid,
-                        actor,
-                        "cap_denied",
-                        &format!("chan_close_unopened:{chan_id}"),
-                    );
+                    let d = fmt_tag_u64("chan_close_unopened:", *chan_id);
+                    self.audit
+                        .append(&self.server_id, now_us, cid, actor, "cap_denied", &d);
                     return Err(Mote2CryptoError::CapabilityDenied);
                 };
                 self.clients[idx].open_channels.remove(pos);

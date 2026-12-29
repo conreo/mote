@@ -104,6 +104,50 @@ fn raw_tcp_send_frame(conn: &mut TcpStream, keys: &mut SessionKeysV2, frame: &Mo
     raw_tcp_write_pkt(conn, &pkt);
 }
 
+fn raw_tcp_recv_frames(
+    conn: &mut TcpStream,
+    tb: &mut TcpFrameBuffer,
+    keys: &mut SessionKeysV2,
+    codec: &mut DictCodec,
+    now_us: u64,
+) -> Vec<Mote2Frame> {
+    let mut rx = [0u8; 8192];
+    let mut open = Vec::new();
+    let mut decomp = Vec::new();
+    loop {
+        let Ok(n) = conn.read(&mut rx) else {
+            return Vec::new();
+        };
+        if n == 0 {
+            return Vec::new();
+        }
+        let Ok(pkts) = tb.push_and_drain(&rx[..n]) else {
+            return Vec::new();
+        };
+        if !pkts.is_empty() {
+            let mut frames = Vec::with_capacity(pkts.len());
+            for p in pkts {
+                let Ok((_, _, is_comp)) = keys.open_tcp_packet_into(false, &p, now_us, &mut open)
+                else {
+                    return frames;
+                };
+                let plain: &[u8] = if is_comp {
+                    if codec.decompress_zstd_into(&open, &mut decomp).is_err() {
+                        return frames;
+                    }
+                    &decomp
+                } else {
+                    &open
+                };
+                if let Ok(f) = decode_mote2_frame(plain) {
+                    frames.push(f);
+                }
+            }
+            return frames;
+        }
+    }
+}
+
 fn raw_tcp_recv_frame(
     conn: &mut TcpStream,
     tb: &mut TcpFrameBuffer,
@@ -111,26 +155,9 @@ fn raw_tcp_recv_frame(
     codec: &mut DictCodec,
     now_us: u64,
 ) -> Option<Mote2Frame> {
-    let mut rx = [0u8; 8192];
-    let mut open = Vec::new();
-    let mut decomp = Vec::new();
-    loop {
-        let n = conn.read(&mut rx).ok()?;
-        if n == 0 {
-            return None;
-        }
-        let pkts = tb.push_and_drain(&rx[..n]).ok()?;
-        if let Some(p) = pkts.into_iter().next() {
-            let (_, _, is_comp) = keys.open_tcp_packet_into(false, &p, now_us, &mut open).ok()?;
-            let plain: &[u8] = if is_comp {
-                codec.decompress_zstd_into(&open, &mut decomp).ok()?;
-                &decomp
-            } else {
-                &open
-            };
-            return decode_mote2_frame(plain).ok();
-        }
-    }
+    raw_tcp_recv_frames(conn, tb, keys, codec, now_us)
+        .into_iter()
+        .next()
 }
 
 fn raw_tcp_handshake(
@@ -817,20 +844,25 @@ fn daemon_strict_capability_enforcement_and_fwd_port_zero_rejected() {
         let mut got_stdout = Vec::new();
         let mut exit_code = None;
         for _ in 0..4 {
-            let Some(f) = raw_tcp_recv_frame(&mut conn, &mut tb, &mut keys, &mut codec, 4_000) else {
+            let frames = raw_tcp_recv_frames(&mut conn, &mut tb, &mut keys, &mut codec, 4_000);
+            if frames.is_empty() {
                 break;
-            };
-            match f {
-                Mote2Frame::ExecData {
-                    stream: STREAM_STDOUT,
-                    data,
-                    ..
-                } => got_stdout.extend_from_slice(&data),
-                Mote2Frame::ExecExit { exit_code: ec, .. } => {
-                    exit_code = Some(ec);
-                    break;
+            }
+            for f in frames {
+                match f {
+                    Mote2Frame::ExecData {
+                        stream: STREAM_STDOUT,
+                        data,
+                        ..
+                    } => got_stdout.extend_from_slice(&data),
+                    Mote2Frame::ExecExit { exit_code: ec, .. } => {
+                        exit_code = Some(ec);
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+            if exit_code.is_some() {
+                break;
             }
         }
         assert_eq!(exit_code, Some(0));

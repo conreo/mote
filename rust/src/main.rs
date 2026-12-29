@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::{self, IsTerminal, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -8,28 +7,38 @@ use std::time::Instant;
 
 use mote::crypto::IdentityKey;
 use mote::daemon::{
-    run_cp_download, run_cp_upload, run_daemon, run_live_tcp_client, run_local_port_forward,
-    run_remote_port_forward, DaemonConfig,
+    run_cp_dir_download, run_cp_dir_upload, run_cp_download_with_cert, run_cp_upload_with_cert,
+    run_daemon_with_options, run_live_tcp_client_with_cert, run_local_port_forward_with_cert,
+    run_remote_port_forward_with_cert, DaemonConfig, DaemonOptions,
 };
 use mote::dict::compress_raw_no_dict;
 use mote::mote2_crypto::{
-    decode_cookie_retry, ClientHandshakeV2, HandshakeReassembler, Mote2CryptoError,
+    decode_cookie_retry, ClientHandshakeV2, HandshakeReassembler, Mote2CryptoError, MoteCert,
     CAP_ALL_INTERACTIVE,
 };
 use mote::mote2_features::Mote2DaemonHub;
 use mote::mote2_runtime::{
-    load_authorized_keys_any, load_identity_any, run_mote2_benchmark_report,
-    run_mote2_tcp_exec_client_with_stdin, run_mote2_tcp_exec_server, MAX_EXEC_CAPTURE_BYTES,
+    load_authorized_keys_any, load_identity_any, read_text_file_bounded,
+    run_mote2_benchmark_report, run_mote2_tcp_exec_client_with_options,
+    run_mote2_tcp_exec_client_with_stdin, run_mote2_tcp_exec_server, sort_u64_small,
+    MAX_EXEC_CAPTURE_BYTES,
 };
 use mote::openssh_compat::{
     lookup_known_host_ed25519, parse_target_spec, resolve_ssh_config, ssh_agent_list_ed25519,
-    OpenSshError,
+    verify_known_hosts, OpenSshError,
 };
 use mote::pty_sys::default_shell;
 use mote::runtime::{
-    generate_identity_file, parse_hex_32, run_live_client_with_options, run_live_server,
+    generate_identity_file, parse_hex_32, run_live_client_with_cert,
+    run_live_client_with_options, run_live_server,
 };
 use mote::session::{ClientSession, ProtocolError, ServerSession};
+use mote::v03_ops::{
+    format_caps_mask, issue_cert_to_file, load_cert_file, load_subject_pubkey,
+    open_proxy_jump_tunnel, parse_caps_csv, probe_server_pub_tcp, probe_server_pub_udp,
+    push_u64_str, run_raw_pty_client, run_socks5_proxy, run_unix_socket_forward,
+    tofu_confirm_and_save, verify_audit_jsonl,
+};
 use mote::varint::{hex_encode, CodecError};
 use mote::vt::VirtualTerminal;
 
@@ -120,48 +129,18 @@ fn parse_sock_addr(s: &str) -> Result<SocketAddr, CliErr> {
 }
 
 #[inline(never)]
-fn sort_u64_small(v: &mut [u64]) {
-    let mut gap = v.len() / 2;
-    while gap > 0 {
-        for i in gap..v.len() {
-            let x = v[i];
-            let mut j = i;
-            while j >= gap && v[j - gap] > x {
-                v[j] = v[j - gap];
-                j -= gap;
-            }
-            v[j] = x;
-        }
-        gap /= 2;
-    }
-}
-
 fn format_host_port(host: &str, port: u16) -> String {
+    let mut s = String::with_capacity(host.len() + 9);
     if host.contains(':') {
-        format!("[{host}]:{port}")
+        s.push('[');
+        s.push_str(host);
+        s.push_str("]:");
     } else {
-        format!("{host}:{port}")
+        s.push_str(host);
+        s.push(':');
     }
-}
-
-#[inline(never)]
-fn read_file_text_bounded(path: &Path, limit: usize) -> Option<String> {
-    let mut f = File::open(path).ok()?;
-    let mut out = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => return String::from_utf8(out).ok(),
-            Ok(n) => {
-                if out.len().saturating_add(n) > limit {
-                    return None;
-                }
-                out.extend_from_slice(&buf[..n]);
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        }
-    }
+    push_u64_str(&mut s, port as u64);
+    s
 }
 
 #[inline(never)]
@@ -193,10 +172,19 @@ struct CommonSshOpts<'a> {
     key: Option<&'a str>,
     server_pub: Option<&'a str>,
     port: Option<u16>,
+    cert: Option<&'a str>,
+    jump: Option<&'a str>,
+    jump_pub: Option<&'a str>,
+    tofu: bool,
 }
 
 impl<'a> CommonSshOpts<'a> {
     fn try_consume(&mut self, args: &'a [String], i: &mut usize) -> Result<bool, CliErr> {
+        if args[*i] == "--tofu" {
+            self.tofu = true;
+            *i += 1;
+            return Ok(true);
+        }
         if *i + 1 >= args.len() {
             return Ok(false);
         }
@@ -216,6 +204,21 @@ impl<'a> CommonSshOpts<'a> {
                 *i += 2;
                 Ok(true)
             }
+            "--cert" => {
+                self.cert = Some(&args[*i + 1]);
+                *i += 2;
+                Ok(true)
+            }
+            "-J" | "--jump" => {
+                self.jump = Some(&args[*i + 1]);
+                *i += 2;
+                Ok(true)
+            }
+            "--jump-pub" => {
+                self.jump_pub = Some(&args[*i + 1]);
+                *i += 2;
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -226,6 +229,7 @@ struct ResolvedCliTarget {
     port: u16,
     key_or_agent: String,
     server_pub: [u8; 32],
+    cert_bytes: Vec<u8>,
 }
 
 #[inline(never)]
@@ -241,7 +245,7 @@ fn resolve_ssh_style_target(
     let cfg = home
         .as_ref()
         .and_then(|h| {
-            read_file_text_bounded(&Path::new(h).join(".ssh").join("config"), MAX_CONFIG_FILE_BYTES)
+            read_text_file_bounded(&Path::new(h).join(".ssh").join("config"), MAX_CONFIG_FILE_BYTES)
         })
         .map(|txt| resolve_ssh_config(&txt, &parsed.host));
 
@@ -277,6 +281,11 @@ fn resolve_ssh_style_target(
         expand_tilde("~/.ssh/id_ed25519")
     };
 
+    let cert_bytes = match opts.cert {
+        Some(p) => load_cert_file(&expand_tilde(p))?,
+        None => Vec::new(),
+    };
+
     let server_pub = if let Some(hex) = opts.server_pub {
         parse_hex_32(hex)?
     } else {
@@ -286,10 +295,35 @@ fn resolve_ssh_style_target(
             .map(PathBuf::from)
             .or_else(|| home.map(|h| Path::new(&h).join(".ssh").join("known_hosts")))
             .ok_or("no --server-pub provided and no known_hosts found")?;
-        let kh_text = read_file_text_bounded(&kh_path, MAX_CONFIG_FILE_BYTES)
-            .ok_or("no --server-pub provided and known_hosts unreadable")?;
-        lookup_known_host_ed25519(&kh_text, &host, port)?
-            .ok_or("no Ed25519 host key in known_hosts (pass --server-pub <64-hex>)")?
+        let kh_text = read_text_file_bounded(&kh_path, MAX_CONFIG_FILE_BYTES).unwrap_or_default();
+        match lookup_known_host_ed25519(&kh_text, &host, port)? {
+            Some(pk) => pk,
+            None if opts.tofu => {
+                let probe_target = format_host_port(&host, port);
+                let probed = if default_port == 4242 {
+                    let tcp_port = if port == 4242 { 4443 } else { port };
+                    let tcp_target = format_host_port(&host, tcp_port);
+                    probe_server_pub_udp(&probe_target, port)
+                        .or_else(|_| probe_server_pub_tcp(&tcp_target, tcp_port))?
+                } else {
+                    probe_server_pub_tcp(&probe_target, port)
+                        .or_else(|_| probe_server_pub_udp(&probe_target, port))?
+                };
+                match verify_known_hosts(&kh_text, &host, port, &probed) {
+                    Ok(()) => probed,
+                    Err(OpenSshError::UnknownHostKey) => {
+                        tofu_confirm_and_save(&kh_path, &host, port, &probed, false)?;
+                        probed
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            None => {
+                return Err(CliErr::Msg(
+                    "no Ed25519 host key in known_hosts (pass --server-pub <64-hex> or --tofu)",
+                ));
+            }
+        }
     };
 
     Ok(ResolvedCliTarget {
@@ -297,7 +331,67 @@ fn resolve_ssh_style_target(
         port,
         key_or_agent,
         server_pub,
+        cert_bytes,
     })
+}
+
+struct JumpGuard(Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>);
+
+impl Drop for JumpGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        if let Some((stop, handle)) = self.0.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = handle.join();
+        }
+    }
+}
+
+#[inline(never)]
+fn resolve_jump_target(
+    opts: &CommonSshOpts<'_>,
+    r: &ResolvedCliTarget,
+) -> Result<(String, JumpGuard), CliErr> {
+    let Some(jump_spec) = opts.jump else {
+        return Ok((format_host_port(&r.host, r.port), JumpGuard(None)));
+    };
+    let jump_opts = CommonSshOpts {
+        key: opts.key,
+        server_pub: opts.jump_pub,
+        port: None,
+        cert: opts.cert,
+        jump: None,
+        jump_pub: None,
+        tofu: opts.tofu,
+    };
+    let jr = resolve_ssh_style_target(jump_spec, 4443, &jump_opts)?;
+    let jt = format_host_port(&jr.host, jr.port);
+    let (local_addr, stop, handle) = open_proxy_jump_tunnel(
+        &jt,
+        &jr.key_or_agent,
+        jr.server_pub,
+        &jr.cert_bytes,
+        &r.host,
+        r.port,
+    )?;
+    Ok((local_addr.to_string(), JumpGuard(Some((stop, handle)))))
+}
+
+fn parse_socks_bind(spec: &str) -> Result<SocketAddr, CliErr> {
+    if let Ok(port) = spec.parse::<u16>() {
+        return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    parse_sock_addr(spec)
+}
+
+fn split_unix_fwd_spec(spec: &str) -> Option<(&str, &str)> {
+    if spec.starts_with('/') || spec.starts_with("./") {
+        let (local, remote) = spec.split_once(':')?;
+        if !local.is_empty() && !remote.is_empty() {
+            return Some((local, remote));
+        }
+    }
+    None
 }
 
 #[inline(never)]
@@ -467,7 +561,7 @@ fn pump_pair_once(
 
 #[inline(never)]
 fn run_benchmark_report() -> Result<(), CliErr> {
-    println!("Mote Unified Post-Quantum Benchmark Report [v0.2.0-beta.1]");
+    println!("Mote Unified Post-Quantum Benchmark Report [v0.3.0-beta.1]");
     println!("==========================================================");
 
     let c_id = IdentityKey::from_seed([0x11; 32]);
@@ -493,7 +587,13 @@ fn run_benchmark_report() -> Result<(), CliErr> {
     let (sb_s2, _) = pump_pair_once(&mut srv, &mut cli, 530_000, 540_000, 550_000)?;
     let sb_wire = sb_s + sb_c + sb_s2;
 
-    let all_rows_match = (0..24u64).all(|r| cli.viewport.row_text(r) == srv.sync.term.row_text(r));
+    let mut all_rows_match = true;
+    for r in 0..24u64 {
+        if cli.viewport.row_text(r) != srv.sync.term.row_text(r) {
+            all_rows_match = false;
+            break;
+        }
+    }
     let total_raw = raw_all.len();
     let steady_bidir = diff_wire + ack_wire;
     let (raw_w, raw_f) = pct_tenths(total_raw.saturating_sub(steady_bidir), total_raw);
@@ -597,16 +697,19 @@ fn run_benchmark_report() -> Result<(), CliErr> {
 #[inline(never)]
 fn print_usage() {
     eprintln!(
-        "mote v0.2.0-beta.1 — Post-quantum, ultra-low-bandwidth roaming remote shell\n\
+        "mote v0.3.0-beta.1 — Post-quantum, ultra-low-bandwidth roaming remote shell\n\
          Usage:\n\
-         \x20 mote [opts] [user@]<host[:port]> [-- <cmd>]     SSH-style connect (auto ~/.ssh/config + UDP->TCP fallback)\n\
-         \x20 mote daemon --key <f> --auth <f> [--udp ip:p] [--tcp ip:p] [--shell sh]\n\
-         \x20 mote cp [opts] <local> <host[:port]>:<remote>   Encrypted SHA-256 verified upload\n\
-         \x20 mote cp [opts] <host[:port]>:<remote> <local>   Encrypted SHA-256 verified download\n\
-         \x20 mote forward -L|-R <spec> <host[:port]> [opts]  Encrypted TCP port forwarding\n\
+         \x20 mote [opts] [user@]<host[:port]> [-- <cmd>]     SSH-style connect (--tofu, --raw, -J jump, -D socks5, -L/-R, --cert)\n\
+         \x20 mote daemon --key <f> --auth <f> [--ca <f>] [--audit-log <f>] [--run-as u] [--sandbox] [--udp ip:p] [--tcp ip:p]\n\
+         \x20 mote cp [-r] [opts] <local> <host[:port]>:<dst> Encrypted SHA-256 verified file/directory upload\n\
+         \x20 mote cp [-r] [opts] <host[:port]>:<src> <local> Encrypted SHA-256 verified file/directory download\n\
+         \x20 mote forward -L|-R|-D <spec> <host[:port]>      TCP, Unix socket, or SOCKS5 dynamic forwarding\n\
+         \x20 mote cert issue --ca <key> --subject <pub> --ttl <sec> [--caps exec,pty,cp,fwd] [--cmd-prefix p] -o <f>\n\
+         \x20 mote cert inspect <cert_file>                   Inspect a signed Mote capability certificate\n\
+         \x20 mote audit verify <jsonl> --server-pub <hex>    Verify tamper-evident Ed25519 hash-chained audit log\n\
          \x20 mote keygen <file>                              Create 0600 Ed25519 key\n\
          \x20 mote serve <ip:port> <key> <auth_keys> [shell]  Single-session PQ UDP PTY server\n\
-         \x20 mote connect <host:port> <key|agent> <pub_hex>  Interactive PQ UDP client (--tcp / -s <name>)\n\
+         \x20 mote connect <host:port> <key|agent> <pub_hex>  Interactive PQ UDP client (--tcp / --raw / -s <name>)\n\
          \x20 mote exec-serve <ip:port> <key> <auth_keys>     Single-session PQ TCP exec server\n\
          \x20 mote exec <host:port> <key|agent> <pub_hex> <cmd>\n\
          \x20 mote bench                                      Run unified PQ benchmark"
@@ -617,32 +720,77 @@ fn print_usage() {
 fn run_forward_resolved(
     local_spec: Option<&str>,
     remote_spec: Option<&str>,
+    socks_spec: Option<&str>,
     host_arg: &str,
     opts: &CommonSshOpts<'_>,
 ) -> Result<ExitCode, CliErr> {
     let r = resolve_ssh_style_target(host_arg, 4443, opts)?;
-    let target = format_host_port(&r.host, r.port);
+    let (target, _jump) = resolve_jump_target(opts, &r)?;
     let stop = Arc::new(AtomicBool::new(false));
-    if let Some(ls) = local_spec {
-        let (bip, bp, dh, dp) = parse_fwd_spec(ls)?;
-        let bind_addr = parse_sock_addr(&format_host_port(&bip, bp))?;
-        run_local_port_forward(bind_addr, &dh, dp, &target, &r.key_or_agent, r.server_pub, stop)?;
-        Ok(ExitCode::SUCCESS)
+    if let Some(ds) = socks_spec {
+        let bind_addr = parse_socks_bind(ds)?;
+        run_socks5_proxy(
+            bind_addr,
+            &target,
+            &r.key_or_agent,
+            r.server_pub,
+            &r.cert_bytes,
+            stop,
+        )?;
+    } else if let Some(ls) = local_spec {
+        if let Some((lsock, rsock)) = split_unix_fwd_spec(ls) {
+            run_unix_socket_forward(
+                lsock,
+                rsock,
+                &target,
+                &r.key_or_agent,
+                r.server_pub,
+                &r.cert_bytes,
+                stop,
+            )?;
+        } else {
+            let (bip, bp, dh, dp) = parse_fwd_spec(ls)?;
+            let bind_addr = parse_sock_addr(&format_host_port(&bip, bp))?;
+            run_local_port_forward_with_cert(
+                bind_addr,
+                &dh,
+                dp,
+                &target,
+                &r.key_or_agent,
+                r.server_pub,
+                &r.cert_bytes,
+                stop,
+            )?;
+        }
     } else if let Some(rs) = remote_spec {
         let (bip, bp, dh, dp) = parse_fwd_spec(rs)?;
-        run_remote_port_forward(&bip, bp, &dh, dp, &target, &r.key_or_agent, r.server_pub, stop)?;
-        Ok(ExitCode::SUCCESS)
+        run_remote_port_forward_with_cert(
+            &bip,
+            bp,
+            &dh,
+            dp,
+            &target,
+            &r.key_or_agent,
+            r.server_pub,
+            &r.cert_bytes,
+            stop,
+        )?;
     } else {
-        Err(CliErr::Msg("specify -L or -R"))
+        return Err(CliErr::Msg("specify -L, -R, or -D"));
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[inline(never)]
 fn cmd_daemon(args: &[String]) -> Result<ExitCode, CliErr> {
-    let mut udp_bind: Option<SocketAddr> = Some("0.0.0.0:4242".parse().unwrap());
-    let mut tcp_bind: Option<SocketAddr> = Some("0.0.0.0:4443".parse().unwrap());
+    let mut udp_bind: Option<SocketAddr> = Some(SocketAddr::from(([0, 0, 0, 0], 4242)));
+    let mut tcp_bind: Option<SocketAddr> = Some(SocketAddr::from(([0, 0, 0, 0], 4443)));
     let mut key_path: Option<&str> = None;
     let mut auth_path: Option<&str> = None;
+    let mut ca_path: Option<&str> = None;
+    let mut audit_log_path: Option<PathBuf> = None;
+    let mut run_as_user: Option<String> = None;
+    let mut sandbox = false;
     let mut shell = default_shell().to_owned();
 
     let mut i = 0;
@@ -672,44 +820,87 @@ fn cmd_daemon(args: &[String]) -> Result<ExitCode, CliErr> {
                 auth_path = Some(&args[i + 1]);
                 i += 2;
             }
+            "--ca" if i + 1 < args.len() => {
+                ca_path = Some(&args[i + 1]);
+                i += 2;
+            }
+            "--audit-log" if i + 1 < args.len() => {
+                audit_log_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--run-as" if i + 1 < args.len() => {
+                run_as_user = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--sandbox" => {
+                sandbox = true;
+                i += 1;
+            }
             "--shell" if i + 1 < args.len() => {
                 shell = args[i + 1].clone();
                 i += 2;
             }
-            _ => return Err(CliErr::Msg("usage: mote daemon --key <f> --auth <f>")),
+            _ => return Err(CliErr::Msg("usage: mote daemon --key <f> --auth <f> [--ca <f>]")),
         }
     }
-    let (Some(kp), Some(ap)) = (key_path, auth_path) else {
-        return Err(CliErr::Msg("usage: mote daemon --key <f> --auth <f>"));
+    let Some(kp) = key_path else {
+        return Err(CliErr::Msg("usage: mote daemon --key <f> --auth <f> [--ca <f>]"));
     };
+    if auth_path.is_none() && ca_path.is_none() {
+        return Err(CliErr::Msg("daemon requires --auth <f> and/or --ca <f>"));
+    }
     let srv_id = load_identity_any(kp)?;
-    let auth = load_authorized_keys_any(ap)?;
-    run_daemon(DaemonConfig {
-        udp_bind,
-        tcp_bind,
-        server_id_seed: srv_id.seed_bytes(),
-        authorized_clients: auth,
-        trusted_cas: Vec::new(),
-        shell,
-        stop: Arc::new(AtomicBool::new(false)),
-    })?;
+    let auth = match auth_path {
+        Some(ap) => load_authorized_keys_any(ap)?,
+        None => Vec::new(),
+    };
+    let cas = match ca_path {
+        Some(cp) => load_authorized_keys_any(cp)?,
+        None => Vec::new(),
+    };
+    run_daemon_with_options(
+        DaemonConfig {
+            udp_bind,
+            tcp_bind,
+            server_id_seed: srv_id.seed_bytes(),
+            authorized_clients: auth,
+            trusted_cas: cas,
+            shell,
+            stop: Arc::new(AtomicBool::new(false)),
+        },
+        DaemonOptions {
+            auth_path: auth_path.map(PathBuf::from),
+            ca_path: ca_path.map(PathBuf::from),
+            audit_log_path,
+            run_as_user,
+            sandbox,
+        },
+    )?;
     Ok(ExitCode::SUCCESS)
 }
 
 #[inline(never)]
 fn cmd_cp(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut opts = CommonSshOpts::default();
+    let mut recursive = false;
     let mut pos: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         if opts.try_consume(args, &mut i)? {
             continue;
         }
+        if args[i] == "-r" || args[i] == "--recursive" {
+            recursive = true;
+            i += 1;
+            continue;
+        }
         pos.push(&args[i]);
         i += 1;
     }
     if pos.len() != 2 {
-        return Err(CliErr::Msg("usage: mote cp [-i key|agent] [--server-pub hex] <src> <dst>"));
+        return Err(CliErr::Msg(
+            "usage: mote cp [-r] [-i key|agent] [--server-pub hex] <src> <dst>",
+        ));
     }
     let (is_upload, host_spec, remote_path, local_path) =
         match (split_remote_cp_spec(pos[0]), split_remote_cp_spec(pos[1])) {
@@ -718,17 +909,49 @@ fn cmd_cp(args: &[String]) -> Result<ExitCode, CliErr> {
             _ => return Err(CliErr::Msg("specify exactly one remote side (host:path)")),
         };
     let r = resolve_ssh_style_target(&host_spec, 4443, &opts)?;
-    let target = format_host_port(&r.host, r.port);
+    let (target, _jump) = resolve_jump_target(&opts, &r)?;
     let (label, (bytes, sha)) = if is_upload {
-        (
-            "uploaded",
-            run_cp_upload(local_path, &target, &remote_path, &r.key_or_agent, r.server_pub)?,
-        )
+        let r_op = if recursive {
+            run_cp_dir_upload(
+                local_path,
+                &target,
+                &remote_path,
+                &r.key_or_agent,
+                r.server_pub,
+                &r.cert_bytes,
+            )
+        } else {
+            run_cp_upload_with_cert(
+                local_path,
+                &target,
+                &remote_path,
+                &r.key_or_agent,
+                r.server_pub,
+                &r.cert_bytes,
+            )
+        };
+        ("uploaded", r_op?)
     } else {
-        (
-            "downloaded",
-            run_cp_download(&target, &remote_path, local_path, &r.key_or_agent, r.server_pub)?,
-        )
+        let r_op = if recursive {
+            run_cp_dir_download(
+                &target,
+                &remote_path,
+                local_path,
+                &r.key_or_agent,
+                r.server_pub,
+                &r.cert_bytes,
+            )
+        } else {
+            run_cp_download_with_cert(
+                &target,
+                &remote_path,
+                local_path,
+                &r.key_or_agent,
+                r.server_pub,
+                &r.cert_bytes,
+            )
+        };
+        ("downloaded", r_op?)
     };
     eprintln!("mote cp: {label} {bytes} bytes sha256={}", hex_encode(&sha));
     Ok(ExitCode::SUCCESS)
@@ -739,6 +962,7 @@ fn cmd_forward(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut opts = CommonSshOpts::default();
     let mut local_spec: Option<&str> = None;
     let mut remote_spec: Option<&str> = None;
+    let mut socks_spec: Option<&str> = None;
     let mut host_arg: Option<&str> = None;
 
     let mut i = 0;
@@ -755,15 +979,152 @@ fn cmd_forward(args: &[String]) -> Result<ExitCode, CliErr> {
                 remote_spec = Some(&args[i + 1]);
                 i += 2;
             }
+            "-D" if i + 1 < args.len() => {
+                socks_spec = Some(&args[i + 1]);
+                i += 2;
+            }
             other if host_arg.is_none() => {
                 host_arg = Some(other);
                 i += 1;
             }
-            _ => return Err(CliErr::Msg("usage: mote forward -L|-R <spec> <host[:port]>")),
+            _ => return Err(CliErr::Msg("usage: mote forward -L|-R|-D <spec> <host[:port]>")),
         }
     }
-    let host = host_arg.ok_or("usage: mote forward -L|-R <spec> <host[:port]>")?;
-    run_forward_resolved(local_spec, remote_spec, host, &opts)
+    let host = host_arg.ok_or("usage: mote forward -L|-R|-D <spec> <host[:port]>")?;
+    run_forward_resolved(local_spec, remote_spec, socks_spec, host, &opts)
+}
+
+#[inline(never)]
+fn cmd_cert(args: &[String]) -> Result<ExitCode, CliErr> {
+    match args.first().map(String::as_str) {
+        Some("issue") => {
+            let mut ca_key_path: Option<&str> = None;
+            let mut subject_arg: Option<&str> = None;
+            let mut ttl_secs: u64 = 3600;
+            let mut caps_spec = "exec";
+            let mut cmd_prefix = "";
+            let mut serial: u64 = 1;
+            let mut out_path: Option<&str> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--ca" if i + 1 < args.len() => {
+                        ca_key_path = Some(&args[i + 1]);
+                        i += 2;
+                    }
+                    "--subject" if i + 1 < args.len() => {
+                        subject_arg = Some(&args[i + 1]);
+                        i += 2;
+                    }
+                    "--ttl" if i + 1 < args.len() => {
+                        ttl_secs = args[i + 1].parse::<u64>().map_err(|_| "invalid --ttl")?;
+                        i += 2;
+                    }
+                    "--caps" if i + 1 < args.len() => {
+                        caps_spec = &args[i + 1];
+                        i += 2;
+                    }
+                    "--cmd-prefix" if i + 1 < args.len() => {
+                        cmd_prefix = &args[i + 1];
+                        i += 2;
+                    }
+                    "--serial" if i + 1 < args.len() => {
+                        serial = args[i + 1].parse::<u64>().map_err(|_| "invalid --serial")?;
+                        i += 2;
+                    }
+                    "-o" | "--out" if i + 1 < args.len() => {
+                        out_path = Some(&args[i + 1]);
+                        i += 2;
+                    }
+                    _ => {
+                        return Err(CliErr::Msg(
+                            "usage: mote cert issue --ca <key> --subject <pub> --ttl <sec> [--caps csv] [--cmd-prefix s] -o <file>",
+                        ));
+                    }
+                }
+            }
+            let (Some(cak), Some(sub), Some(outp)) = (ca_key_path, subject_arg, out_path) else {
+                return Err(CliErr::Msg(
+                    "usage: mote cert issue --ca <key> --subject <pub> --ttl <sec> -o <file>",
+                ));
+            };
+            let ca_id = load_identity_any(cak)?;
+            let sub_pub = load_subject_pubkey(sub)?;
+            let caps = parse_caps_csv(caps_spec)?;
+            let cert = issue_cert_to_file(
+                &ca_id,
+                sub_pub,
+                serial,
+                ttl_secs,
+                caps,
+                cmd_prefix,
+                Path::new(outp),
+            )?;
+            println!(
+                "issued cert serial={} subject={} caps={} valid={}..{} out={outp}",
+                cert.serial,
+                hex_encode(&cert.subject_pub),
+                format_caps_mask(cert.caps_mask),
+                cert.valid_after_s,
+                cert.valid_before_s
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Some("inspect") => {
+            let p = args
+                .get(1)
+                .ok_or("usage: mote cert inspect <cert_file>")?;
+            let raw = load_cert_file(p)?;
+            let c = MoteCert::decode(&raw)?;
+            println!(
+                "version={} serial={}\nissuer={}\nsubject={}\nvalid={}..{}\ncaps={}\ncmd_prefix={}",
+                c.version,
+                c.serial,
+                hex_encode(&c.issuer_pub),
+                hex_encode(&c.subject_pub),
+                c.valid_after_s,
+                c.valid_before_s,
+                format_caps_mask(c.caps_mask),
+                if c.allowed_cmd_prefix.is_empty() {
+                    "(any)"
+                } else {
+                    &c.allowed_cmd_prefix
+                }
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => Err(CliErr::Msg(
+            "usage: mote cert issue|inspect ...",
+        )),
+    }
+}
+
+#[inline(never)]
+fn cmd_audit(args: &[String]) -> Result<ExitCode, CliErr> {
+    if args.first().map(String::as_str) != Some("verify") || args.len() < 4 {
+        return Err(CliErr::Msg(
+            "usage: mote audit verify <jsonl_file> --server-pub <64-hex>",
+        ));
+    }
+    let file_path = &args[1];
+    let mut srv_pub_hex: Option<&str> = None;
+    let mut i = 2;
+    while i < args.len() {
+        if args[i] == "--server-pub" && i + 1 < args.len() {
+            srv_pub_hex = Some(&args[i + 1]);
+            i += 2;
+        } else {
+            return Err(CliErr::Msg(
+                "usage: mote audit verify <jsonl_file> --server-pub <64-hex>",
+            ));
+        }
+    }
+    let pub_key = parse_hex_32(srv_pub_hex.ok_or("missing --server-pub")?)?;
+    let content = read_text_file_bounded(Path::new(file_path), 16 * 1024 * 1024)
+        .ok_or("failed to read audit log file")?;
+    let count = verify_audit_jsonl(&content, &pub_key)?;
+    println!("mote audit: OK ({count} verified Ed25519 hash-chained entries)");
+    Ok(ExitCode::SUCCESS)
 }
 
 #[inline(never)]
@@ -771,9 +1132,11 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut opts = CommonSshOpts::default();
     let mut tcp_port_opt: Option<u16> = None;
     let mut force_tcp = false;
+    let mut raw_pty = false;
     let mut session = "main";
     let mut local_fwd: Option<&str> = None;
     let mut remote_fwd: Option<&str> = None;
+    let mut socks_fwd: Option<&str> = None;
     let mut host_arg: Option<&str> = None;
     let mut cmd_parts: Vec<&str> = Vec::new();
     let mut after_sep = false;
@@ -797,6 +1160,11 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
                 force_tcp = true;
                 i += 1;
             }
+            "--raw" => {
+                raw_pty = true;
+                force_tcp = true;
+                i += 1;
+            }
             "--tcp-port" if i + 1 < args.len() => {
                 tcp_port_opt = Some(parse_u16_arg(&args[i + 1])?);
                 i += 2;
@@ -811,6 +1179,10 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
             }
             "-R" if i + 1 < args.len() => {
                 remote_fwd = Some(&args[i + 1]);
+                i += 2;
+            }
+            "-D" if i + 1 < args.len() => {
+                socks_fwd = Some(&args[i + 1]);
                 i += 2;
             }
             "-h" | "--help" => {
@@ -836,24 +1208,47 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
         print_usage();
         return Ok(ExitCode::from(2));
     };
-    if local_fwd.is_some() || remote_fwd.is_some() {
-        return run_forward_resolved(local_fwd, remote_fwd, harg, &opts);
+    if local_fwd.is_some() || remote_fwd.is_some() || socks_fwd.is_some() {
+        return run_forward_resolved(local_fwd, remote_fwd, socks_fwd, harg, &opts);
     }
 
     let is_exec = !cmd_parts.is_empty();
-    let default_port = if is_exec || force_tcp { 4443 } else { 4242 };
+    let use_tcp = is_exec || force_tcp || opts.jump.is_some();
+    let default_port = if use_tcp { 4443 } else { 4242 };
     let r = resolve_ssh_style_target(harg, default_port, &opts)?;
-    let target = format_host_port(&r.host, r.port);
+    let (target, _jump) = resolve_jump_target(&opts, &r)?;
 
     let code = if is_exec {
         let cmd = cmd_parts.join(" ");
         let stdin_data = read_piped_stdin_bounded()?;
-        run_mote2_tcp_exec_client_with_stdin(&target, &r.key_or_agent, r.server_pub, &cmd, &stdin_data)?
-    } else if force_tcp {
-        run_live_tcp_client(&target, &r.key_or_agent, r.server_pub, session)?
+        run_mote2_tcp_exec_client_with_options(
+            &target,
+            &r.key_or_agent,
+            r.server_pub,
+            &cmd,
+            &stdin_data,
+            &r.cert_bytes,
+        )?
+    } else if raw_pty {
+        run_raw_pty_client(&target, &r.key_or_agent, r.server_pub, &r.cert_bytes)?
+    } else if use_tcp {
+        run_live_tcp_client_with_cert(
+            &target,
+            &r.key_or_agent,
+            r.server_pub,
+            session,
+            &r.cert_bytes,
+        )?
     } else {
         let fallback_target = format_host_port(&r.host, tcp_port_opt.unwrap_or(4443));
-        run_live_client_with_options(&target, &r.key_or_agent, r.server_pub, session, Some(&fallback_target))?
+        run_live_client_with_cert(
+            &target,
+            &r.key_or_agent,
+            r.server_pub,
+            session,
+            Some(&fallback_target),
+            &r.cert_bytes,
+        )?
     };
     Ok(ExitCode::from(code))
 }
@@ -868,6 +1263,8 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
         "daemon" => cmd_daemon(&args[1..]),
         "cp" => cmd_cp(&args[1..]),
         "forward" => cmd_forward(&args[1..]),
+        "cert" => cmd_cert(&args[1..]),
+        "audit" => cmd_audit(&args[1..]),
         "bench-v2" => {
             run_mote2_benchmark_report()?;
             Ok(ExitCode::SUCCESS)
@@ -922,12 +1319,17 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
             }
             let expected_srv = parse_hex_32(&args[3])?;
             let mut use_tcp = false;
+            let mut use_raw = false;
             let mut session = "main";
             let mut i = 4;
             while i < args.len() {
                 match args[i].as_str() {
                     "--tcp" => {
                         use_tcp = true;
+                        i += 1;
+                    }
+                    "--raw" => {
+                        use_raw = true;
                         i += 1;
                     }
                     "-s" | "--session" if i + 1 < args.len() => {
@@ -937,8 +1339,10 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
                     _ => i += 1,
                 }
             }
-            let code = if use_tcp {
-                run_live_tcp_client(&args[1], &args[2], expected_srv, session)?
+            let code = if use_raw {
+                run_raw_pty_client(&args[1], &args[2], expected_srv, &[])?
+            } else if use_tcp {
+                run_live_tcp_client_with_cert(&args[1], &args[2], expected_srv, session, &[])?
             } else {
                 run_live_client_with_options(&args[1], &args[2], expected_srv, session, None)?
             };

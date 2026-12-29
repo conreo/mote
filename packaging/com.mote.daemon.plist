@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.mote.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/mote</string>
+    <string>daemon</string>
+    <string>--key</string>
+    <string>/etc/mote/host_ed25519</string>
+    <string>--auth</string>
+    <string>/etc/mote/authorized_keys</string>
+    <string>--audit-log</string>
+    <string>/var/log/mote/audit.jsonl</string>
+    <string>--udp</string>
+    <string>0.0.0.0:4242</string>
+    <string>--tcp</string>
+    <string>0.0.0.0:4443</string>
+    <string>--sandbox</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardErrorPath</key>
+  <string>/var/log/mote/moted.err.log</string>
+</dict>
+</plist>

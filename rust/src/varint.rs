@@ -269,13 +269,19 @@ pub fn sanitize_cell_text(s: &str) -> String {
     out
 }
 
-pub fn hex_encode(bytes: &[u8]) -> String {
+#[inline(never)]
+pub fn hex_encode_into(bytes: &[u8], out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    out.reserve(bytes.len() * 2);
     for &b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0F) as usize] as char);
     }
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    hex_encode_into(bytes, &mut out);
     out
 }
 

@@ -847,3 +847,118 @@ pub fn default_shell() -> &'static str {
         "cmd.exe"
     }
 }
+
+/// Read a passphrase from the interactive terminal with echo disabled (zeroized on drop,
+/// reading byte-by-byte without `BufReader` so no unzeroized heap buffer retains plaintext).
+#[inline(never)]
+pub fn read_passphrase_no_echo(prompt: &str) -> std::io::Result<zeroize::Zeroizing<String>> {
+    use std::io::{self, Read, Write};
+    const MAX_PASSPHRASE_BYTES: usize = 512;
+
+    fn read_line_zeroized<R: Read>(mut r: R) -> io::Result<zeroize::Zeroizing<String>> {
+        let mut raw = zeroize::Zeroizing::new(Vec::with_capacity(256));
+        let mut b = zeroize::Zeroizing::new([0u8; 1]);
+        loop {
+            match r.read(&mut *b) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                    if b[0] == b'\r' {
+                        continue;
+                    }
+                    if raw.len() >= MAX_PASSPHRASE_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "passphrase exceeds 512 bytes",
+                        ));
+                    }
+                    raw.push(b[0]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let bytes = core::mem::take(&mut *raw);
+        let s = String::from_utf8(bytes).map_err(|e| {
+            zeroize::Zeroize::zeroize(&mut e.into_bytes());
+            io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 passphrase")
+        })?;
+        Ok(zeroize::Zeroizing::new(s))
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        struct TermiosGuard {
+            fd: i32,
+            orig: libc::termios,
+        }
+        impl Drop for TermiosGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+                }
+            }
+        }
+        let mut tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")?;
+        tty.write_all(prompt.as_bytes())?;
+        tty.flush()?;
+        let fd = tty.as_raw_fd();
+        let mut orig: libc::termios = unsafe { core::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut noecho = orig;
+        noecho.c_lflag &= !libc::ECHO;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &noecho) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _guard = TermiosGuard { fd, orig };
+        let res = read_line_zeroized(&tty);
+        drop(_guard);
+        let _ = tty.write_all(b"\n");
+        let _ = tty.flush();
+        res
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+        };
+        struct ConsoleGuard {
+            h: HANDLE,
+            orig: u32,
+        }
+        impl Drop for ConsoleGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = SetConsoleMode(self.h, self.orig);
+                }
+            }
+        }
+        let mut err = io::stderr();
+        err.write_all(prompt.as_bytes())?;
+        err.flush()?;
+        let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        let mut orig_mode: u32 = 0;
+        let _guard = if unsafe { GetConsoleMode(h, &mut orig_mode) } != 0 {
+            unsafe {
+                let _ = SetConsoleMode(h, orig_mode & !ENABLE_ECHO_INPUT);
+            }
+            Some(ConsoleGuard { h, orig: orig_mode })
+        } else {
+            None
+        };
+        let res = read_line_zeroized(io::stdin().lock());
+        drop(_guard);
+        let _ = err.write_all(b"\n");
+        let _ = err.flush();
+        res
+    }
+}

@@ -31,6 +31,7 @@ pub const MLKEM768_CT_LEN: usize = 1088;
 pub const PKT_V2_COOKIE_RETRY: u8 = 0x10;
 pub const PKT_V2_HANDSHAKE_FRAG: u8 = 0x11;
 pub const PKT_V2_DATA: u8 = 0x12;
+pub const PKT_V2_PUBKEY_PROBE: u8 = 0x13;
 
 pub const HS2_MSG_CLIENT_HELLO: u8 = 1;
 pub const HS2_MSG_SERVER_HELLO: u8 = 2;
@@ -124,7 +125,8 @@ pub fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
     bool::from(a.ct_eq(b))
 }
 
-fn verify_ed25519(pub_key: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
+#[inline(never)]
+pub(crate) fn verify_ed25519(pub_key: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     let Ok(vk) = VerifyingKey::from_bytes(pub_key) else {
         return false;
     };
@@ -294,6 +296,7 @@ impl MoteCert {
         })
     }
 
+    #[inline(never)]
     pub fn encode(&self) -> Result<Vec<u8>, Mote2CryptoError> {
         let pb = self.allowed_cmd_prefix.as_bytes();
         if self.version != 1 || self.valid_after_s >= self.valid_before_s {
@@ -316,6 +319,7 @@ impl MoteCert {
         Ok(b)
     }
 
+    #[inline(never)]
     pub fn decode(src: &[u8]) -> Result<Self, Mote2CryptoError> {
         if src.len() < 159 || src[0] != 1 {
             return Err(Mote2CryptoError::BadPacket);
@@ -350,6 +354,7 @@ impl MoteCert {
         })
     }
 
+    #[inline(never)]
     pub fn verify(&self, trusted_cas: &[[u8; 32]], now_s: u64) -> Result<(), Mote2CryptoError> {
         if self.version != 1 {
             return Err(Mote2CryptoError::BadPacket);
@@ -1504,7 +1509,7 @@ impl ClientHandshakeV2 {
 
 pub const MAX_AUDIT_ENTRIES: usize = 16_384;
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -1534,7 +1539,8 @@ pub struct AuditLog {
     pub head_hash: [u8; 32],
 }
 
-fn compute_audit_hash(
+#[inline(never)]
+pub(crate) fn compute_audit_hash(
     prev_hash: &[u8; 32],
     seq: u64,
     ts_us: u64,
@@ -1569,6 +1575,7 @@ impl AuditLog {
         }
     }
 
+    #[inline(never)]
     pub fn append(
         &mut self,
         server_id: &IdentityKey,
@@ -1602,6 +1609,7 @@ impl AuditLog {
         });
     }
 
+    #[inline(never)]
     pub fn verify(&self, server_pub: &[u8; 32]) -> bool {
         let mut expected_prev = [0u8; 32];
         for (i, e) in self.entries.iter().enumerate() {

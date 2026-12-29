@@ -1,0 +1,2411 @@
+//! Mote v0.3 Production Operations, Tunneling, Archive, Certificate & Audit Engine:
+//! - OS privilege drop (`--run-as`), process hardening (`PR_SET_NO_NEW_PRIVS`, `RLIMIT_CORE=0`,
+//!   Windows Job Object), and POSIX `sigaction` `SIGHUP` hot-reload of `authorized_keys` / CAs.
+//! - Zero-amplification stateless TOFU host-key probe (`PKT_V2_PUBKEY_PROBE = 0x13`) + `SHA256:`.
+//! - SOCKS5 dynamic proxy (`-D`), Unix domain socket forwarding (`CHAN_KIND_UNIX_FWD = 4`),
+//!   and end-to-end encrypted `ProxyJump` (`-J`).
+//! - Safe recursive directory archive (`MOTEDIR1`) for `mote cp -r` (symlink/traversal/conflict fail-closed).
+//! - Opt-in `--raw` encrypted passthrough PTY (`CHAN_KIND_RAW_PTY = 5`) for Kitty/Sixel/OSC/mouse.
+//! - Persistent append-only tamper-evident JSONL `AuditLog` writer & strict structural `mote audit verify`.
+//! - `MoteCert` capability parser/formatter for `mote cert issue` & `mote cert inspect`.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex, RwLock,
+};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::crypto::IdentityKey;
+#[cfg(unix)]
+use crate::daemon::spawn_fwd_channel;
+use crate::daemon::{
+    relay_encrypted_peer, run_tcp_fwd_accept_loop, validate_fwd_host, ActiveSlotGuard, RelayPeer,
+    MAX_CP_FILE_BYTES, MAX_FWD_CONNS,
+};
+use crate::mote2_crypto::{
+    compute_audit_hash, ct_eq_32, truncate_utf8, verify_ed25519, MoteCert, CAP_AGENT_STREAM,
+    CAP_ALL_INTERACTIVE, CAP_BULK_CP, CAP_COLLAB_WRITE, CAP_EXEC, CAP_PORT_FWD, CAP_PTY,
+    CAP_READ_ONLY, PKT_V2_PUBKEY_PROBE, PROTO_V2,
+};
+use crate::mote2_features::{
+    Mote2Frame, TcpFrameBuffer, CHAN_KIND_RAW_PTY, CHAN_KIND_TCP_FWD, MAX_TCP_EXT_DATA,
+};
+#[cfg(unix)]
+use crate::mote2_features::CHAN_KIND_UNIX_FWD;
+use crate::mote2_runtime::{
+    connect_pq_tcp_with_cert, fmt_rt_err, is_would_block, load_authorized_keys_any,
+    read_text_bounded, wall_unix_seconds, write_tcp_frame, RtErr, TcpV2Channel,
+    EXEC_HANDSHAKE_TIMEOUT, MAX_AUTH_FILE_BYTES,
+};
+use crate::openssh_compat::{
+    append_known_host_ed25519, format_openssh_fingerprint_sha256, parse_target_spec,
+    resolve_host_addr, verify_known_hosts, OpenSshError,
+};
+use crate::pty_sys::{read_stdin_nonblocking, LocalTty, PtyProcess};
+use crate::varint::{hex_decode_32, hex_encode_into};
+
+pub const UDP_PUBKEY_PROBE_LEN: usize = 34;
+const MAX_AUDIT_LOG_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RAW_PTY_PENDING_IN: usize = 256 * 1024;
+
+/// Format `n` as ASCII decimal directly into `out` without allocating a temporary `String`.
+#[inline(never)]
+pub fn push_u64_str(out: &mut String, mut n: u64) {
+    let mut tmp = [0u8; 20];
+    let mut idx = 20usize;
+    loop {
+        idx -= 1;
+        tmp[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push_str(core::str::from_utf8(&tmp[idx..]).unwrap());
+}
+
+// ============================================================================
+// 1. OS Privilege Separation, Process Hardening & SIGHUP Hot-Reload
+// ============================================================================
+
+/// Drop daemon privileges to an unprivileged Unix user (`initgroups` + `setresgid`/`setresuid`),
+/// refusing UID 0 and verifying fail-closed that real, effective, and saved UIDs/GIDs changed
+/// and root cannot be regained.
+#[inline(never)]
+pub fn drop_privileges_to_user(username: &str) -> Result<(), String> {
+    drop_privileges_inner(username).map_err(fmt_rt_err)
+}
+
+fn drop_privileges_inner(username: &str) -> Result<(), RtErr> {
+    if username.is_empty() || username.bytes().any(|b| b == 0) {
+        return Err(RtErr::Msg("invalid --run-as username"));
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let cname = CString::new(username).map_err(|_| "invalid username")?;
+        let mut pwd: libc::passwd = unsafe { core::mem::zeroed() };
+        let mut res: *mut libc::passwd = core::ptr::null_mut();
+        let mut buf = vec![0u8; 1024];
+        loop {
+            let rc = unsafe {
+                libc::getpwnam_r(
+                    cname.as_ptr(),
+                    &mut pwd,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    &mut res,
+                )
+            };
+            if rc == libc::ERANGE && buf.len() < 65_536 {
+                buf.resize(buf.len() * 2, 0);
+                continue;
+            }
+            if rc != 0 {
+                return Err(RtErr::Io("getpwnam_r", io::Error::from_raw_os_error(rc)));
+            }
+            break;
+        }
+        if res.is_null() {
+            return Err(RtErr::Msg("unknown Unix user"));
+        }
+        let (uid, gid) = (pwd.pw_uid, pwd.pw_gid);
+        if uid == 0 {
+            return Err(RtErr::Msg("refusing --run-as root (uid 0)"));
+        }
+        if unsafe { libc::initgroups(cname.as_ptr(), gid) } != 0 {
+            return Err(RtErr::Io("initgroups", io::Error::last_os_error()));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if unsafe { libc::setresgid(gid, gid, gid) } != 0 {
+                return Err(RtErr::Io("setresgid", io::Error::last_os_error()));
+            }
+            if unsafe { libc::setresuid(uid, uid, uid) } != 0 {
+                return Err(RtErr::Io("setresuid", io::Error::last_os_error()));
+            }
+            let (mut rg, mut eg, mut sg) = (0, 0, 0);
+            let (mut ru, mut eu, mut su) = (0, 0, 0);
+            if unsafe { libc::getresgid(&mut rg, &mut eg, &mut sg) } != 0
+                || unsafe { libc::getresuid(&mut ru, &mut eu, &mut su) } != 0
+                || rg != gid
+                || eg != gid
+                || sg != gid
+                || ru != uid
+                || eu != uid
+                || su != uid
+            {
+                return Err(RtErr::Msg("privilege drop verification failed"));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if unsafe { libc::setgid(gid) } != 0 {
+                return Err(RtErr::Io("setgid", io::Error::last_os_error()));
+            }
+            if unsafe { libc::setuid(uid) } != 0 {
+                return Err(RtErr::Io("setuid", io::Error::last_os_error()));
+            }
+            let (ru, eu, rg, eg) = unsafe {
+                (
+                    libc::getuid(),
+                    libc::geteuid(),
+                    libc::getgid(),
+                    libc::getegid(),
+                )
+            };
+            if ru != uid || eu != uid || rg != gid || eg != gid {
+                return Err(RtErr::Msg("privilege drop verification failed"));
+            }
+        }
+        if unsafe { libc::seteuid(0) } == 0 {
+            return Err(RtErr::Msg("privilege drop failed: root still regainable"));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = username;
+        Err(RtErr::Msg(
+            "--run-as is supported on Unix; run under a Windows Service account on Windows",
+        ))
+    }
+}
+
+/// Apply OS process hardening: disable core dumps (`RLIMIT_CORE=0`, Linux `PR_SET_DUMPABLE=0`),
+/// and when `sandbox == true` lock down privilege escalation fail-closed (`PR_SET_NO_NEW_PRIVS`
+/// on Linux, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object on Windows).
+#[inline(never)]
+pub fn apply_process_hardening(sandbox: bool) -> Result<(), String> {
+    apply_process_hardening_inner(sandbox).map_err(fmt_rt_err)
+}
+
+fn apply_process_hardening_inner(sandbox: bool) -> Result<(), RtErr> {
+    #[cfg(unix)]
+    {
+        let zero = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero) };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dump_rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+        if sandbox && dump_rc != 0 {
+            return Err(RtErr::Io("PR_SET_DUMPABLE", io::Error::last_os_error()));
+        }
+        if sandbox && unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+            return Err(RtErr::Io("PR_SET_NO_NEW_PRIVS", io::Error::last_os_error()));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if sandbox {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            };
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            unsafe {
+                let job = CreateJobObjectW(core::ptr::null(), core::ptr::null());
+                if job.is_null() {
+                    return Err(RtErr::Io("CreateJobObjectW", io::Error::last_os_error()));
+                }
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = core::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    core::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ) == 0
+                {
+                    let err = io::Error::last_os_error();
+                    CloseHandle(job);
+                    return Err(RtErr::Io("SetInformationJobObject", err));
+                }
+                if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
+                    let err = io::Error::last_os_error();
+                    CloseHandle(job);
+                    return Err(RtErr::Io("AssignProcessToJobObject", err));
+                }
+                // Intentionally keep the Job handle open for the process lifetime.
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = sandbox;
+    Ok(())
+}
+
+/// Live authorization store shared by UDP & TCP daemon loops for atomic `SIGHUP` hot-reload.
+#[derive(Clone)]
+pub struct AuthStore {
+    pub authorized_clients: Vec<[u8; 32]>,
+    pub trusted_cas: Vec<[u8; 32]>,
+    pub auth_path: Option<PathBuf>,
+    pub ca_path: Option<PathBuf>,
+    pub reloaded_epoch: u64,
+}
+
+pub type SharedAuthStore = Arc<RwLock<AuthStore>>;
+
+// `AtomicUsize` is guaranteed lock-free (async-signal-safe) on both 32-bit and 64-bit targets.
+static SIGHUP_RELOAD_EPOCH: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(unix)]
+extern "C" fn handle_sighup(_sig: libc::c_int) {
+    SIGHUP_RELOAD_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// Install a POSIX `sigaction` (`SA_RESTART`) async-signal-safe `SIGHUP` handler on Unix.
+#[inline(never)]
+pub fn install_sighup_handler() {
+    #[cfg(unix)]
+    unsafe {
+        let mut sa: libc::sigaction = core::mem::zeroed();
+        sa.sa_sigaction = handle_sighup as *const () as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        let _ = libc::sigaction(libc::SIGHUP, &sa, core::ptr::null_mut());
+    }
+}
+
+/// Current monotonic `SIGHUP` reload epoch (used when initializing an `AuthStore`).
+pub fn current_reload_epoch() -> u64 {
+    SIGHUP_RELOAD_EPOCH.load(Ordering::Acquire) as u64
+}
+
+/// Trigger a reload request programmatically (used by tests & non-Unix callers).
+pub fn request_auth_reload() {
+    SIGHUP_RELOAD_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// Reload `auth_path` and `ca_path` into `SharedAuthStore` atomically (fail-closed: keeps
+/// previous keys intact if the edited file is unreadable, malformed, or empty).
+#[inline(never)]
+pub fn reload_auth_store_now(store: &SharedAuthStore) -> Result<(usize, usize), String> {
+    let (auth_path, ca_path, cur_auth, cur_cas) = {
+        let g = store.read().map_err(|_| "auth store poisoned".to_owned())?;
+        (
+            g.auth_path.clone(),
+            g.ca_path.clone(),
+            g.authorized_clients.clone(),
+            g.trusted_cas.clone(),
+        )
+    };
+    let new_auth = match &auth_path {
+        Some(p) => {
+            let s = p.to_str().ok_or("non-UTF-8 auth path")?;
+            load_authorized_keys_any(s)?
+        }
+        None => cur_auth,
+    };
+    let new_cas = match &ca_path {
+        Some(p) => {
+            let s = p.to_str().ok_or("non-UTF-8 ca path")?;
+            load_authorized_keys_any(s)?
+        }
+        None => cur_cas,
+    };
+    if new_auth.is_empty() && new_cas.is_empty() {
+        return Err("refusing to reload empty authorization set".into());
+    }
+    let counts = (new_auth.len(), new_cas.len());
+    let mut g = store
+        .write()
+        .map_err(|_| "auth store poisoned".to_owned())?;
+    g.authorized_clients = new_auth;
+    g.trusted_cas = new_cas;
+    g.reloaded_epoch = current_reload_epoch();
+    Ok(counts)
+}
+
+/// Poll whether `SIGHUP` fired since this store last reloaded, and if so, hot-reload atomically.
+#[inline(never)]
+pub fn poll_sighup_reload(store: &SharedAuthStore) -> Option<Result<(usize, usize), String>> {
+    let target = current_reload_epoch();
+    let seen = store.read().map(|g| g.reloaded_epoch).unwrap_or(target);
+    if target == seen {
+        return None;
+    }
+    let res = reload_auth_store_now(store);
+    if res.is_err() {
+        if let Ok(mut g) = store.write() {
+            g.reloaded_epoch = target;
+        }
+    }
+    Some(res)
+}
+
+pub fn snapshot_auth(store: &SharedAuthStore) -> (Vec<[u8; 32]>, Vec<[u8; 32]>) {
+    match store.read() {
+        Ok(g) => (g.authorized_clients.clone(), g.trusted_cas.clone()),
+        Err(_) => (Vec::new(), Vec::new()),
+    }
+}
+
+// ============================================================================
+// 2. Tamper-Evident Persistent JSONL Audit Log & Strict Structural Verifier
+// ============================================================================
+
+#[inline(never)]
+fn json_escape_into(s: &str, out: &mut String) {
+    out.push('"');
+    let b = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c >= 0x20 && c != b'"' && c != b'\\' {
+            i += 1;
+            continue;
+        }
+        if i > start {
+            out.push_str(&s[start..i]);
+        }
+        match c {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push_str("\\u00");
+                out.push(HEX[(c >> 4) as usize] as char);
+                out.push(HEX[(c & 0xF) as usize] as char);
+            }
+        }
+        i += 1;
+        start = i;
+    }
+    if start < b.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
+}
+
+fn skip_json_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
+        *i += 1;
+    }
+}
+
+fn json_hex4(b: &[u8]) -> Option<u32> {
+    let mut v = 0u32;
+    for &c in b {
+        let d = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => return None,
+        };
+        v = (v << 4) | (d as u32);
+    }
+    Some(v)
+}
+
+#[inline(never)]
+fn parse_json_str_at(src: &str, pos: &mut usize) -> Result<String, RtErr> {
+    let b = src.as_bytes();
+    if b.get(*pos) != Some(&b'"') {
+        return Err(RtErr::Msg("expected JSON string"));
+    }
+    *pos += 1;
+    let mut out = String::new();
+    while *pos < b.len() {
+        let start = *pos;
+        while *pos < b.len() && b[*pos] >= 0x20 && b[*pos] != b'"' && b[*pos] != b'\\' {
+            *pos += 1;
+        }
+        if *pos > start {
+            out.push_str(&src[start..*pos]);
+        }
+        if *pos >= b.len() {
+            break;
+        }
+        match b[*pos] {
+            b'"' => {
+                *pos += 1;
+                return Ok(out);
+            }
+            b'\\' => {
+                *pos += 1;
+                if *pos >= b.len() {
+                    return Err(RtErr::Msg("truncated JSON escape"));
+                }
+                let esc = b[*pos];
+                *pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' if *pos + 4 <= b.len() => {
+                        let v = json_hex4(&b[*pos..*pos + 4]).ok_or("bad \\u hex")?;
+                        let c = char::from_u32(v).ok_or("bad unicode scalar")?;
+                        out.push(c);
+                        *pos += 4;
+                    }
+                    _ => return Err(RtErr::Msg("unsupported JSON escape")),
+                }
+            }
+            _ => return Err(RtErr::Msg("unescaped control char in JSON string")),
+        }
+    }
+    Err(RtErr::Msg("unterminated JSON string"))
+}
+
+fn parse_json_u64_at(b: &[u8], pos: &mut usize) -> Result<u64, RtErr> {
+    let start = *pos;
+    if start >= b.len() || !b[start].is_ascii_digit() {
+        return Err(RtErr::Msg("expected JSON u64"));
+    }
+    if b[start] == b'0' && b.get(start + 1).is_some_and(u8::is_ascii_digit) {
+        return Err(RtErr::Msg("leading zero in JSON integer"));
+    }
+    let mut val = 0u64;
+    while *pos < b.len() && b[*pos].is_ascii_digit() {
+        let d = (b[*pos] - b'0') as u64;
+        val = val
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(d))
+            .ok_or("u64 overflow in JSON")?;
+        *pos += 1;
+    }
+    Ok(val)
+}
+
+fn hex_decode_64(hex: &str) -> Result<[u8; 64], RtErr> {
+    if hex.len() != 128 {
+        return Err(RtErr::Msg("expected 128 hex chars for Ed25519 signature"));
+    }
+    let lo = hex_decode_32(&hex[..64]).map_err(|_| "invalid sig hex")?;
+    let hi = hex_decode_32(&hex[64..]).map_err(|_| "invalid sig hex")?;
+    let mut out = [0u8; 64];
+    out[..32].copy_from_slice(&lo);
+    out[32..].copy_from_slice(&hi);
+    Ok(out)
+}
+
+struct ParsedAuditLine {
+    seq: u64,
+    ts_us: u64,
+    cid: u64,
+    actor: String,
+    event_kind: String,
+    detail: String,
+    prev_hash: [u8; 32],
+    entry_hash: [u8; 32],
+    sig: [u8; 64],
+}
+
+/// Strictly parse a single JSONL audit object: rejects unknown keys, duplicate keys,
+/// missing keys, non-integer numbers, and trailing garbage.
+#[inline(never)]
+fn parse_audit_json_line(line: &str) -> Result<ParsedAuditLine, RtErr> {
+    let b = line.as_bytes();
+    let mut pos = 0usize;
+    skip_json_ws(b, &mut pos);
+    if b.get(pos) != Some(&b'{') {
+        return Err(RtErr::Msg("expected JSON object"));
+    }
+    pos += 1;
+    skip_json_ws(b, &mut pos);
+
+    let mut seen: u16 = 0;
+    let mut nums = [0u64; 3];
+    let mut strs = [String::new(), String::new(), String::new()];
+    let mut hashes = [[0u8; 32]; 2];
+    let mut sig = [0u8; 64];
+
+    if b.get(pos) == Some(&b'}') {
+        return Err(RtErr::Msg("empty audit JSON object"));
+    }
+    loop {
+        let key = parse_json_str_at(line, &mut pos)?;
+        skip_json_ws(b, &mut pos);
+        if b.get(pos) != Some(&b':') {
+            return Err(RtErr::Msg("expected ':' after JSON key"));
+        }
+        pos += 1;
+        skip_json_ws(b, &mut pos);
+
+        let idx: u8 = match key.as_str() {
+            "seq" => 0,
+            "ts_us" => 1,
+            "cid" => 2,
+            "actor" => 3,
+            "event" => 4,
+            "detail" => 5,
+            "prev_hash" => 6,
+            "entry_hash" => 7,
+            "sig" => 8,
+            _ => return Err(RtErr::Msg("unknown audit JSON field")),
+        };
+        let bit = 1u16 << idx;
+        if (seen & bit) != 0 {
+            return Err(RtErr::Msg("duplicate audit JSON field"));
+        }
+        seen |= bit;
+
+        if idx < 3 {
+            nums[idx as usize] = parse_json_u64_at(b, &mut pos)?;
+        } else {
+            let s = parse_json_str_at(line, &mut pos)?;
+            if idx < 6 {
+                strs[(idx - 3) as usize] = s;
+            } else if idx < 8 {
+                hashes[(idx - 6) as usize] = hex_decode_32(&s).map_err(|_| "bad audit hash")?;
+            } else {
+                sig = hex_decode_64(&s)?;
+            }
+        }
+
+        skip_json_ws(b, &mut pos);
+        match b.get(pos) {
+            Some(&b',') => {
+                pos += 1;
+                skip_json_ws(b, &mut pos);
+            }
+            Some(&b'}') => {
+                pos += 1;
+                break;
+            }
+            _ => return Err(RtErr::Msg("expected ',' or '}' in audit JSON")),
+        }
+    }
+    skip_json_ws(b, &mut pos);
+    if pos != b.len() {
+        return Err(RtErr::Msg("trailing bytes after audit JSON object"));
+    }
+    if seen != 0x1FF {
+        return Err(RtErr::Msg("missing required audit JSON field"));
+    }
+    let [actor, event_kind, detail] = strs;
+    Ok(ParsedAuditLine {
+        seq: nums[0],
+        ts_us: nums[1],
+        cid: nums[2],
+        actor,
+        event_kind,
+        detail,
+        prev_hash: hashes[0],
+        entry_hash: hashes[1],
+        sig,
+    })
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn format_audit_line_jsonl(
+    seq: u64,
+    ts_us: u64,
+    cid: u64,
+    actor: &str,
+    event_kind: &str,
+    detail: &str,
+    prev_hash: &[u8; 32],
+    entry_hash: &[u8; 32],
+    sig: &[u8; 64],
+) -> String {
+    let mut s = String::with_capacity(320 + detail.len());
+    s.push_str("{\"seq\":");
+    push_u64_str(&mut s, seq);
+    s.push_str(",\"ts_us\":");
+    push_u64_str(&mut s, ts_us);
+    s.push_str(",\"cid\":");
+    push_u64_str(&mut s, cid);
+    s.push_str(",\"actor\":");
+    json_escape_into(actor, &mut s);
+    s.push_str(",\"event\":");
+    json_escape_into(event_kind, &mut s);
+    s.push_str(",\"detail\":");
+    json_escape_into(detail, &mut s);
+    s.push_str(",\"prev_hash\":\"");
+    hex_encode_into(prev_hash, &mut s);
+    s.push_str("\",\"entry_hash\":\"");
+    hex_encode_into(entry_hash, &mut s);
+    s.push_str("\",\"sig\":\"");
+    hex_encode_into(sig, &mut s);
+    s.push_str("\"}\n");
+    s
+}
+
+#[inline(never)]
+fn verify_audit_jsonl_stream(
+    content: &str,
+    server_pub: Option<&[u8; 32]>,
+) -> Result<(u64, [u8; 32]), RtErr> {
+    let mut expected_prev = [0u8; 32];
+    let mut count = 0u64;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let e = parse_audit_json_line(line)?;
+        let expected_seq = count
+            .checked_add(1)
+            .ok_or("audit log sequence overflow")?;
+        if e.seq != expected_seq
+            || e.actor.len() > u16::MAX as usize
+            || e.event_kind.len() > u16::MAX as usize
+            || e.detail.len() > u16::MAX as usize
+            || !ct_eq_32(&e.prev_hash, &expected_prev)
+        {
+            return Err(RtErr::Msg("audit log hash chain mismatch"));
+        }
+        let h = compute_audit_hash(
+            &e.prev_hash,
+            e.seq,
+            e.ts_us,
+            e.cid,
+            &e.actor,
+            &e.event_kind,
+            &e.detail,
+        );
+        if !ct_eq_32(&h, &e.entry_hash) {
+            return Err(RtErr::Msg("audit log entry hash mismatch"));
+        }
+        if let Some(pub_k) = server_pub {
+            if !verify_ed25519(pub_k, &h, &e.sig) {
+                return Err(RtErr::Msg("audit log Ed25519 signature invalid"));
+            }
+        }
+        expected_prev = h;
+        count = expected_seq;
+    }
+    Ok((count, expected_prev))
+}
+
+struct PersistentAuditState {
+    seq: u64,
+    head_hash: [u8; 32],
+    file: File,
+    need_leading_nl: bool,
+}
+
+/// Thread-safe append-only signed JSONL audit logger that resumes existing hash chains across restarts.
+pub struct PersistentAuditLog {
+    inner: Mutex<PersistentAuditState>,
+}
+
+impl PersistentAuditLog {
+    /// Open or create a persistent JSONL audit log without truncating existing entries,
+    /// validating and resuming any existing hash chain.
+    #[inline(never)]
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_inner(path, None).map_err(fmt_rt_err)
+    }
+
+    /// Open or create a persistent JSONL audit log without truncating, verifying both
+    /// the hash chain AND every existing Ed25519 signature against `server_pub` fail-closed.
+    #[inline(never)]
+    pub fn open_verified(path: &Path, server_pub: &[u8; 32]) -> Result<Self, String> {
+        Self::open_inner(path, Some(server_pub)).map_err(fmt_rt_err)
+    }
+
+    fn open_inner(path: &Path, server_pub: Option<&[u8; 32]>) -> Result<Self, RtErr> {
+        let mut opts = OpenOptions::new();
+        opts.read(true).create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts
+            .open(path)
+            .map_err(|e| RtErr::Io("open audit log", e))?;
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| RtErr::Io("seek audit log", e))?;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if raw.len().saturating_add(n) > MAX_AUDIT_LOG_BYTES {
+                        return Err(RtErr::Msg("existing audit log exceeds 64 MiB limit"));
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(RtErr::Io("read audit log", e)),
+            }
+        }
+        let need_leading_nl = !raw.is_empty() && raw[raw.len() - 1] != b'\n';
+        let (seq, head_hash) = if raw.is_empty() {
+            (0u64, [0u8; 32])
+        } else {
+            let content =
+                core::str::from_utf8(&raw).map_err(|_| "existing audit log is not valid UTF-8")?;
+            verify_audit_jsonl_stream(content, server_pub)?
+        };
+        Ok(Self {
+            inner: Mutex::new(PersistentAuditState {
+                seq,
+                head_hash,
+                file,
+                need_leading_nl,
+            }),
+        })
+    }
+
+    #[inline(never)]
+    pub fn record(
+        &self,
+        server_id: &IdentityKey,
+        ts_us: u64,
+        cid: u64,
+        actor: &str,
+        event_kind: &str,
+        detail: &str,
+    ) {
+        if let Ok(mut st) = self.inner.lock() {
+            let Some(next_seq) = st.seq.checked_add(1) else {
+                return;
+            };
+            let a = truncate_utf8(actor, u16::MAX as usize);
+            let e = truncate_utf8(event_kind, u16::MAX as usize);
+            let d = truncate_utf8(detail, u16::MAX as usize);
+            let prev = st.head_hash;
+            let entry_hash = compute_audit_hash(&prev, next_seq, ts_us, cid, a, e, d);
+            let sig = server_id.sign(&entry_hash);
+            let line = format_audit_line_jsonl(next_seq, ts_us, cid, a, e, d, &prev, &entry_hash, &sig);
+            let write_ok = if st.need_leading_nl {
+                st.file.write_all(b"\n").is_ok() && st.file.write_all(line.as_bytes()).is_ok()
+            } else {
+                st.file.write_all(line.as_bytes()).is_ok()
+            };
+            if write_ok && st.file.flush().is_ok() {
+                st.need_leading_nl = false;
+                st.seq = next_seq;
+                st.head_hash = entry_hash;
+            }
+        }
+    }
+}
+
+/// Parse and cryptographically verify an entire hash-chained JSONL audit log file.
+#[inline(never)]
+pub fn verify_audit_jsonl(content: &str, server_pub: &[u8; 32]) -> Result<usize, String> {
+    let (count, _) =
+        verify_audit_jsonl_stream(content, Some(server_pub)).map_err(fmt_rt_err)?;
+    usize::try_from(count).map_err(|_| "audit entry count overflow".to_owned())
+}
+
+// ============================================================================
+// 3. Zero-Amplification Stateless TOFU Host-Key Probe (`PKT_V2_PUBKEY_PROBE = 0x13`)
+// ============================================================================
+
+/// Probe a Mote server over TCP to obtain its Ed25519 host public key for interactive TOFU.
+#[inline(never)]
+pub fn probe_server_pub_tcp(target_spec: &str, default_port: u16) -> Result<[u8; 32], String> {
+    probe_server_pub_tcp_inner(target_spec, default_port).map_err(fmt_rt_err)
+}
+
+fn probe_server_pub_tcp_inner(target_spec: &str, default_port: u16) -> Result<[u8; 32], RtErr> {
+    let pt = parse_target_spec(target_spec, default_port)?;
+    let addr = resolve_host_addr(&pt.host, pt.port)?;
+    let mut conn = TcpStream::connect_timeout(&addr, EXEC_HANDSHAKE_TIMEOUT)
+        .map_err(|e| RtErr::Io("tofu tcp connect", e))?;
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = conn.set_write_timeout(Some(Duration::from_secs(5)));
+    write_tcp_frame(&mut conn, &[PKT_V2_PUBKEY_PROBE, PROTO_V2])?;
+    let _ = conn.flush();
+
+    let mut tb = TcpFrameBuffer::new();
+    let mut rx = [0u8; 256];
+    for _ in 0..8 {
+        let n = conn
+            .read(&mut rx)
+            .map_err(|e| RtErr::Io("tofu tcp recv", e))?;
+        if n == 0 {
+            break;
+        }
+        for p in tb.push_and_drain(&rx[..n])? {
+            if p.len() == 34 && p[0] == PKT_V2_PUBKEY_PROBE && p[1] == PROTO_V2 {
+                let mut pub_k = [0u8; 32];
+                pub_k.copy_from_slice(&p[2..34]);
+                return Ok(pub_k);
+            }
+            return Err(RtErr::Msg("invalid TOFU probe response"));
+        }
+    }
+    Err(RtErr::Msg("server closed before TOFU probe response"))
+}
+
+/// Probe a Mote server over UDP to obtain its Ed25519 host public key for interactive TOFU.
+/// Sends a 34-byte zero-padded probe matching the 34-byte reply (1.0x, zero UDP amplification).
+#[inline(never)]
+pub fn probe_server_pub_udp(target_spec: &str, default_port: u16) -> Result<[u8; 32], String> {
+    probe_server_pub_udp_inner(target_spec, default_port).map_err(fmt_rt_err)
+}
+
+fn probe_server_pub_udp_inner(target_spec: &str, default_port: u16) -> Result<[u8; 32], RtErr> {
+    let pt = parse_target_spec(target_spec, default_port)?;
+    let addr = resolve_host_addr(&pt.host, pt.port)?;
+    let bind: SocketAddr = match addr {
+        SocketAddr::V4(_) => SocketAddr::from(([0u8; 4], 0)),
+        SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
+    };
+    let sock = UdpSocket::bind(bind).map_err(|e| RtErr::Io("tofu udp bind", e))?;
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(600)));
+    let mut req = [0u8; UDP_PUBKEY_PROBE_LEN];
+    req[0] = PKT_V2_PUBKEY_PROBE;
+    req[1] = PROTO_V2;
+    let mut rx = [0u8; 128];
+    for _ in 0..3 {
+        sock.send_to(&req, addr)
+            .map_err(|e| RtErr::Io("tofu udp send", e))?;
+        match sock.recv_from(&mut rx) {
+            Ok((34, src))
+                if src == addr && rx[0] == PKT_V2_PUBKEY_PROBE && rx[1] == PROTO_V2 =>
+            {
+                let mut pub_k = [0u8; 32];
+                pub_k.copy_from_slice(&rx[2..34]);
+                return Ok(pub_k);
+            }
+            Ok(_) => continue,
+            Err(e) if is_would_block(&e) => continue,
+            Err(e) => return Err(RtErr::Io("tofu udp recv", e)),
+        }
+    }
+    Err(RtErr::Msg("UDP TOFU probe timed out"))
+}
+
+fn read_small_confirm_line(r: &mut dyn Read) -> String {
+    let mut buf = [0u8; 32];
+    let mut len = 0usize;
+    let mut b = [0u8; 1];
+    loop {
+        match r.read(&mut b) {
+            Ok(0) => break,
+            Ok(_) => {
+                if b[0] == b'\n' {
+                    break;
+                }
+                if len < buf.len() {
+                    buf[len] = b[0];
+                    len += 1;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf[..len]).into_owned()
+}
+
+/// Interactive TOFU confirmation prompt displaying the OpenSSH `SHA256:` fingerprint and
+/// persisting the newly trusted host key to `known_hosts` on explicit user confirmation.
+/// Never bypasses an existing `known_hosts` key mismatch or `@revoked` entry.
+#[inline(never)]
+pub fn tofu_confirm_and_save(
+    kh_path: &Path,
+    host: &str,
+    port: u16,
+    pub_key: &[u8; 32],
+    auto_accept: bool,
+) -> Result<(), String> {
+    let existing = kh_path
+        .to_str()
+        .and_then(|s| read_text_bounded(s, MAX_AUTH_FILE_BYTES, "read known_hosts").ok())
+        .unwrap_or_default();
+    match verify_known_hosts(&existing, host, port, pub_key) {
+        Ok(()) => return Ok(()),
+        Err(OpenSshError::UnknownHostKey) => {}
+        Err(e) => return Err(e.to_string()),
+    }
+
+    let fp = format_openssh_fingerprint_sha256(pub_key);
+    if !auto_accept {
+        eprint!(
+            "The authenticity of host '{host}' (port {port}) can't be established.\n\
+             ED25519 key fingerprint is {fp}.\n\
+             Are you sure you want to continue connecting (yes/no)? "
+        );
+        let _ = io::stderr().flush();
+        let ans = {
+            #[cfg(unix)]
+            {
+                if let Ok(mut tty) = File::open("/dev/tty") {
+                    read_small_confirm_line(&mut tty)
+                } else {
+                    let mut stdin = io::stdin().lock();
+                    read_small_confirm_line(&mut stdin)
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let mut stdin = io::stdin().lock();
+                read_small_confirm_line(&mut stdin)
+            }
+        };
+        let t = ans.trim().to_ascii_lowercase();
+        if t != "yes" && t != "y" {
+            return Err("host key verification rejected by user".into());
+        }
+    }
+    append_known_host_ed25519(kh_path, host, port, pub_key)?;
+    eprintln!("Warning: Permanently added '{host}' (ED25519) to known_hosts.");
+    Ok(())
+}
+
+// ============================================================================
+// 4. Safe Recursive Directory Archive (`MOTEDIR1`) for `mote cp -r`
+// ============================================================================
+
+pub const ARCHIVE_MAGIC: &[u8; 8] = b"MOTEDIR1";
+pub const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+const MAX_ARCHIVE_DEPTH: usize = 64;
+const ARCHIVE_KIND_END: u8 = 0;
+const ARCHIVE_KIND_DIR: u8 = 1;
+const ARCHIVE_KIND_FILE: u8 = 2;
+
+/// Strict fail-closed relative path validator for `MOTEDIR1` archives.
+/// Rejects absolute paths, drive letters, backslashes, NUL bytes, empty segments, `.`, `..`,
+/// and nesting deeper than 64 components.
+#[inline(never)]
+pub fn validate_archive_rel_path(rel: &str) -> Result<(), String> {
+    validate_archive_rel_path_rt(rel).map_err(fmt_rt_err)
+}
+
+fn validate_archive_rel_path_rt(rel: &str) -> Result<(), RtErr> {
+    if rel.is_empty() || rel.len() > 512 {
+        return Err(RtErr::Msg("invalid archive relative path length"));
+    }
+    if rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.bytes().any(|b| b == 0 || b == b'\\')
+    {
+        return Err(RtErr::Msg("unsafe archive path characters"));
+    }
+    let bytes = rel.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' {
+        return Err(RtErr::Msg("drive-letter archive path rejected"));
+    }
+    let mut depth = 0usize;
+    for comp in rel.split('/') {
+        depth += 1;
+        if depth > MAX_ARCHIVE_DEPTH {
+            return Err(RtErr::Msg("directory nesting exceeds 64 levels"));
+        }
+        if comp.is_empty()
+            || comp == "."
+            || comp == ".."
+            || (comp.len() >= 2
+                && comp.as_bytes()[0].is_ascii_alphabetic()
+                && comp.as_bytes()[1] == b':')
+        {
+            return Err(RtErr::Msg("path traversal component rejected"));
+        }
+    }
+    Ok(())
+}
+
+/// Compact shellsort on UTF-8 entry names (avoids `core::slice::sort` & `Path::cmp` bloat).
+fn sort_strings(v: &mut [String]) {
+    let mut gap = v.len() / 2;
+    while gap > 0 {
+        for i in gap..v.len() {
+            let mut j = i;
+            while j >= gap && v[j - gap].as_bytes() > v[j].as_bytes() {
+                v.swap(j - gap, j);
+                j -= gap;
+            }
+        }
+        gap /= 2;
+    }
+}
+
+fn sort_archive_entries(v: &mut [(&str, u8)]) {
+    let mut gap = v.len() / 2;
+    while gap > 0 {
+        for i in gap..v.len() {
+            let x = v[i];
+            let mut j = i;
+            while j >= gap && v[j - gap].0.as_bytes() > x.0.as_bytes() {
+                v[j] = v[j - gap];
+                j -= gap;
+            }
+            v[j] = x;
+        }
+        gap /= 2;
+    }
+}
+
+#[inline(never)]
+fn read_file_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, RtErr> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path).map_err(|e| RtErr::Io("open file", e))?;
+    let fmeta = f.metadata().map_err(|e| RtErr::Io("fstat file", e))?;
+    if !fmeta.is_file() {
+        return Err(RtErr::Msg("refusing to archive non-regular file"));
+    }
+    if fmeta.len() > max_bytes as u64 {
+        return Err(RtErr::Msg("archive exceeds 256 MiB limit"));
+    }
+    let mut data = Vec::with_capacity((fmeta.len() as usize).min(65_536));
+    let mut chunk = [0u8; 16_384];
+    loop {
+        match f.read(&mut chunk) {
+            Ok(0) => return Ok(data),
+            Ok(n) => {
+                if data.len().saturating_add(n) > max_bytes {
+                    return Err(RtErr::Msg("archive exceeds 256 MiB limit"));
+                }
+                data.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(RtErr::Io("read file", e)),
+        }
+    }
+}
+
+fn push_archive_entry_hdr(out: &mut Vec<u8>, kind: u8, rel: &[u8], mode: u32) {
+    out.push(kind);
+    out.extend_from_slice(&(rel.len() as u16).to_le_bytes());
+    out.extend_from_slice(rel);
+    out.extend_from_slice(&mode.to_le_bytes());
+}
+
+#[inline(never)]
+fn pack_dir_walk(
+    dir_path: &Path,
+    rel_buf: &mut String,
+    depth: usize,
+    out: &mut Vec<u8>,
+    entries: &mut usize,
+) -> Result<(), RtErr> {
+    if depth >= MAX_ARCHIVE_DEPTH {
+        return Err(RtErr::Msg("directory nesting exceeds 64 levels"));
+    }
+    let dmeta = fs::symlink_metadata(dir_path).map_err(|e| RtErr::Io("lstat dir", e))?;
+    if dmeta.file_type().is_symlink() || !dmeta.is_dir() {
+        return Err(RtErr::Msg("refusing to archive symlink"));
+    }
+    let mut names: Vec<String> = Vec::new();
+    for ent in fs::read_dir(dir_path).map_err(|e| RtErr::Io("read_dir", e))? {
+        let ent = ent.map_err(|e| RtErr::Io("read_dir entry", e))?;
+        let fname = ent
+            .file_name()
+            .into_string()
+            .map_err(|_| "non-UTF-8 file name in directory")?;
+        names.push(fname);
+    }
+    sort_strings(&mut names);
+
+    let prev_len = rel_buf.len();
+    for name in names {
+        if *entries >= MAX_ARCHIVE_ENTRIES {
+            return Err(RtErr::Msg("directory exceeds 10,000 archive entries"));
+        }
+        let child = dir_path.join(&name);
+        let meta = fs::symlink_metadata(&child).map_err(|e| RtErr::Io("lstat", e))?;
+        if meta.file_type().is_symlink() {
+            return Err(RtErr::Msg("refusing to archive symlink"));
+        }
+        rel_buf.truncate(prev_len);
+        if prev_len > 0 {
+            rel_buf.push('/');
+        }
+        rel_buf.push_str(&name);
+        validate_archive_rel_path_rt(rel_buf)?;
+
+        #[cfg(unix)]
+        let mode: u32 = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o777
+        };
+        #[cfg(not(unix))]
+        let mode: u32 = if meta.is_dir() { 0o755 } else { 0o644 };
+
+        let rb = rel_buf.as_bytes();
+        if meta.is_dir() {
+            *entries += 1;
+            let need = 1 + 2 + rb.len() + 4;
+            if (out.len() as u64).saturating_add(need as u64) >= MAX_CP_FILE_BYTES {
+                return Err(RtErr::Msg("archive exceeds 256 MiB limit"));
+            }
+            push_archive_entry_hdr(out, ARCHIVE_KIND_DIR, rb, mode);
+            pack_dir_walk(&child, rel_buf, depth + 1, out, entries)?;
+        } else if meta.is_file() {
+            *entries += 1;
+            let hdr_need = 1 + 2 + rb.len() + 4 + 8 + 1;
+            let rem = MAX_CP_FILE_BYTES
+                .checked_sub(out.len() as u64)
+                .and_then(|r| r.checked_sub(hdr_need as u64))
+                .ok_or("archive exceeds 256 MiB limit")?;
+            let max_file = usize::try_from(rem).unwrap_or(usize::MAX);
+            if meta.len() > rem {
+                return Err(RtErr::Msg("archive exceeds 256 MiB limit"));
+            }
+            let data = read_file_nofollow_bounded(&child, max_file)?;
+            push_archive_entry_hdr(out, ARCHIVE_KIND_FILE, rb, mode);
+            out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            out.extend_from_slice(&data);
+        } else {
+            return Err(RtErr::Msg("refusing to archive special file"));
+        }
+    }
+    rel_buf.truncate(prev_len);
+    Ok(())
+}
+
+/// Pack a local directory tree into a deterministic, traversal-safe `MOTEDIR1` archive.
+#[inline(never)]
+pub fn pack_dir_archive(src_dir: &Path) -> Result<Vec<u8>, String> {
+    pack_dir_archive_inner(src_dir).map_err(fmt_rt_err)
+}
+
+fn pack_dir_archive_inner(src_dir: &Path) -> Result<Vec<u8>, RtErr> {
+    let meta = fs::symlink_metadata(src_dir).map_err(|e| RtErr::Io("stat src_dir", e))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(RtErr::Msg(
+            "cp -r source must be a real directory (not a symlink)",
+        ));
+    }
+    let mut out = Vec::with_capacity(4096);
+    out.extend_from_slice(ARCHIVE_MAGIC);
+    let mut entries = 0usize;
+    let mut rel_buf = String::with_capacity(128);
+    pack_dir_walk(src_dir, &mut rel_buf, 0, &mut out, &mut entries)?;
+    out.push(ARCHIVE_KIND_END);
+    Ok(out)
+}
+
+/// Ensure each directory component along `rel` under `base` exists as a real (non-symlink) directory.
+#[inline(never)]
+fn ensure_safe_dir_components(base: &Path, rel: &str) -> Result<PathBuf, RtErr> {
+    let mut cur = base.to_path_buf();
+    if rel.is_empty() {
+        return Ok(cur);
+    }
+    for comp in rel.split('/') {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) => {
+                if m.file_type().is_symlink() {
+                    return Err(RtErr::Msg("refusing to unpack through symlink"));
+                }
+                if !m.is_dir() {
+                    return Err(RtErr::Msg("archive path conflicts with existing file"));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur).map_err(|e| RtErr::Io("mkdir", e))?;
+            }
+            Err(e) => return Err(RtErr::Io("lstat", e)),
+        }
+    }
+    Ok(cur)
+}
+
+#[cfg(unix)]
+fn set_dir_mode_nofollow(path: &Path, mode: u32) {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if let Ok(d) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+    {
+        let _ = d.set_permissions(fs::Permissions::from_mode(mode));
+    }
+}
+
+/// Validate destination directory path before receiving or unpacking a `MOTEDIR1` archive.
+pub(crate) fn check_unpack_dst_dir(dst_dir: &Path) -> Result<(), RtErr> {
+    if let Ok(m) = fs::symlink_metadata(dst_dir) {
+        if m.file_type().is_symlink() || !m.is_dir() {
+            return Err(RtErr::Msg(
+                "cp -r destination must be a directory (not a symlink or file)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Unpack a `MOTEDIR1` archive safely into `dst_dir`, rejecting traversal, symlinks,
+/// conflicting/duplicate entries, and overflows fail-closed BEFORE touching disk.
+#[inline(never)]
+pub fn unpack_dir_archive(bytes: &[u8], dst_dir: &Path) -> Result<usize, String> {
+    unpack_dir_archive_inner(bytes, dst_dir).map_err(fmt_rt_err)
+}
+
+fn unpack_dir_archive_inner(bytes: &[u8], dst_dir: &Path) -> Result<usize, RtErr> {
+    if bytes.len() < 9 || &bytes[..8] != ARCHIVE_MAGIC {
+        return Err(RtErr::Msg("invalid MOTEDIR1 archive header"));
+    }
+    if bytes.len() as u64 > MAX_CP_FILE_BYTES {
+        return Err(RtErr::Msg("archive exceeds 256 MiB limit"));
+    }
+
+    // Pass 1: validate entire archive structure, bounds, depth & conflicts BEFORE touching disk.
+    let mut pos = 8usize;
+    let mut seen: Vec<(&str, u8)> = Vec::new();
+    let mut saw_end = false;
+    while pos < bytes.len() {
+        let kind = bytes[pos];
+        pos += 1;
+        if kind == ARCHIVE_KIND_END {
+            if pos != bytes.len() {
+                return Err(RtErr::Msg("trailing bytes after MOTEDIR1 terminator"));
+            }
+            saw_end = true;
+            break;
+        }
+        if seen.len() >= MAX_ARCHIVE_ENTRIES {
+            return Err(RtErr::Msg("archive exceeds 10,000 entries"));
+        }
+        if pos + 2 > bytes.len() {
+            return Err(RtErr::Msg("truncated archive path length"));
+        }
+        let plen = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2;
+        if pos.checked_add(plen).and_then(|p| p.checked_add(4)).is_none_or(|e| e > bytes.len()) {
+            return Err(RtErr::Msg("truncated archive entry header"));
+        }
+        let rel = core::str::from_utf8(&bytes[pos..pos + plen])
+            .map_err(|_| "non-UTF-8 archive path")?;
+        validate_archive_rel_path_rt(rel)?;
+        pos += plen + 4; // skip mode
+        match kind {
+            ARCHIVE_KIND_DIR => {}
+            ARCHIVE_KIND_FILE => {
+                if pos + 8 > bytes.len() {
+                    return Err(RtErr::Msg("truncated archive file length"));
+                }
+                let dlen_u64 = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+                pos += 8;
+                if dlen_u64 > MAX_CP_FILE_BYTES {
+                    return Err(RtErr::Msg("archive file exceeds 256 MiB limit"));
+                }
+                let dlen = usize::try_from(dlen_u64)
+                    .map_err(|_| "archive file length exceeds addressable memory")?;
+                if pos.checked_add(dlen).is_none_or(|e| e > bytes.len()) {
+                    return Err(RtErr::Msg("truncated archive file payload"));
+                }
+                pos += dlen;
+            }
+            _ => return Err(RtErr::Msg("unknown MOTEDIR1 entry kind")),
+        }
+        seen.push((rel, kind));
+    }
+    if !saw_end {
+        return Err(RtErr::Msg("missing MOTEDIR1 terminator"));
+    }
+
+    // Reject duplicate paths and file-as-ancestor-directory conflicts.
+    sort_archive_entries(&mut seen);
+    for w in seen.windows(2) {
+        if w[0].0 == w[1].0 {
+            return Err(RtErr::Msg("duplicate or conflicting archive entry path"));
+        }
+    }
+    for &(rel, _) in &seen {
+        for (slash_idx, ch) in rel.bytes().enumerate() {
+            if ch == b'/' {
+                let prefix = &rel[..slash_idx];
+                if let Ok(idx) = seen.binary_search_by_key(&prefix, |&(p, _)| p) {
+                    if seen[idx].1 == ARCHIVE_KIND_FILE {
+                        return Err(RtErr::Msg("conflicting file and directory path in archive"));
+                    }
+                }
+            }
+        }
+    }
+
+    // Now safe to inspect/create destination root directory.
+    check_unpack_dst_dir(dst_dir)?;
+    if !dst_dir.exists() {
+        fs::create_dir_all(dst_dir).map_err(|e| RtErr::Io("create_dir_all", e))?;
+    }
+
+    // Pass 2: extract validated entries safely without following symlinks.
+    let mut pos = 8usize;
+    let mut extracted = 0usize;
+    while pos < bytes.len() {
+        let kind = bytes[pos];
+        pos += 1;
+        if kind == ARCHIVE_KIND_END {
+            break;
+        }
+        let plen = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2;
+        let rel = core::str::from_utf8(&bytes[pos..pos + plen]).unwrap();
+        pos += plen;
+        let mode = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) & 0o777;
+        pos += 4;
+
+        match kind {
+            ARCHIVE_KIND_DIR => {
+                let target = ensure_safe_dir_components(dst_dir, rel)?;
+                #[cfg(unix)]
+                set_dir_mode_nofollow(&target, mode | 0o700);
+                #[cfg(not(unix))]
+                let _ = (target, mode);
+                extracted += 1;
+            }
+            ARCHIVE_KIND_FILE => {
+                let dlen = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
+                pos += 8;
+                let payload = &bytes[pos..pos + dlen];
+                pos += dlen;
+                let (parent_rel, fname) = match rel.rsplit_once('/') {
+                    Some((p, n)) => (p, n),
+                    None => ("", rel),
+                };
+                let parent_dir = ensure_safe_dir_components(dst_dir, parent_rel)?;
+                let target = parent_dir.join(fname);
+                if let Ok(m) = fs::symlink_metadata(&target) {
+                    if m.file_type().is_symlink() {
+                        return Err(RtErr::Msg("refusing to unpack through symlink"));
+                    }
+                    if m.is_dir() {
+                        return Err(RtErr::Msg("archive file conflicts with existing directory"));
+                    }
+                }
+                let mut opts = OpenOptions::new();
+                opts.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
+                }
+                let mut f = opts.open(&target).map_err(|e| RtErr::Io("open file", e))?;
+                if !f
+                    .metadata()
+                    .map_err(|e| RtErr::Io("fstat file", e))?
+                    .is_file()
+                {
+                    return Err(RtErr::Msg("refusing to write non-regular file"));
+                }
+                f.write_all(payload)
+                    .map_err(|e| RtErr::Io("write file", e))?;
+                f.flush().map_err(|e| RtErr::Io("flush file", e))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = f.set_permissions(fs::Permissions::from_mode(mode));
+                }
+                extracted += 1;
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(extracted)
+}
+
+// ============================================================================
+// 5. SOCKS5 Dynamic Proxy (`-D`), Unix Socket Forwarding, and `ProxyJump` (`-J`)
+// ============================================================================
+
+fn write_socks5_reply(conn: &mut TcpStream, rep: u8) -> io::Result<()> {
+    conn.write_all(&[0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+}
+
+#[inline(never)]
+fn socks5_handshake_target(conn: &mut TcpStream) -> Result<(String, u16), RtErr> {
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = conn.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let mut hdr = [0u8; 2];
+    conn.read_exact(&mut hdr)
+        .map_err(|e| RtErr::Io("socks5 greeting", e))?;
+    if hdr[0] != 0x05 || hdr[1] == 0 {
+        return Err(RtErr::Msg("invalid SOCKS5 greeting"));
+    }
+    let mut methods = vec![0u8; hdr[1] as usize];
+    conn.read_exact(&mut methods)
+        .map_err(|e| RtErr::Io("socks5 methods", e))?;
+    if !methods.contains(&0x00) {
+        let _ = conn.write_all(&[0x05, 0xFF]);
+        return Err(RtErr::Msg("SOCKS5 client requires unsupported auth"));
+    }
+    conn.write_all(&[0x05, 0x00])
+        .map_err(|e| RtErr::Io("socks5 auth reply", e))?;
+
+    let mut req = [0u8; 4];
+    conn.read_exact(&mut req)
+        .map_err(|e| RtErr::Io("socks5 request", e))?;
+    if req[0] != 0x05 || req[2] != 0x00 {
+        return Err(RtErr::Msg("malformed SOCKS5 request"));
+    }
+    if req[1] != 0x01 {
+        let _ = write_socks5_reply(conn, 0x07);
+        return Err(RtErr::Msg("SOCKS5 only supports CONNECT"));
+    }
+    let host = match req[3] {
+        0x01 => {
+            let mut ip = [0u8; 4];
+            conn.read_exact(&mut ip)
+                .map_err(|e| RtErr::Io("socks5 ipv4", e))?;
+            let mut s = String::with_capacity(15);
+            for (i, &oct) in ip.iter().enumerate() {
+                if i > 0 {
+                    s.push('.');
+                }
+                push_u64_str(&mut s, oct as u64);
+            }
+            s
+        }
+        0x03 => {
+            let mut len_b = [0u8; 1];
+            conn.read_exact(&mut len_b)
+                .map_err(|e| RtErr::Io("socks5 domain len", e))?;
+            if len_b[0] == 0 {
+                let _ = write_socks5_reply(conn, 0x04);
+                return Err(RtErr::Msg("empty SOCKS5 domain"));
+            }
+            let mut dom = vec![0u8; len_b[0] as usize];
+            conn.read_exact(&mut dom)
+                .map_err(|e| RtErr::Io("socks5 domain", e))?;
+            let s = String::from_utf8(dom).map_err(|_| "invalid UTF-8 SOCKS5 domain")?;
+            if let Err(e) = validate_fwd_host(&s) {
+                let _ = write_socks5_reply(conn, 0x04);
+                return Err(e);
+            }
+            s
+        }
+        0x04 => {
+            let mut ip = [0u8; 16];
+            conn.read_exact(&mut ip)
+                .map_err(|e| RtErr::Io("socks5 ipv6", e))?;
+            IpAddr::V6(Ipv6Addr::from(ip)).to_string()
+        }
+        _ => {
+            let _ = write_socks5_reply(conn, 0x08);
+            return Err(RtErr::Msg("unsupported SOCKS5 ATYP"));
+        }
+    };
+    let mut pb = [0u8; 2];
+    conn.read_exact(&mut pb)
+        .map_err(|e| RtErr::Io("socks5 port", e))?;
+    let port = u16::from_be_bytes(pb);
+    if port == 0 {
+        let _ = write_socks5_reply(conn, 0x04);
+        return Err(RtErr::Msg("SOCKS5 target port 0 rejected"));
+    }
+    Ok((host, port))
+}
+
+/// Run an RFC 1928 SOCKS5 dynamic proxy (`-D [bind_ip:]port`) tunneling CONNECT streams over PQ Mote.
+#[inline(never)]
+pub fn run_socks5_proxy(
+    local_bind: SocketAddr,
+    target_spec: &str,
+    key_or_agent: &str,
+    expected_server_pub: [u8; 32],
+    cert_bytes: &[u8],
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    run_socks5_proxy_inner(
+        local_bind,
+        target_spec,
+        key_or_agent,
+        expected_server_pub,
+        cert_bytes,
+        stop,
+    )
+    .map_err(fmt_rt_err)
+}
+
+fn run_socks5_proxy_inner(
+    local_bind: SocketAddr,
+    target_spec: &str,
+    key_or_agent: &str,
+    expected_server_pub: [u8; 32],
+    cert_bytes: &[u8],
+    stop: Arc<AtomicBool>,
+) -> Result<(), RtErr> {
+    let listener = TcpListener::bind(local_bind).map_err(|e| RtErr::Io("socks5 bind", e))?;
+    let _ = listener.set_nonblocking(true);
+    let actual = listener
+        .local_addr()
+        .map_err(|e| RtErr::Io("socks5 local_addr", e))?;
+    eprintln!("mote-socks5: -D {actual}");
+    let active = Arc::new(AtomicUsize::new(0));
+
+    while !stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((mut local_conn, _)) => {
+                let _ = local_conn.set_nonblocking(false);
+                let Some(slot) = ActiveSlotGuard::try_acquire(&active, MAX_FWD_CONNS) else {
+                    drop(local_conn);
+                    continue;
+                };
+                let ts = target_spec.to_owned();
+                let ka = key_or_agent.to_owned();
+                let cb = cert_bytes.to_vec();
+                let st = stop.clone();
+                std::thread::spawn(move || {
+                    let _slot = slot;
+                    let Ok((host, port)) = socks5_handshake_target(&mut local_conn) else {
+                        return;
+                    };
+                    let Ok((mut ch, _)) = connect_pq_tcp_with_cert(
+                        &ts,
+                        4443,
+                        &ka,
+                        expected_server_pub,
+                        CAP_PORT_FWD,
+                        "socks5",
+                        &cb,
+                    ) else {
+                        let _ = write_socks5_reply(&mut local_conn, 0x05);
+                        return;
+                    };
+                    if ch
+                        .send_frame(&Mote2Frame::ChanOpen {
+                            chan_id: 1,
+                            kind: CHAN_KIND_TCP_FWD,
+                            target_host: host,
+                            target_port: port,
+                        })
+                        .is_err()
+                    {
+                        let _ = write_socks5_reply(&mut local_conn, 0x01);
+                        return;
+                    }
+                    if write_socks5_reply(&mut local_conn, 0x00).is_err() {
+                        return;
+                    }
+                    let _ = relay_encrypted_peer(ch, RelayPeer::Tcp(local_conn), 1, st);
+                });
+            }
+            Err(e) if is_would_block(&e) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(RtErr::Io("socks5 accept", e)),
+        }
+    }
+    Ok(())
+}
+
+/// Open an ephemeral loopback `ProxyJump` (`-J`) tunnel through a jump daemon to `(dst_host, dst_port)`.
+/// The outer client then runs an end-to-end PQ handshake directly with the final destination;
+/// the jump host only forwards opaque encrypted bytes.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn open_proxy_jump_tunnel(
+    jump_target_spec: &str,
+    jump_key_or_agent: &str,
+    jump_server_pub: [u8; 32],
+    jump_cert: &[u8],
+    dst_host: &str,
+    dst_port: u16,
+) -> Result<(SocketAddr, Arc<AtomicBool>, JoinHandle<()>), String> {
+    open_proxy_jump_inner(
+        jump_target_spec,
+        jump_key_or_agent,
+        jump_server_pub,
+        jump_cert,
+        dst_host,
+        dst_port,
+    )
+    .map_err(fmt_rt_err)
+}
+
+fn open_proxy_jump_inner(
+    jump_target_spec: &str,
+    jump_key_or_agent: &str,
+    jump_server_pub: [u8; 32],
+    jump_cert: &[u8],
+    dst_host: &str,
+    dst_port: u16,
+) -> Result<(SocketAddr, Arc<AtomicBool>, JoinHandle<()>), RtErr> {
+    if dst_port == 0 {
+        return Err(RtErr::Msg("invalid ProxyJump destination port 0"));
+    }
+    validate_fwd_host(dst_host)?;
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .map_err(|e| RtErr::Io("proxyjump bind", e))?;
+    let _ = listener.set_nonblocking(true);
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| RtErr::Io("proxyjump local_addr", e))?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let jt = jump_target_spec.to_owned();
+    let jk = jump_key_or_agent.to_owned();
+    let jc = jump_cert.to_vec();
+    let dh = dst_host.to_owned();
+
+    let handle = std::thread::spawn(move || {
+        let _ = run_tcp_fwd_accept_loop(
+            listener,
+            &jt,
+            &jk,
+            jump_server_pub,
+            &jc,
+            "jump",
+            &dh,
+            dst_port,
+            stop_bg,
+            5,
+        );
+    });
+
+    Ok((local_addr, stop, handle))
+}
+
+// ============================================================================
+// 6. Unix Domain Socket Forwarding (`CHAN_KIND_UNIX_FWD = 4`)
+// ============================================================================
+
+pub(crate) fn validate_unix_sock_path(path: &str) -> Result<(), RtErr> {
+    if path.is_empty() || path.len() > 104 || path.bytes().any(|b| b == 0) {
+        return Err(RtErr::Msg("invalid Unix socket path"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[inline(never)]
+fn bind_unix_socket_0600(local_sock_path: &str) -> Result<std::os::unix::net::UnixListener, RtErr> {
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    if let Ok(m) = fs::symlink_metadata(local_sock_path) {
+        if m.file_type().is_socket() {
+            match UnixStream::connect(local_sock_path) {
+                Ok(_) => {
+                    return Err(RtErr::Msg(
+                        "refusing to replace active listening Unix socket",
+                    ));
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    fs::remove_file(local_sock_path)
+                        .map_err(|e| RtErr::Io("remove stale unix socket", e))?;
+                }
+                Err(e) => return Err(RtErr::Io("probe existing unix socket", e)),
+            }
+        } else {
+            return Err(RtErr::Msg("refusing to overwrite non-socket file"));
+        }
+    }
+
+    // Bind inside a private 0700 staging directory, chmod 0600, then rename atomically so
+    // no other local user can connect during a bind-to-chmod race window.
+    let sock_p = Path::new(local_sock_path);
+    let parent = sock_p
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let suffix = crate::crypto::random_bytes::<6>()?;
+    let mut stage_name = String::with_capacity(20);
+    stage_name.push_str(".mote-u-");
+    hex_encode_into(&suffix, &mut stage_name);
+    let stage_dir = parent.join(&stage_name);
+    let stage_sock = stage_dir.join("s");
+
+    let use_stage = stage_sock
+        .to_str()
+        .is_some_and(|s| s.len() <= 100);
+    if use_stage {
+        let mut db = fs::DirBuilder::new();
+        db.mode(0o700);
+        if db.create(&stage_dir).is_ok() {
+            let bound = UnixListener::bind(&stage_sock);
+            if let Ok(listener) = bound {
+                if fs::set_permissions(&stage_sock, fs::Permissions::from_mode(0o600)).is_ok()
+                    && fs::rename(&stage_sock, sock_p).is_ok()
+                {
+                    let _ = fs::remove_dir(&stage_dir);
+                    return Ok(listener);
+                }
+                let _ = fs::remove_file(&stage_sock);
+            }
+            let _ = fs::remove_dir(&stage_dir);
+        }
+    }
+
+    let listener = UnixListener::bind(local_sock_path).map_err(|e| RtErr::Io("bind unix", e))?;
+    if let Err(e) = fs::set_permissions(local_sock_path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(local_sock_path);
+        return Err(RtErr::Io("chmod unix socket 0600", e));
+    }
+    Ok(listener)
+}
+
+/// Forward a local Unix domain socket to a remote Unix domain socket (`-L /local.sock:/remote.sock`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_unix_socket_forward(
+    local_sock_path: &str,
+    remote_sock_path: &str,
+    target_spec: &str,
+    key_or_agent: &str,
+    expected_server_pub: [u8; 32],
+    cert_bytes: &[u8],
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    run_unix_socket_forward_inner(
+        local_sock_path,
+        remote_sock_path,
+        target_spec,
+        key_or_agent,
+        expected_server_pub,
+        cert_bytes,
+        stop,
+    )
+    .map_err(fmt_rt_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_unix_socket_forward_inner(
+    local_sock_path: &str,
+    remote_sock_path: &str,
+    target_spec: &str,
+    key_or_agent: &str,
+    expected_server_pub: [u8; 32],
+    cert_bytes: &[u8],
+    stop: Arc<AtomicBool>,
+) -> Result<(), RtErr> {
+    #[cfg(unix)]
+    {
+        validate_unix_sock_path(local_sock_path)?;
+        validate_unix_sock_path(remote_sock_path)?;
+        let listener = bind_unix_socket_0600(local_sock_path)?;
+        let _ = listener.set_nonblocking(true);
+        eprintln!("mote-forward: -L {local_sock_path} -> {remote_sock_path}");
+        let active = Arc::new(AtomicUsize::new(0));
+
+        while !stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((local_conn, _)) => {
+                    let _ = local_conn.set_nonblocking(false);
+                    let Some(slot) = ActiveSlotGuard::try_acquire(&active, MAX_FWD_CONNS) else {
+                        drop(local_conn);
+                        continue;
+                    };
+                    spawn_fwd_channel(
+                        slot,
+                        target_spec.to_owned(),
+                        key_or_agent.to_owned(),
+                        expected_server_pub,
+                        cert_bytes.to_vec(),
+                        "unixfwd",
+                        CHAN_KIND_UNIX_FWD,
+                        remote_sock_path.to_owned(),
+                        0,
+                        RelayPeer::Unix(local_conn),
+                        stop.clone(),
+                    );
+                }
+                Err(e) if is_would_block(&e) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(local_sock_path);
+                    return Err(RtErr::Io("unix accept", e));
+                }
+            }
+        }
+        let _ = fs::remove_file(local_sock_path);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            local_sock_path,
+            remote_sock_path,
+            target_spec,
+            key_or_agent,
+            expected_server_pub,
+            cert_bytes,
+            stop,
+        );
+        Err(RtErr::Msg("Unix domain socket forwarding requires Unix"))
+    }
+}
+
+// ============================================================================
+// 7. Opt-In `--raw` Encrypted Passthrough PTY (`CHAN_KIND_RAW_PTY = 5`)
+// ============================================================================
+
+pub fn parse_raw_pty_size(spec: &str) -> (u16, u16) {
+    if let Some((r, c)) = spec.split_once('x') {
+        if let (Ok(rows), Ok(cols)) = (r.parse::<u16>(), c.parse::<u16>()) {
+            if rows >= 1 && cols >= 1 {
+                return (rows.min(1000), cols.min(1000));
+            }
+        }
+    }
+    (24, 80)
+}
+
+fn flush_raw_pty_input(proc: &mut PtyProcess, pending_in: &mut Vec<u8>, in_off: &mut usize) -> bool {
+    let mut progressed = false;
+    while *in_off < pending_in.len() {
+        match proc.write_nonblocking(&pending_in[*in_off..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                progressed = true;
+                *in_off += n;
+            }
+            Err(_) => break,
+        }
+    }
+    if *in_off >= pending_in.len() {
+        pending_in.clear();
+        *in_off = 0;
+    } else if *in_off >= 4096 {
+        pending_in.drain(..*in_off);
+        *in_off = 0;
+    }
+    progressed
+}
+
+fn send_raw_pty_chunk(ch: &mut TcpV2Channel, chan_id: u64, data: &[u8]) -> bool {
+    let _ = ch.conn.set_nonblocking(false);
+    let ok = ch
+        .send_frame(&Mote2Frame::ChanData {
+            chan_id,
+            offset: 0,
+            eof: false,
+            data: data.to_vec(),
+        })
+        .is_ok();
+    let _ = ch.conn.set_nonblocking(true);
+    ok
+}
+
+/// Daemon side of `--raw` encrypted passthrough PTY: streams raw PTY bytes over 16 KiB
+/// encrypted TCP records without VT stripping (supports Kitty/Sixel/OSC 52/OSC 8/mouse).
+#[inline(never)]
+pub(crate) fn serve_raw_pty_channel(
+    mut ch: TcpV2Channel,
+    chan_id: u64,
+    size_spec: &str,
+    shell: &str,
+    stop: Arc<AtomicBool>,
+) -> Result<(), RtErr> {
+    let (rows, cols) = parse_raw_pty_size(size_spec);
+    let mut proc = PtyProcess::spawn(shell, &[], rows, cols)
+        .map_err(|e| RtErr::Io("spawn raw pty", e))?;
+    let _ = ch.conn.set_nonblocking(true);
+    let mut pty_buf = [0u8; MAX_TCP_EXT_DATA];
+    let mut pending_in: Vec<u8> = Vec::new();
+    let mut in_off = 0usize;
+    let mut exit_code: u32 = 0;
+    let mut eof_seen_at: Option<Instant> = None;
+
+    while !stop.load(Ordering::Relaxed) {
+        let mut did_work = flush_raw_pty_input(&mut proc, &mut pending_in, &mut in_off);
+        let queued = pending_in.len() - in_off;
+
+        if queued < MAX_RAW_PTY_PENDING_IN {
+            if ch.pending.is_empty() {
+                match ch.poll_read_nonblocking() {
+                    Ok(None) | Err(_) => break,
+                    Ok(Some(0)) => {}
+                    Ok(Some(_)) => did_work = true,
+                }
+            }
+            let mut client_closed = false;
+            while let Some(p) = ch.pending.pop_front() {
+                did_work = true;
+                match ch.open_pkt(&p)? {
+                    Mote2Frame::ChanData {
+                        chan_id: cid,
+                        offset,
+                        eof,
+                        data,
+                    } if cid == chan_id => {
+                        if offset == 1 {
+                            if data.len() == 4 {
+                                let r = u16::from_le_bytes([data[0], data[1]]).clamp(1, 1000);
+                                let c = u16::from_le_bytes([data[2], data[3]]).clamp(1, 1000);
+                                let _ = proc.resize(r, c);
+                            }
+                        } else if offset == 0 && !data.is_empty() {
+                            if (pending_in.len() - in_off).saturating_add(data.len())
+                                > MAX_RAW_PTY_PENDING_IN
+                            {
+                                return Err(RtErr::Msg("raw pty input buffer overflow"));
+                            }
+                            pending_in.extend_from_slice(&data);
+                            if flush_raw_pty_input(&mut proc, &mut pending_in, &mut in_off) {
+                                did_work = true;
+                            }
+                        }
+                        if eof {
+                            client_closed = true;
+                            break;
+                        }
+                    }
+                    Mote2Frame::ChanClose { chan_id: cid, .. } if cid == chan_id => {
+                        client_closed = true;
+                        break;
+                    }
+                    _ => return Err(RtErr::Msg("unexpected raw pty frame")),
+                }
+                if pending_in.len() - in_off >= MAX_RAW_PTY_PENDING_IN {
+                    break;
+                }
+            }
+            if client_closed {
+                break;
+            }
+        }
+
+        if eof_seen_at.is_none() {
+            for _ in 0..8 {
+                match proc.read_nonblocking(&mut pty_buf) {
+                    Ok(n) if n > 0 => {
+                        did_work = true;
+                        if !send_raw_pty_chunk(&mut ch, chan_id, &pty_buf[..n]) {
+                            return Ok(());
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        if let Some(ex) = proc.try_wait() {
+            exit_code = ex.to_exit_code();
+            for _ in 0..64 {
+                match proc.read_nonblocking(&mut pty_buf) {
+                    Ok(n) if n > 0 => {
+                        if !send_raw_pty_chunk(&mut ch, chan_id, &pty_buf[..n]) {
+                            return Ok(());
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            break;
+        }
+        if proc.is_eof() {
+            let started = *eof_seen_at.get_or_insert_with(Instant::now);
+            if started.elapsed() >= Duration::from_millis(250) {
+                if let Some(ex) = proc.try_wait() {
+                    exit_code = ex.to_exit_code();
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        if !did_work {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                if in_off >= pending_in.len() {
+                    let _ = crate::pty_sys::poll_two(
+                        ch.conn.as_raw_fd(),
+                        Some(proc.raw_fd()),
+                        Duration::from_millis(20),
+                    );
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            #[cfg(not(unix))]
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    let _ = ch.conn.set_nonblocking(false);
+    let _ = ch.send_frame(&Mote2Frame::ChanClose {
+        chan_id,
+        code: exit_code,
+    });
+    let _ = ch.conn.flush();
+    Ok(())
+}
+
+/// Client side of `--raw` encrypted passthrough PTY (`mote --raw host`).
+#[inline(never)]
+pub fn run_raw_pty_client(
+    target_spec: &str,
+    key_or_agent: &str,
+    expected_server_pub: [u8; 32],
+    cert_bytes: &[u8],
+) -> Result<u8, String> {
+    run_raw_pty_client_inner(target_spec, key_or_agent, expected_server_pub, cert_bytes)
+        .map_err(fmt_rt_err)
+}
+
+fn run_raw_pty_client_inner(
+    target_spec: &str,
+    key_or_agent: &str,
+    expected_server_pub: [u8; 32],
+    cert_bytes: &[u8],
+) -> Result<u8, RtErr> {
+    let tty = LocalTty::enter_raw().map_err(|e| RtErr::Io("tty", e))?;
+    let (mut rows, mut cols) = tty.size();
+    let (mut ch, _) = connect_pq_tcp_with_cert(
+        target_spec,
+        4443,
+        key_or_agent,
+        expected_server_pub,
+        CAP_PTY,
+        "raw",
+        cert_bytes,
+    )?;
+    let mut size_spec = String::with_capacity(12);
+    push_u64_str(&mut size_spec, rows as u64);
+    size_spec.push('x');
+    push_u64_str(&mut size_spec, cols as u64);
+    ch.send_frame(&Mote2Frame::ChanOpen {
+        chan_id: 1,
+        kind: CHAN_KIND_RAW_PTY,
+        target_host: size_spec,
+        target_port: 0,
+    })?;
+    let _ = ch.conn.set_nonblocking(true);
+
+    let mut in_buf = [0u8; 4096];
+    let mut exit_code: u32 = 0;
+    let mut stdin_eof = false;
+
+    loop {
+        let mut did_work = false;
+        let (nr, nc) = tty.size();
+        if nr != rows || nc != cols {
+            rows = nr;
+            cols = nc;
+            let mut sz = [0u8; 4];
+            sz[0..2].copy_from_slice(&rows.to_le_bytes());
+            sz[2..4].copy_from_slice(&cols.to_le_bytes());
+            let _ = ch.conn.set_nonblocking(false);
+            let _ = ch.send_frame(&Mote2Frame::ChanData {
+                chan_id: 1,
+                offset: 1,
+                eof: false,
+                data: sz.to_vec(),
+            });
+            let _ = ch.conn.set_nonblocking(true);
+            did_work = true;
+        }
+        if !stdin_eof {
+            if let Ok(n) = read_stdin_nonblocking(&mut in_buf) {
+                did_work = true;
+                let _ = ch.conn.set_nonblocking(false);
+                let send_res = if n == 0 {
+                    stdin_eof = true;
+                    ch.send_frame(&Mote2Frame::ChanData {
+                        chan_id: 1,
+                        offset: 0,
+                        eof: true,
+                        data: Vec::new(),
+                    })
+                } else {
+                    ch.send_frame(&Mote2Frame::ChanData {
+                        chan_id: 1,
+                        offset: 0,
+                        eof: false,
+                        data: in_buf[..n].to_vec(),
+                    })
+                };
+                let _ = ch.conn.set_nonblocking(true);
+                if send_res.is_err() {
+                    break;
+                }
+            }
+        }
+        if ch.pending.is_empty() {
+            match ch.poll_read_nonblocking() {
+                Ok(None) | Err(_) => break,
+                Ok(Some(0)) => {}
+                Ok(Some(_)) => did_work = true,
+            }
+        }
+        let mut done = false;
+        while let Some(p) = ch.pending.pop_front() {
+            did_work = true;
+            match ch.open_pkt(&p)? {
+                Mote2Frame::ChanData {
+                    chan_id: 1,
+                    offset: 0,
+                    eof,
+                    data,
+                } => {
+                    if !data.is_empty() {
+                        let _ = tty.write_all(&data);
+                    }
+                    if eof {
+                        done = true;
+                        break;
+                    }
+                }
+                Mote2Frame::ChanClose { chan_id: 1, code } => {
+                    exit_code = code;
+                    done = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if done {
+            break;
+        }
+        if !did_work {
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+    Ok(exit_code.min(255) as u8)
+}
+
+/// Programmatic raw-PTY client exchange (used by automated tests without needing a real TTY).
+#[inline(never)]
+pub fn run_raw_pty_scripted(
+    target_spec: &str,
+    key_or_agent: &str,
+    expected_server_pub: [u8; 32],
+    cert_bytes: &[u8],
+    input: &[u8],
+) -> Result<(u32, Vec<u8>), String> {
+    run_raw_pty_scripted_inner(target_spec, key_or_agent, expected_server_pub, cert_bytes, input)
+        .map_err(fmt_rt_err)
+}
+
+#[inline(never)]
+fn run_raw_pty_scripted_inner(
+    target_spec: &str,
+    key_or_agent: &str,
+    expected_server_pub: [u8; 32],
+    cert_bytes: &[u8],
+    input: &[u8],
+) -> Result<(u32, Vec<u8>), RtErr> {
+    let (mut ch, _) = connect_pq_tcp_with_cert(
+        target_spec,
+        4443,
+        key_or_agent,
+        expected_server_pub,
+        CAP_PTY,
+        "raw",
+        cert_bytes,
+    )?;
+    ch.send_frame(&Mote2Frame::ChanOpen {
+        chan_id: 1,
+        kind: CHAN_KIND_RAW_PTY,
+        target_host: "24x80".into(),
+        target_port: 0,
+    })?;
+    let mut off = 0usize;
+    while off < input.len() {
+        let take = (input.len() - off).min(MAX_TCP_EXT_DATA);
+        ch.send_frame(&Mote2Frame::ChanData {
+            chan_id: 1,
+            offset: 0,
+            eof: false,
+            data: input[off..off + take].to_vec(),
+        })?;
+        off += take;
+    }
+    let _ = ch.conn.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut captured = Vec::new();
+    let mut code = 0u32;
+    loop {
+        let Some(frame) = ch.recv_frame()? else {
+            break;
+        };
+        match frame {
+            Mote2Frame::ChanData {
+                chan_id: 1,
+                offset: 0,
+                eof,
+                data,
+            } => {
+                if captured.len().saturating_add(data.len()) <= 4 * 1024 * 1024 {
+                    captured.extend_from_slice(&data);
+                }
+                if eof {
+                    break;
+                }
+            }
+            Mote2Frame::ChanClose { chan_id: 1, code: c } => {
+                code = c;
+                break;
+            }
+            _ => {}
+        }
+    }
+    Ok((code, captured))
+}
+
+// ============================================================================
+// 8. `MoteCert` Capability Parsing, Loading & Formatting (`mote cert`)
+// ============================================================================
+
+#[inline(never)]
+pub fn parse_caps_csv(spec: &str) -> Result<u32, String> {
+    let mut mask = 0u32;
+    for tok in spec.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        match tok {
+            "pty" => mask |= CAP_PTY,
+            "exec" => mask |= CAP_EXEC,
+            "fwd" | "port-fwd" => mask |= CAP_PORT_FWD,
+            "cp" | "bulk-cp" => mask |= CAP_BULK_CP,
+            "ro" | "read-only" => mask |= CAP_READ_ONLY,
+            "agent" => mask |= CAP_AGENT_STREAM,
+            "collab" => mask |= CAP_COLLAB_WRITE,
+            "all" => mask |= CAP_ALL_INTERACTIVE | CAP_AGENT_STREAM | CAP_COLLAB_WRITE,
+            _ => return Err("unknown capability in --caps".into()),
+        }
+    }
+    if mask == 0 {
+        return Err("certificate requires at least one capability".into());
+    }
+    Ok(mask)
+}
+
+#[inline(never)]
+pub fn format_caps_mask(mask: u32) -> String {
+    let mut names = Vec::new();
+    if (mask & CAP_PTY) != 0 {
+        names.push("pty");
+    }
+    if (mask & CAP_EXEC) != 0 {
+        names.push("exec");
+    }
+    if (mask & CAP_PORT_FWD) != 0 {
+        names.push("fwd");
+    }
+    if (mask & CAP_BULK_CP) != 0 {
+        names.push("cp");
+    }
+    if (mask & CAP_READ_ONLY) != 0 {
+        names.push("ro");
+    }
+    if (mask & CAP_AGENT_STREAM) != 0 {
+        names.push("agent");
+    }
+    if (mask & CAP_COLLAB_WRITE) != 0 {
+        names.push("collab");
+    }
+    if names.is_empty() {
+        "none".into()
+    } else {
+        names.join(",")
+    }
+}
+
+#[inline(never)]
+pub fn load_cert_file(path: &str) -> Result<Vec<u8>, String> {
+    load_cert_file_inner(path).map_err(fmt_rt_err)
+}
+
+fn load_cert_file_inner(path: &str) -> Result<Vec<u8>, RtErr> {
+    let mut f = File::open(path).map_err(|e| RtErr::Io("open cert", e))?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| RtErr::Io("read cert", e))?;
+        if n == 0 {
+            break;
+        }
+        if raw.len() + n > 4096 {
+            return Err(RtErr::Msg("certificate file exceeds 4096 bytes"));
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+    let _ = MoteCert::decode(&raw)?;
+    Ok(raw)
+}
+
+#[inline(never)]
+pub fn load_subject_pubkey(arg: &str) -> Result<[u8; 32], String> {
+    if let Ok(pk) = hex_decode_32(arg.trim()) {
+        return Ok(pk);
+    }
+    if let Ok(txt) = read_text_bounded(arg, MAX_AUTH_FILE_BYTES, "read subject pub") {
+        let keys = crate::openssh_compat::parse_authorized_keys_mixed(&txt)
+            .map_err(|e| e.to_string())?;
+        if let Some(first) = keys.first() {
+            return Ok(*first);
+        }
+    }
+    Err("subject must be a 64-hex Ed25519 public key or .pub file".into())
+}
+
+#[inline(never)]
+pub fn issue_cert_to_file(
+    ca_key: &IdentityKey,
+    subject_pub: [u8; 32],
+    serial: u64,
+    ttl_secs: u64,
+    caps_mask: u32,
+    allowed_cmd_prefix: &str,
+    out_path: &Path,
+) -> Result<MoteCert, String> {
+    issue_cert_to_file_inner(
+        ca_key,
+        subject_pub,
+        serial,
+        ttl_secs,
+        caps_mask,
+        allowed_cmd_prefix,
+        out_path,
+    )
+    .map_err(fmt_rt_err)
+}
+
+fn issue_cert_to_file_inner(
+    ca_key: &IdentityKey,
+    subject_pub: [u8; 32],
+    serial: u64,
+    ttl_secs: u64,
+    caps_mask: u32,
+    allowed_cmd_prefix: &str,
+    out_path: &Path,
+) -> Result<MoteCert, RtErr> {
+    if ttl_secs == 0 {
+        return Err(RtErr::Msg("certificate --ttl must be >= 1 second"));
+    }
+    let now_s = wall_unix_seconds();
+    let valid_before_s = now_s
+        .checked_add(ttl_secs)
+        .ok_or("certificate ttl overflow")?;
+    let cert = MoteCert::issue(
+        ca_key,
+        subject_pub,
+        serial,
+        now_s,
+        valid_before_s,
+        caps_mask,
+        allowed_cmd_prefix,
+    )?;
+    let encoded = cert.encode()?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(out_path)
+        .map_err(|e| RtErr::Io("write cert", e))?;
+    f.write_all(&encoded)
+        .map_err(|e| RtErr::Io("write cert", e))?;
+    f.flush().map_err(|e| RtErr::Io("flush cert", e))?;
+    Ok(cert)
+}

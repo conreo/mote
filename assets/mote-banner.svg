@@ -30,7 +30,7 @@
   <g transform="translate(362, 63)">
     <rect x="0" y="0" width="124" height="28" rx="4" fill="#18181B" stroke="#323238" stroke-width="1.2"/>
     <rect x="11" y="10" width="8" height="8" fill="#FF4D1C"/>
-    <text x="27" y="19" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" letter-spacing="0.8" fill="#E4E4E7">PQ · V0.2</text>
+    <text x="27" y="19" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" letter-spacing="0.8" fill="#E4E4E7">PQ · V0.3</text>
   </g>
 
   <!-- Tagline -->
@@ -46,11 +46,11 @@
     <text x="276" y="175" fill="#71717A">bandwidth</text>
 
     <rect x="366" y="168" width="6" height="6" fill="#52525B"/>
-    <text x="379" y="175" font-weight="700" fill="#F4F4F5">898 KiB</text>
+    <text x="379" y="175" font-weight="700" fill="#F4F4F5">1.01 MB</text>
     <text x="441" y="175" fill="#71717A">binary</text>
 
     <rect x="506" y="168" width="6" height="6" fill="#52525B"/>
-    <text x="519" y="175" font-weight="700" fill="#F4F4F5">29</text>
+    <text x="519" y="175" font-weight="700" fill="#F4F4F5">31</text>
     <text x="543" y="175" fill="#71717A">Lean 4 proofs</text>
   </g>
 </svg>

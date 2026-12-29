@@ -69,7 +69,7 @@ impl DictCodec {
     /// Compresses `plain` into `out` using the shared terminal dictionary ONLY if it strictly
     /// reduces byte size. Returns `true` if `out` holds the compressed output; `false` if the
     /// caller should transmit `plain` uncompressed.
-    #[inline]
+    #[inline(never)]
     pub fn compress_into(&mut self, plain: &[u8], out: &mut Vec<u8>) -> bool {
         if plain.len() < MIN_COMPRESS_BYTES {
             return false;
@@ -104,7 +104,7 @@ impl DictCodec {
 
     /// Decompresses a zstd-compressed payload into `out` using the reusable DCtx + shared DDict.
     /// Rejects frames exceeding `MAX_DECOMPRESSED_FRAME` (both declared and undeclared sizes).
-    #[inline]
+    #[inline(never)]
     pub fn decompress_zstd_into(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), CodecError> {
         let dctx = self.dctx.get_or_insert_with(DCtx::create);
         let ddict = shared_ddict();

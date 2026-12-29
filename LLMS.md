@@ -8,11 +8,11 @@
 
 ## Executive Summary (Machine-Checkable Facts)
 
-- **Repository:** `conreo/mote` (`mote v0.2.0-beta.1`, unified single PQ protocol + multi-session daemon)
-- **Implementations (100% wire-compatible, verified live bidirectionally):**
-  - **Production:** Rust `2021` ([rust/](rust/)), **840,792 B** stripped `x86_64-unknown-linux-gnu` binary, `17/17` release tests (`0` warnings), cross-checked (`0` errors, `0` warnings) for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, `x86_64-pc-windows-gnu`.
-  - **Reference Prototype:** Blood `0.0.26` ([src/](src/)), `blood --frozen check` (`ok`), `blood --frozen lint` (`0` findings), `16/16` uncached tests.
-  - **Formal Verification:** Lean `4.35.0` ([proofs/MoteProtocol.lean](proofs/MoteProtocol.lean)), `26/26` theorems machine-checked, `0` `sorryAx`, only standard kernel axioms (`propext`, `Classical.choice`, `Quot.sound`).
+- **Repository:** `conreo/mote` (`mote v0.3.0-beta.1`, unified single PQ protocol + multi-session hardened daemon)
+- **Implementations (100% wire-compatible):**
+  - **Production:** Rust `2021` ([rust/](rust/)), **`1,036,832 B`** (`1.01 MB`) stripped `x86_64-unknown-linux-gnu` binary, **`43/43`** release tests (`0` warnings), cross-checked (`0` errors, `0` warnings) for `x86_64-pc-windows-msvc` and built natively on Linux (glibc + musl), macOS (arm64 + x86_64), and Windows (MSVC) in GitHub Actions.
+  - **Reference Prototype:** Blood `0.0.26` ([src/](src/)), `blood check` (`ok`), `blood lint` (`0` findings), `16/16` tests.
+  - **Formal Verification:** Lean `4.35.0` ([proofs/MoteProtocol.lean](proofs/MoteProtocol.lean)), **`31/31`** theorems machine-checked, `0` `sorryAx`, only standard kernel axioms (`propext`, `Classical.choice`, `Quot.sound`).
 - **FIPS 203 ML-KEM-768 differential check:** Pure-Blood [src/mlkem768.blood](src/mlkem768.blood) matched RustCrypto `ml-kem 0.3.8` on **`75,776 / 75,776` bytes** across 16 deterministic vectors (`ek`, expanded `dk`, `ct`, normal `ss`, implicit-rejection `ss`).
 - **Bandwidth (2,000-line / `160,660 B` log burst on `24×80`):**
   - Raw SSH: `160,660 B` | Raw + zstd (`-C` equiv): `6,495 B`
@@ -69,21 +69,24 @@
 
 ---
 
-## CLI Interface (`mote v0.2.0`)
+## CLI Interface (`mote v0.3.0-beta.1`)
 
 ```text
-mote bench
-mote bench-v2
+mote [opts] [user@]<host[:port]> [-- <cmd>]     # --tofu, --raw, -s <name>, -J <jump>, -L/-R/-D, --cert
+mote daemon --key <f> --auth <f> [--ca <f>] [--audit-log <f>] [--run-as u] [--sandbox] [--udp ip:p] [--tcp ip:p]
+mote cp [-r] [opts] <src> <dst>                 # Encrypted SHA-256 verified file or recursive directory copy
+mote forward -L|-R|-D <spec> <host[:port]>      # TCP, Unix socket, or SOCKS5 dynamic forwarding
+mote cert issue --ca <key> --subject <pub> --ttl <sec> [--caps csv] [--cmd-prefix s] -o <file>
+mote cert inspect <cert_file>
+mote audit verify <jsonl_file> --server-pub <64-hex>
 mote keygen <key_file>
-mote serve <bind_ip:port> <server_key_file> <authorized_keys_file> [shell]
-mote connect <ip:port> <client_key_file> <pinned_server_pub_hex>
-mote exec-serve <bind_ip:port> <server_key_file> <authorized_keys_file>
-mote exec <host:port> <key_file|agent> <pinned_server_pub_hex> <command>
+mote bench
 ```
 
 Environment variables:
-- `SSH_AUTH_SOCK` — Unix domain socket path when `<key_file>` is `agent`.
-- `MOTE_KNOWN_HOSTS` — Optional path to OpenSSH `known_hosts` file enforced fail-closed (`@revoked`, `[host]:port`, `|1|` HMAC-SHA1) before TCP connect in `mote exec`.
+- `SSH_AUTH_SOCK` — Unix domain socket path for `ssh-agent` Ed25519 signing.
+- `MOTE_KNOWN_HOSTS` — Optional path to OpenSSH `known_hosts` file enforced fail-closed (`@revoked`, `[host]:port`, `|1|` HMAC-SHA1).
+- `MOTE_KEY_PASSPHRASE` — Optional non-interactive passphrase for encrypted OpenSSH `id_ed25519` keys (otherwise prompted silently with echo disabled).
 
 ---
 

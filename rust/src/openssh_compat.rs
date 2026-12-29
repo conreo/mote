@@ -1,6 +1,10 @@
 //! Hardened OpenSSH Retro-Compatibility Layer (Modern Ed25519 Only, Zero Legacy Footguns).
 //! Matches Blood `src/openssh_compat.blood` semantics (R10, R16, R17, R18, R19, R20, R22).
 
+use aes::Aes256Enc;
+use ctr::cipher::{BlockEncrypt, KeyInit};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
@@ -10,6 +14,7 @@ use crate::mote2_crypto::ct_eq_32;
 use crate::varint::hex_decode_32;
 
 const MAX_OPENSSH_PRIV_PEM_LEN: usize = 16_384;
+const MAX_BCRYPT_ROUNDS: u32 = 4_096;
 
 #[inline(never)]
 fn sha1_compress(h: &mut [u32; 5], blk: &[u8; 64]) {
@@ -403,8 +408,37 @@ pub fn format_openssh_ed25519_private_key(
     pem
 }
 
-/// R16: Strict OpenSSH `PROTOCOL.key` parser.
+/// R16: Strict OpenSSH `PROTOCOL.key` parser (unencrypted).
 pub fn parse_openssh_ed25519_private_key(pem: &str) -> Result<IdentityKey, OpenSshError> {
+    parse_openssh_ed25519_private_key_with_passphrase(pem, None)
+}
+
+/// Strict OpenSSH `PROTOCOL.key` parser supporting both unencrypted (`none`) and
+/// passphrase-encrypted (`aes256-ctr` + `bcrypt` KDF, OpenSSH's default format).
+#[inline(never)]
+pub fn parse_openssh_ed25519_private_key_with_passphrase(
+    pem: &str,
+    passphrase: Option<&[u8]>,
+) -> Result<IdentityKey, OpenSshError> {
+    parse_openssh_pem_inner(pem, passphrase, None)
+}
+
+/// Parse an OpenSSH Ed25519 private key, invoking `get_passphrase` ONLY when the key
+/// actually uses supported `aes256-ctr` + `bcrypt` encryption.
+#[inline(never)]
+pub(crate) fn parse_openssh_ed25519_private_key_prompt(
+    pem: &str,
+    get_passphrase: &mut dyn FnMut() -> Option<Zeroizing<String>>,
+) -> Result<IdentityKey, OpenSshError> {
+    parse_openssh_pem_inner(pem, None, Some(get_passphrase))
+}
+
+#[inline(never)]
+fn parse_openssh_pem_inner(
+    pem: &str,
+    passphrase: Option<&[u8]>,
+    prompt: Option<&mut dyn FnMut() -> Option<Zeroizing<String>>>,
+) -> Result<IdentityKey, OpenSshError> {
     if pem.len() > MAX_OPENSSH_PRIV_PEM_LEN {
         return Err(OpenSshError::MalformedKey);
     }
@@ -446,12 +480,16 @@ pub fn parse_openssh_ed25519_private_key(pem: &str) -> Result<IdentityKey, OpenS
     let decoded = base64_decode(&b64);
     b64.zeroize();
     let mut raw = decoded?;
-    let res = parse_openssh_key_raw(&raw);
+    let res = parse_openssh_key_raw(&raw, passphrase, prompt);
     raw.zeroize();
     res
 }
 
-fn parse_openssh_key_raw(raw: &[u8]) -> Result<IdentityKey, OpenSshError> {
+fn parse_openssh_key_raw(
+    raw: &[u8],
+    passphrase: Option<&[u8]>,
+    prompt: Option<&mut dyn FnMut() -> Option<Zeroizing<String>>>,
+) -> Result<IdentityKey, OpenSshError> {
     if raw.len() < 16 || &raw[..15] != b"openssh-key-v1\0" {
         return Err(OpenSshError::MalformedKey);
     }
@@ -461,10 +499,19 @@ fn parse_openssh_key_raw(raw: &[u8]) -> Result<IdentityKey, OpenSshError> {
     let kdf = core::str::from_utf8(read_ssh_string(raw, &mut pos)?)
         .map_err(|_| OpenSshError::MalformedKey)?;
     let kdf_opts = read_ssh_string(raw, &mut pos)?;
-    if cipher != "none" || kdf != "none" {
-        return Err(OpenSshError::EncryptedKeyRequiresAgent);
-    }
-    if !kdf_opts.is_empty() || pos + 4 > raw.len() {
+
+    let encrypted = match (cipher, kdf) {
+        ("none", "none") => {
+            if !kdf_opts.is_empty() {
+                return Err(OpenSshError::MalformedKey);
+            }
+            false
+        }
+        ("none", _) | (_, "none") => return Err(OpenSshError::MalformedKey),
+        ("aes256-ctr", "bcrypt") => true,
+        _ => return Err(OpenSshError::EncryptedKeyRequiresAgent),
+    };
+    if pos + 4 > raw.len() {
         return Err(OpenSshError::MalformedKey);
     }
     let nkeys = u32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap());
@@ -483,11 +530,66 @@ fn parse_openssh_key_raw(raw: &[u8]) -> Result<IdentityKey, OpenSshError> {
     }
     let outer_pk: [u8; 32] = outer_pk_b.try_into().unwrap();
 
-    let priv_sec = read_ssh_string(raw, &mut pos)?;
-    if pos != raw.len() || priv_sec.len() < 8 || priv_sec.len() % 8 != 0 {
+    let priv_sec_enc = read_ssh_string(raw, &mut pos)?;
+    let block_size = if encrypted { 16usize } else { 8usize };
+    if pos != raw.len() || priv_sec_enc.len() < 8 || priv_sec_enc.len() % block_size != 0 {
         return Err(OpenSshError::MalformedKey);
     }
-    if priv_sec[0..4] != priv_sec[4..8] {
+
+    let mut decrypted_buf = Zeroizing::new(Vec::new());
+    let priv_sec: &[u8] = if encrypted {
+        let mut kop = 0usize;
+        let salt = read_ssh_string(kdf_opts, &mut kop)?;
+        if salt.is_empty() || salt.len() > 64 || kop + 4 != kdf_opts.len() {
+            return Err(OpenSshError::MalformedKey);
+        }
+        let rounds = u32::from_be_bytes(kdf_opts[kop..kop + 4].try_into().unwrap());
+        if rounds == 0 || rounds > MAX_BCRYPT_ROUNDS {
+            return Err(OpenSshError::MalformedKey);
+        }
+        let prompted_pass = if passphrase.is_none() {
+            match prompt {
+                Some(cb) => match cb() {
+                    Some(p) => Some(p),
+                    None => return Err(OpenSshError::EncryptedKeyRequiresAgent),
+                },
+                None => return Err(OpenSshError::EncryptedKeyRequiresAgent),
+            }
+        } else {
+            None
+        };
+        let pass_bytes: &[u8] = match (passphrase, &prompted_pass) {
+            (Some(p), _) => p,
+            (None, Some(p)) => p.as_bytes(),
+            (None, None) => return Err(OpenSshError::EncryptedKeyRequiresAgent),
+        };
+        if pass_bytes.is_empty() {
+            return Err(OpenSshError::MalformedKey);
+        }
+        let mut key_iv = Zeroizing::new([0u8; 48]);
+        bcrypt_pbkdf::bcrypt_pbkdf(pass_bytes, salt, rounds, &mut *key_iv)
+            .map_err(|_| OpenSshError::MalformedKey)?;
+        drop(prompted_pass);
+        decrypted_buf.extend_from_slice(priv_sec_enc);
+        let cipher = Aes256Enc::new_from_slice(&key_iv[..32])
+            .map_err(|_| OpenSshError::MalformedKey)?;
+        let mut ctr = u128::from_be_bytes(key_iv[32..48].try_into().unwrap());
+        let mut blk = aes::Block::default();
+        for chunk in decrypted_buf.chunks_mut(16) {
+            blk.copy_from_slice(&ctr.to_be_bytes());
+            cipher.encrypt_block(&mut blk);
+            for (dst, &k) in chunk.iter_mut().zip(blk.iter()) {
+                *dst ^= k;
+            }
+            ctr = ctr.wrapping_add(1);
+        }
+        blk.as_mut_slice().zeroize();
+        &decrypted_buf
+    } else {
+        priv_sec_enc
+    };
+
+    if !bool::from(priv_sec[0..4].ct_eq(&priv_sec[4..8])) {
         return Err(OpenSshError::MalformedKey);
     }
     let mut p = 8;
@@ -498,7 +600,7 @@ fn parse_openssh_key_raw(raw: &[u8]) -> Result<IdentityKey, OpenSshError> {
     let sk_b = read_ssh_string(priv_sec, &mut p)?;
     let _comment = read_ssh_string(priv_sec, &mut p)?;
     let pad = &priv_sec[p..];
-    if pad.len() >= 8 || pad.iter().enumerate().any(|(i, &b)| b != (i + 1) as u8) {
+    if pad.len() >= block_size || pad.iter().enumerate().any(|(i, &b)| b != (i + 1) as u8) {
         return Err(OpenSshError::MalformedKey);
     }
     if pk_b.len() != 32 || sk_b.len() != 64 {
@@ -637,6 +739,7 @@ fn parse_ssh_config_line(line: &str) -> Option<(String, Vec<String>)> {
     (!args.is_empty()).then_some((kw, args))
 }
 
+#[inline(never)]
 pub fn resolve_ssh_config(config_text: &str, alias: &str) -> SshHostConfig {
     let mut res = SshHostConfig {
         host_alias: alias.to_owned(),
@@ -745,6 +848,7 @@ fn parse_known_host_line(line: &str) -> Option<(bool, &str, [u8; 32])> {
     Some((is_revoked, toks[idx], pinned))
 }
 
+#[inline(never)]
 fn known_host_targets(host: &str, port: u16) -> Result<(String, String), OpenSshError> {
     if host.is_empty() || port == 0 || host.bytes().any(|b| b <= 0x20 || b == 0x7F) {
         return Err(OpenSshError::BadTargetSpec);
@@ -753,11 +857,17 @@ fn known_host_targets(host: &str, port: u16) -> Result<(String, String), OpenSsh
     let port_target = if port == 22 {
         host_lc.clone()
     } else {
-        format!("[{host_lc}]:{port}")
+        let mut s = String::with_capacity(host_lc.len() + 9);
+        s.push('[');
+        s.push_str(&host_lc);
+        s.push_str("]:");
+        crate::v03_ops::push_u64_str(&mut s, port as u64);
+        s
     };
     Ok((host_lc, port_target))
 }
 
+#[inline(never)]
 pub fn verify_known_hosts(
     known_hosts_text: &str,
     host: &str,
@@ -822,6 +932,7 @@ pub fn verify_known_hosts(
 /// Look up a unique non-revoked Ed25519 host key for `host:port` in `known_hosts`.
 /// Respects `[host]:port` precedence over bare `host`, rejects revoked keys, and fails
 /// closed if multiple distinct non-revoked keys are pinned for the same host.
+#[inline(never)]
 pub fn lookup_known_host_ed25519(
     known_hosts_text: &str,
     host: &str,
@@ -868,6 +979,101 @@ pub fn lookup_known_host_ed25519(
     Ok(chosen)
 }
 
+/// Format OpenSSH `SHA256:<unpadded-base64>` fingerprint (matches `ssh-keygen -lf`).
+#[inline(never)]
+pub fn format_openssh_fingerprint_sha256(pub_key: &[u8; 32]) -> String {
+    let blob = encode_openssh_ed25519_blob(pub_key);
+    let digest = Sha256::digest(&blob);
+    let b64 = base64_encode(&digest);
+    format!("SHA256:{}", b64.trim_end_matches('='))
+}
+
+fn is_safe_known_host_name(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 255
+        && !host.bytes().any(|b| {
+            b <= 0x20
+                || b >= 0x7F
+                || matches!(b, b',' | b'*' | b'?' | b'!' | b'[' | b']' | b'|' | b'#' | b'@')
+        })
+}
+
+/// Append a trusted Ed25519 host key entry to `known_hosts` (0600 file, 0700 parent dir on Unix).
+#[inline(never)]
+pub fn append_known_host_ed25519(
+    path: &std::path::Path,
+    host: &str,
+    port: u16,
+    pub_key: &[u8; 32],
+) -> Result<(), String> {
+    append_known_host_ed25519_inner(path, host, port, pub_key)
+        .map_err(crate::mote2_runtime::fmt_rt_err)
+}
+
+fn append_known_host_ed25519_inner(
+    path: &std::path::Path,
+    host: &str,
+    port: u16,
+    pub_key: &[u8; 32],
+) -> Result<(), crate::mote2_runtime::RtErr> {
+    use crate::mote2_runtime::RtErr;
+    if port == 0 || !is_safe_known_host_name(host) {
+        return Err(RtErr::Msg("invalid host/port for known_hosts"));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            let mut db = std::fs::DirBuilder::new();
+            db.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                db.mode(0o700);
+            }
+            db.create(parent)
+                .map_err(|e| RtErr::Io("create known_hosts dir", e))?;
+        }
+    }
+    let host_lc = host.to_ascii_lowercase();
+    let pub_line = format_openssh_ed25519_pub(pub_key, "");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(path)
+        .map_err(|e| RtErr::Io("open known_hosts", e))?;
+    let mut need_leading_nl = false;
+    if let Ok(len) = f.seek(SeekFrom::End(0)) {
+        if len > 0 && f.seek(SeekFrom::End(-1)).is_ok() {
+            let mut last = [0u8; 1];
+            if f.read_exact(&mut last).is_ok() && last[0] != b'\n' {
+                need_leading_nl = true;
+            }
+        }
+    }
+    let mut entry = String::with_capacity(host_lc.len() + pub_line.len() + 16);
+    if need_leading_nl {
+        entry.push('\n');
+    }
+    if port == 22 {
+        entry.push_str(&host_lc);
+    } else {
+        entry.push('[');
+        entry.push_str(&host_lc);
+        entry.push_str("]:");
+        crate::v03_ops::push_u64_str(&mut entry, port as u64);
+    }
+    entry.push(' ');
+    entry.push_str(&pub_line);
+    entry.push('\n');
+    f.write_all(entry.as_bytes())
+        .map_err(|e| RtErr::Io("write known_hosts", e))?;
+    Ok(())
+}
+
 // ============================================================================
 // R19: Strict Target Spec Parser + DNS Resolution
 // ============================================================================
@@ -890,6 +1096,7 @@ fn parse_decimal_port(s: &str) -> Result<u16, OpenSshError> {
     Ok(p)
 }
 
+#[inline(never)]
 pub fn parse_target_spec(spec: &str, default_port: u16) -> Result<ParsedTarget, OpenSshError> {
     let t = spec.trim();
     if t.is_empty() {
@@ -928,6 +1135,7 @@ pub fn parse_target_spec(spec: &str, default_port: u16) -> Result<ParsedTarget, 
     Ok(ParsedTarget { user, host, port })
 }
 
+#[inline(never)]
 pub fn resolve_host_addr(host: &str, port: u16) -> Result<SocketAddr, OpenSshError> {
     (host, port)
         .to_socket_addrs()
