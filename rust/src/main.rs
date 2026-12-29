@@ -496,7 +496,11 @@ fn pump_pair_once(
 #[cold]
 #[inline(never)]
 fn run_benchmark_report() -> Result<(), CliErr> {
-    println!("Mote Unified Post-Quantum Benchmark Report [v0.4.0-beta.1]");
+    println!(concat!(
+        "Mote Unified Post-Quantum Benchmark Report [v",
+        env!("CARGO_PKG_VERSION"),
+        "]"
+    ));
     println!("==========================================================");
 
     let c_id = IdentityKey::from_seed([0x11; 32]);
@@ -632,7 +636,10 @@ fn run_benchmark_report() -> Result<(), CliErr> {
 #[inline(never)]
 fn print_usage() {
     eprintln!(
-        "mote v0.4.0-beta.1 — Pure-Rust post-quantum remote shell\n\
+        concat!(
+            "mote v",
+            env!("CARGO_PKG_VERSION"),
+            " — Pure-Rust post-quantum remote shell\n\
          Usage:\n\
          \x20 mote [opts] [user@]<host[:port]> [-- <cmd>]\n\
          \x20 mote daemon --key <f> --auth <f> [--ca <f>] [--audit-log <f>] [--run-as u] [--sandbox] [--privsep] [--udp ip:p] [--tcp ip:p]\n\
@@ -644,6 +651,7 @@ fn print_usage() {
          \x20 mote cert issue|inspect ...\n\
          \x20 mote audit verify <jsonl> --server-pub <hex>\n\
          \x20 mote keygen <file> | mote bench"
+        )
     );
 }
 

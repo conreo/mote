@@ -115,4 +115,4 @@ fi
 mkdir -p "$INSTALL_DIR"
 install -m 0755 "${TMPDIR}/${ASSET}" "${INSTALL_DIR}/mote"
 echo "Verified SHA-256 (${ACTUAL_SHA}) and installed to ${INSTALL_DIR}/mote"
-"${INSTALL_DIR}/mote" bench | head -n 4
+"${INSTALL_DIR}/mote" --help | sed -n '1,3p' || true

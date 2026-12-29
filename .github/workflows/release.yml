@@ -123,7 +123,7 @@ jobs:
 
           # Live install/verify/purge smoke test of the .deb package on this runner
           sudo apt-get install -y "./$DEB_FILE"
-          /usr/bin/mote bench | head -n 6
+          /usr/bin/mote bench
           sudo test -f /etc/mote/host_ed25519
           sudo stat -c '%a %U:%G %n' /etc/mote/host_ed25519 /etc/mote/authorized_keys
           sudo apt-get purge -y mote
