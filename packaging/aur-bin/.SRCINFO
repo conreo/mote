@@ -1,29 +1,29 @@
 pkgbase = mote-bin
 	pkgdesc = Roaming remote shell with terminal state sync (prebuilt static binary)
-	pkgver = 0.6.2beta1
+	pkgver = 0.6.3beta1
 	pkgrel = 1
 	url = https://github.com/conreo/mote
 	arch = x86_64
 	arch = aarch64
 	license = MIT
 	license = Apache-2.0
-	provides = mote=0.6.2beta1
+	provides = mote=0.6.3beta1
 	conflicts = mote
 	options = !strip
 	backup = etc/mote/authorized_keys
-	source = mote-0.6.2-beta.1.1::https://raw.githubusercontent.com/conreo/mote/v0.6.2-beta.1/packaging/mote.1
-	source = moted-0.6.2-beta.1.service::https://raw.githubusercontent.com/conreo/mote/v0.6.2-beta.1/packaging/moted.service
-	source = mote-0.6.2-beta.1.sysusers::https://raw.githubusercontent.com/conreo/mote/v0.6.2-beta.1/packaging/systemd/mote.sysusers
-	source = mote-0.6.2-beta.1.tmpfiles::https://raw.githubusercontent.com/conreo/mote/v0.6.2-beta.1/packaging/systemd/mote.tmpfiles
-	source = mote-0.6.2-beta.1.LICENSE::https://raw.githubusercontent.com/conreo/mote/v0.6.2-beta.1/LICENSE
-	sha256sums = 6e263b65030ae384b0ef7f739ffccfe0120dc4276726f9d98862d67324321324
+	source = mote-0.6.3-beta.1.1::https://raw.githubusercontent.com/conreo/mote/v0.6.3-beta.1/packaging/mote.1
+	source = moted-0.6.3-beta.1.service::https://raw.githubusercontent.com/conreo/mote/v0.6.3-beta.1/packaging/moted.service
+	source = mote-0.6.3-beta.1.sysusers::https://raw.githubusercontent.com/conreo/mote/v0.6.3-beta.1/packaging/systemd/mote.sysusers
+	source = mote-0.6.3-beta.1.tmpfiles::https://raw.githubusercontent.com/conreo/mote/v0.6.3-beta.1/packaging/systemd/mote.tmpfiles
+	source = mote-0.6.3-beta.1.LICENSE::https://raw.githubusercontent.com/conreo/mote/v0.6.3-beta.1/LICENSE
+	sha256sums = 4c91de4f629babadf5efaac5e94bbaf84849672c6c54bf2ec8b4ce49432cec0b
 	sha256sums = c61effd5179cb2d54713f40b8859754382cc0dbbdd7e0873fb3a53e624db40ae
 	sha256sums = 0683f139694badfcd6e3d7112bbb09742dc980e2eca7137d612e06254c5837af
 	sha256sums = 91b5d52fae6710f2701c44687318d8abc20e5093d5a9cb3350e91469ec643824
 	sha256sums = 0cd64db5e79eab01bf5f4ff46a52079af7cb78716e904400e2cd1a802e21c072
-	source_x86_64 = mote-0.6.2-beta.1-x86_64::https://github.com/conreo/mote/releases/download/v0.6.2-beta.1/mote-linux-x86_64-static
-	sha256sums_x86_64 = 6f75003fb661d0030bde594203e05329fc658147d14ff7ce4808e4a90b17ef99
-	source_aarch64 = mote-0.6.2-beta.1-aarch64::https://github.com/conreo/mote/releases/download/v0.6.2-beta.1/mote-linux-aarch64-static
-	sha256sums_aarch64 = caad30cbf7e37a654160701a109b07e362785a0b6a4999746a50d0337bfcbb8f
+	source_x86_64 = mote-0.6.3-beta.1-x86_64::https://github.com/conreo/mote/releases/download/v0.6.3-beta.1/mote-linux-x86_64-static
+	sha256sums_x86_64 = 442871b09d65f1138e0b62b000a8384e9823cf8e535fcb711bcfa5c79da76329
+	source_aarch64 = mote-0.6.3-beta.1-aarch64::https://github.com/conreo/mote/releases/download/v0.6.3-beta.1/mote-linux-aarch64-static
+	sha256sums_aarch64 = 83d097b0f77c735b05106270e970a29df55289c944bf6649757fd00bc93a5e23
 
 pkgname = mote-bin
