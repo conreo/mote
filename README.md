@@ -23,6 +23,15 @@
 > [!WARNING]
 > **Early beta / experimental software.** Mote has **not** undergone an independent third-party cryptographic or security audit. Do **not** rely on it as your sole production access path. Keep OpenSSH running on TCP 22 and read [SECURITY.md](SECURITY.md) before exposing Mote to untrusted networks.
 
+<p align="center">
+  <img src="assets/mote-demo.gif" alt="Mote live demo: QR device pairing, zero-flag PQ connect and encrypted file copy, and 2,000-line build burst benchmark" width="920" />
+</p>
+
+<p align="center">
+  <em>Real recording of <code>mote v0.6.3-beta.1</code>: single-use QR pairing, zero-flag PQ exec &amp; SHA-256 <code>mote cp</code>, and the built-in 2,000-line burst benchmark.</em><br />
+  <a href="docs/demos/README.md">All 4 demos (QR pairing · Roaming shell · Scoped AI grants)</a>
+</p>
+
 ## Try it in under a minute
 
 On Linux, macOS or ARM64 Termux, download the pinned installer, review it and run the local benchmark. No server, keys or root privileges required.
@@ -36,15 +45,6 @@ mote bench
 ```
 
 Look for **All 24 viewport rows exact?** The included 2,000-line burst produces 160,660 raw bytes. The last screen takes **354 bytes** to update and acknowledge on an established connection. That 99.8% reduction excludes the handshake and any scrollback you request. [See full-session measurements](#benchmarks-vs-openssh-102p1).
-
-<details>
-<summary><strong>Watch the shell survive a UDP port change</strong> · 13 seconds</summary>
-
-![The same shell PID before and after a 2,000-line burst and UDP source port change](assets/mote-roaming.gif)
-
-A loopback relay changes the client's apparent source port. The final `mote bench` is a separate benchmark. [Reproduce the recording, pair a device or test a grant](docs/demos/README.md).
-
-</details>
 
 ## Quick start
 
@@ -104,6 +104,16 @@ Press **Ctrl+]** to browse server scrollback, **PgUp** or **PgDn** to move, then
 | Add a laptop or remove a lost phone | [Manage authorized keys](docs/humans/getting-started.md#manage-authorized-keys) |
 | Let a coding agent run one kind of command | [Agent skill](integrations/agent-skill/SKILL.md) · [MCP server](integrations/mote-mcp/README.md) |
 | Inspect a running shell or verify the event log | [Delegation and audit](docs/humans/getting-started.md#delegation) |
+
+## Scoped AI Agent Access (No Raw SSH Keys)
+
+Instead of giving a coding agent or CI job a permanent `~/.ssh/id_ed25519`, mint a short-lived capability- and command-scoped grant (`mote grant`) and verify every allowed or denied action in the daemon's Ed25519 hash-chained audit log:
+
+<p align="center">
+  <img src="assets/mote-grant.gif" alt="Scoped ephemeral Mote grant allowing uname, blocking id, and verifying the Ed25519 signed audit log" width="920" />
+</p>
+
+Use the ready-made [Agent Skill (`SKILL.md`)](integrations/agent-skill/SKILL.md) or zero-dependency [stdio MCP server](integrations/mote-mcp/README.md) with Claude Code, Codex, OpenCode, Cursor, or Antigravity.
 
 ## What ships in the binary
 

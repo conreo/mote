@@ -15,20 +15,24 @@ if ! NO_COLOR=1 mote help auth | grep -Fq "mote auth list"; then
 fi
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-cp "$here"/*.tape "$here/loopback.py" "$work/"
-cd "$work"
-export HOME="$work" HISTFILE=/dev/null
+root_work=$(mktemp -d)
+trap 'rm -rf "$root_work"' EXIT
 unset MOTE_GRANT MOTE_AUTH_KEYS MOTE_KNOWN_HOSTS SSH_AUTH_SOCK BASH_ENV
-for tape in *.tape; do
-  export MOTE_DEMO_STATUS="$work/$tape.ok"
-  vhs "$tape"
-  gif=${tape%.tape}.gif
-  if [[ ! -f "$MOTE_DEMO_STATUS" || ! -s "$gif" ]]; then
-    echo "The loopback session or recording failed for $tape" >&2
-    exit 1
-  fi
-  mv "$gif" "$out/"
+for tape in "$here"/*.tape; do
+  base=$(basename "$tape")
+  work="$root_work/${base%.tape}"
+  mkdir -p "$work"
+  cp "$tape" "$here/demo_env.py" "$here/loopback.py" "$work/"
+  (
+    cd "$work"
+    export HOME="$work" HISTFILE=/dev/null MOTE_DEMO_STATUS="$work/$base.ok"
+    vhs "$base"
+    gif=${base%.tape}.gif
+    if [[ ! -f "$MOTE_DEMO_STATUS" || ! -s "$gif" ]]; then
+      echo "The loopback session or recording failed for $base" >&2
+      exit 1
+    fi
+    mv "$gif" "$out/"
+  )
 done
 printf 'Recordings saved in %s\n' "$out"

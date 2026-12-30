@@ -1,26 +1,41 @@
-# Watch Mote change networks
+# Mote Live Demos
 
-![A real Mote session keeps the same shell PID when the UDP source port changes](../../assets/mote-roaming.gif)
+All recordings below run real `mote v0.6.3-beta.1` binaries against local loopback daemons with temporary keys and automated assertions verifying every step.
 
-The relay switches UDP source ports after the shell prints 2,000 lines. Watch the shell PID before and after the switch. The final `mote bench` runs a **separate**, repeatable build-log workload. Its byte counts describe that workload alone.
+## 1. End-to-End Overview: QR Pairing, PQ Connect, File Copy & Benchmark
 
-[Watch QR pairing](../../assets/mote-pairing.gif) · [Watch a grant deny a command](../../assets/mote-grant.gif)
+![Mote end-to-end overview: QR pairing, zero-flag PQ exec, encrypted cp, and 2,000-line burst benchmark](../../assets/mote-demo.gif)
 
-## Record all three scenes
+## 2. Single-Use QR Device Pairing & `mote auth list`
 
-Use a Unix machine with Bash, Python 3.9+, [VHS](https://github.com/charmbracelet/vhs), ttyd, FFmpeg, Chrome or Chromium, and the usual `seq`, `tee` and `uname` utilities. From the repository root, run
+![Single-use QR device pairing, enrollment identicon, mote auth list, and PQ connect](../../assets/mote-pairing.gif)
+
+## 3. Roaming Shell Across a Network Switch + 2,000-Line Burst
+
+![A real Mote UDP shell keeps the exact same shell PID across a 2,000-line burst and UDP port migration](../../assets/mote-roaming.gif)
+
+A hidden loopback UDP relay migrates the client's upstream UDP source port after `pid_before` is written and drops all replies to the old port. Watch the shell PID remain identical before and after the switch.
+
+## 4. Scoped Ephemeral AI Grants & Signed Audit Verification
+
+![A 5-minute Mote grant scoped to uname permits uname -sr, blocks id, and verifies the Ed25519 hash-chained audit log](../../assets/mote-grant.gif)
+
+---
+
+## Record All Four Demos Locally
+
+Use a Unix machine with Bash, Python 3.9+, [VHS](https://github.com/charmbracelet/vhs), `ttyd`, FFmpeg, and Chrome or Chromium. From the repository root:
 
 ```sh
 (cd rust && cargo build --release --locked)
 ./docs/demos/record-all.sh
 ```
 
-Find the GIFs in `rust/target/demos/` or set `MOTE_DEMO_OUT`. The runner prefers the checkout's release binary and checks for `mote help auth`. Each tape runs [loopback.py](loopback.py) against a real daemon on ephemeral `127.0.0.1` ports. The harness uses an isolated home, temporary keys and an empty client configuration. It writes a completion marker only after the scenario succeeds. A recording without its marker fails the run.
+Recordings are written to `rust/target/demos/` (or set `MOTE_DEMO_OUT`). Each tape runs in its own isolated temporary `$HOME` using [demo_env.py](demo_env.py) for hidden background fixture setup (ephemeral loopback daemon, `~/.ssh/config` `Host prod` alias, and UDP NAT-rebind relay), and fails if its post-run verification assertions do not pass.
 
-| Tape | What to watch |
-| --- | --- |
-| [01 · QR pairing](01-qr-pairing.tape) | Pair and join consume a fresh invitation. The authorized key appears in `mote auth list` and the client runs `uname -s`. Automatic approval is for this disposable loopback demo only. |
-| [02 · Roaming log flood](02-roaming-log-flood.tape) | A UDP relay changes its upstream source port, drops the old return path and checks for a reply on the new port. The harness also checks the daemon’s UDP event and the two PID files. This simulates NAT rebinding on one machine. |
-| [03 · Grant guardrail](03-ai-grant-guardrail.tape) | A 60-second grant permits `uname -s` and denies `id`. The CLI may show EOF or a reset on denial. Look for `exec_denied` in the real log and the result of `mote audit verify`. The bearer value stays out of the recording. |
-
-To see the pairing or grant flow without VHS, put the source-built `mote` on `PATH` and run `python3 docs/demos/loopback.py pair` or `python3 docs/demos/loopback.py grant`. Never record production credentials, live invitations or private session output.
+| Tape | Output GIF | What it verifies |
+| --- | --- | --- |
+| [00 · Hero overview](00-hero-overview.tape) | `assets/mote-demo.gif` | `mote pair` QR invite → `mote join` → zero-flag `mote prod` exec & `mote cp` → `mote bench` |
+| [01 · QR pairing](01-qr-pairing.tape) | `assets/mote-pairing.gif` | `mote pair` → `mote join` → `mote auth list` → PQ `mote prod` exec |
+| [02 · Roaming log flood](02-roaming-log-flood.tape) | `assets/mote-roaming.gif` | Live UDP shell PID identical across 2,000-line burst + UDP port migration + `udp_pty_open` audit event |
+| [03 · Grant guardrail](03-ai-grant-guardrail.tape) | `assets/mote-grant.gif` | Scoped 5-min `mote grant` allows `uname -sr`, denies `id` (`exec_denied`), and passes `mote audit verify` |
