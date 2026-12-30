@@ -559,7 +559,7 @@ pub const fn owner_label(owner: u8) -> &'static str {
     }
 }
 
-pub(crate) fn push_json_escaped(out: &mut String, s: &str) {
+pub fn push_json_escaped(out: &mut String, s: &str) {
     out.push('"');
     let b = s.as_bytes();
     let mut start = 0usize;
@@ -603,7 +603,19 @@ pub fn format_agent_record_json(
     cwd: &str,
     screen_text: &str,
 ) -> String {
-    let mut s = String::with_capacity(96 + session.len() + cwd.len() + screen_text.len());
+    format_agent_record_json_full(session, gen, owner, cwd, screen_text, None)
+}
+
+#[inline(never)]
+pub fn format_agent_record_json_full(
+    session: &str,
+    gen: u64,
+    owner: u8,
+    cwd: &str,
+    screen_text: &str,
+    exit_code: Option<u32>,
+) -> String {
+    let mut s = String::with_capacity(112 + session.len() + cwd.len() + screen_text.len());
     s.push_str("{\"protocol\":\"mote/2\",\"session\":");
     push_json_escaped(&mut s, session);
     s.push_str(",\"gen\":");
@@ -612,6 +624,10 @@ pub fn format_agent_record_json(
     push_json_escaped(&mut s, owner_label(owner));
     s.push_str(",\"cwd\":");
     push_json_escaped(&mut s, cwd);
+    if let Some(code) = exit_code {
+        s.push_str(",\"exit_code\":");
+        crate::v03_ops::push_u64_str(&mut s, code as u64);
+    }
     s.push_str(",\"screen_text\":");
     push_json_escaped(&mut s, screen_text);
     s.push('}');

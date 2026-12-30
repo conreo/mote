@@ -20,6 +20,7 @@ use mote::daemon::{
 };
 use mote::dict::compress_raw_no_dict;
 use mote::mote2_crypto::{Mote2CryptoError, MoteCert, CAP_READ_ONLY};
+use mote::mote2_features::push_json_escaped;
 use mote::pairing::{
     decode_ephemeral_grant, mint_ephemeral_grant, run_pair_join, run_pair_server,
     PairServerOptions, GRANT_DEFAULT_TTL_SECS, PAIR_DEFAULT_TTL_SECS,
@@ -28,12 +29,15 @@ use mote::mote2_runtime::{
     bench_pq_handshake_pair, load_authorized_keys_any, load_authorized_keys_full,
     load_identity_any, read_text_file_bounded, run_mote2_benchmark_report,
     run_mote2_tcp_exec_client_with_options, run_mote2_tcp_exec_server, sort_u64_small,
-    MAX_EXEC_CAPTURE_BYTES,
+    LogicalKnownHostsGuard, MAX_EXEC_CAPTURE_BYTES,
 };
 use mote::openssh_compat::{
-    format_openssh_ed25519_pub, format_openssh_fingerprint_sha256, lookup_known_host_ed25519,
-    parse_target_spec, resolve_ssh_config, ssh_agent_list_identities, verify_known_hosts,
-    AgentIdentity, OpenSshError,
+    append_known_hosts_ed25519_atomic_checked, format_openssh_ed25519_pub,
+    format_openssh_fingerprint_sha256, format_openssh_sk_ed25519_pub,
+    format_openssh_sk_fingerprint_sha256, lookup_known_host_ed25519,
+    parse_openssh_sk_ed25519_key_handle_pub, parse_target_spec, read_known_hosts_strict,
+    resolve_ssh_config, ssh_agent_list_identities, verify_known_hosts_unique, AgentIdentity,
+    OpenSshError,
 };
 use mote::privsep::{read_privsep_bootstrap_from_stdin, spawn_exec_broker, spawn_privsep_worker};
 use mote::pty_sys::resolve_default_shell;
@@ -244,6 +248,7 @@ struct CommonSshOpts<'a> {
     key: Option<&'a str>,
     server_pub: Option<&'a str>,
     port: Option<u16>,
+    tcp_port: Option<u16>,
     cert: Option<&'a str>,
     jump: Option<&'a str>,
     jump_pub: Option<&'a str>,
@@ -272,6 +277,7 @@ impl<'a> CommonSshOpts<'a> {
             "-i" | "--key" => self.key = Some(next_opt(args, i)?),
             "--server-pub" => self.server_pub = Some(next_opt(args, i)?),
             "-p" | "--port" => self.port = Some(parse_u16_arg(next_opt(args, i)?)?),
+            "--tcp-port" => self.tcp_port = Some(parse_u16_arg(next_opt(args, i)?)?),
             "--cert" => self.cert = Some(next_opt(args, i)?),
             "-J" | "--jump" => self.jump = Some(next_opt(args, i)?),
             "--jump-pub" => self.jump_pub = Some(next_opt(args, i)?),
@@ -316,6 +322,8 @@ fn resolve_ssh_style_target(
         p
     } else if has_explicit_port {
         parsed.port
+    } else if default_port == 4443 && opts.tcp_port.is_some() {
+        opts.tcp_port.unwrap()
     } else if let Some(c) = cfg
         .as_ref()
         .filter(|c| c.port != 0 && c.port != 22 && c.port != 4242)
@@ -362,22 +370,85 @@ fn resolve_ssh_style_target(
             .map(PathBuf::from)
             .or_else(|| home.map(|h| Path::new(&h).join(".ssh").join("known_hosts")))
             .ok_or("no --server-pub provided and no known_hosts found")?;
-        let kh_text = read_text_file_bounded(&kh_path, MAX_CONFIG_FILE_BYTES).unwrap_or_default();
+        let kh_text = read_known_hosts_strict(&kh_path)?;
+        // Companion TCP port for UDP interactive shells (used by fallback AND TOFU probe).
+        // For TCP-only commands (default_port != 4242), always probe and pin only the resolved destination `port`.
+        let companion_tcp_port = if default_port == 4242 {
+            opts.tcp_port.unwrap_or(4443)
+        } else {
+            port
+        };
         match lookup_known_host_ed25519(&kh_text, &host, port)? {
-            Some(pk) => pk,
+            Some(pk) => {
+                // Always verify the companion TCP port against known_hosts before allowing UDP->TCP
+                // fallback so an @revoked, mismatched, or conflicting TCP pin can NEVER be bypassed!
+                if default_port == 4242 && companion_tcp_port != port {
+                    match verify_known_hosts_unique(&kh_text, &host, companion_tcp_port, &pk) {
+                        Ok(()) => {}
+                        Err(OpenSshError::UnknownHostKey) => {
+                            if opts.tofu {
+                                // Require the existing UDP pin to STILL be present and match `pk`
+                                // under the directory lock before silently repairing TCP trust
+                                // (fails closed on concurrent deletion, truncation, revocation, or replacement).
+                                append_known_hosts_ed25519_atomic_checked(
+                                    &kh_path,
+                                    &host,
+                                    &[port],
+                                    &[companion_tcp_port],
+                                    &pk,
+                                )?;
+                            }
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                pk
+            }
             None if opts.tofu => {
                 // TOFU probes run strictly over TCP (zero UDP reflection/amplification surface).
-                let tcp_port = if default_port == 4242 && port == 4242 {
-                    4443
-                } else {
-                    port
-                };
-                let tcp_target = format_host_port(&host, tcp_port);
-                let probed = probe_server_pub_tcp(&tcp_target, tcp_port)?;
-                match verify_known_hosts(&kh_text, &host, port, &probed) {
-                    Ok(()) => probed,
+                let tcp_target = format_host_port(&host, companion_tcp_port);
+                let probed = probe_server_pub_tcp(&tcp_target, companion_tcp_port)?;
+                if companion_tcp_port != port {
+                    match verify_known_hosts_unique(&kh_text, &host, companion_tcp_port, &probed) {
+                        Ok(()) | Err(OpenSshError::UnknownHostKey) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                match verify_known_hosts_unique(&kh_text, &host, port, &probed) {
+                    Ok(()) => {
+                        if companion_tcp_port != port
+                            && matches!(
+                                verify_known_hosts_unique(
+                                    &kh_text,
+                                    &host,
+                                    companion_tcp_port,
+                                    &probed
+                                ),
+                                Err(OpenSshError::UnknownHostKey)
+                            )
+                        {
+                            append_known_hosts_ed25519_atomic_checked(
+                                &kh_path,
+                                &host,
+                                &[port],
+                                &[companion_tcp_port],
+                                &probed,
+                            )?;
+                        }
+                        probed
+                    }
                     Err(OpenSshError::UnknownHostKey) => {
-                        tofu_confirm_and_save(&kh_path, &host, port, &probed, false)?;
+                        if companion_tcp_port != port {
+                            mote::v03_ops::tofu_confirm_and_save_ports(
+                                &kh_path,
+                                &host,
+                                &[port, companion_tcp_port],
+                                &probed,
+                                false,
+                            )?;
+                        } else {
+                            tofu_confirm_and_save(&kh_path, &host, port, &probed, false)?;
+                        }
                         probed
                     }
                     Err(e) => return Err(e.into()),
@@ -400,12 +471,18 @@ fn resolve_ssh_style_target(
     })
 }
 
-struct JumpGuard(Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>);
+struct JumpGuard(
+    Option<(
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+        LogicalKnownHostsGuard,
+    )>,
+);
 
 impl Drop for JumpGuard {
     #[inline(never)]
     fn drop(&mut self) {
-        if let Some((stop, handle)) = self.0.take() {
+        if let Some((stop, handle, _kh_guard)) = self.0.take() {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = handle.join();
         }
@@ -425,6 +502,7 @@ fn resolve_jump_target(
         key: opts.key,
         server_pub: opts.jump_pub,
         port: None,
+        tcp_port: None,
         cert: opts.cert,
         jump: None,
         jump_pub: None,
@@ -440,7 +518,11 @@ fn resolve_jump_target(
         &r.host,
         r.port,
     )?;
-    Ok((fmt_sock_addr(local_addr), JumpGuard(Some((stop, handle)))))
+    let kh_guard = LogicalKnownHostsGuard::enter(local_addr, r.host.clone(), r.port);
+    Ok((
+        fmt_sock_addr(local_addr),
+        JumpGuard(Some((stop, handle, kh_guard))),
+    ))
 }
 
 #[cold]
@@ -796,23 +878,23 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
     let mut privsep = false;
     let mut shell = resolve_default_shell();
 
-    let usage = "usage: mote daemon --key <f> --auth <f> [--ca <f>]";
+    let usage = "usage: mote daemon --host-key <f> [--auth <f>] [--trusted-ca <f>]";
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--udp" => udp_bind = Some(parse_sock_addr(next_opt(args, &mut i)?)?),
+            "--udp" | "--listen-udp" => udp_bind = Some(parse_sock_addr(next_opt(args, &mut i)?)?),
             "--no-udp" => {
                 udp_bind = None;
                 i += 1;
             }
-            "--tcp" => tcp_bind = Some(parse_sock_addr(next_opt(args, &mut i)?)?),
+            "--tcp" | "--listen-tcp" => tcp_bind = Some(parse_sock_addr(next_opt(args, &mut i)?)?),
             "--no-tcp" => {
                 tcp_bind = None;
                 i += 1;
             }
-            "--key" | "-k" => key_path = Some(next_opt(args, &mut i)?),
+            "--key" | "--host-key" | "-k" => key_path = Some(next_opt(args, &mut i)?),
             "--auth" | "-a" => auth_path = Some(next_opt(args, &mut i)?),
-            "--ca" => ca_path = Some(next_opt(args, &mut i)?),
+            "--ca" | "--trusted-ca" => ca_path = Some(next_opt(args, &mut i)?),
             "--audit-log" => audit_log_path = Some(PathBuf::from(next_opt(args, &mut i)?)),
             "--run-as" => run_as_user = Some(next_opt(args, &mut i)?.to_owned()),
             "--sandbox" => {
@@ -829,7 +911,24 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
     }
     let kp = key_path.ok_or(usage)?;
     if auth_path.is_none() && ca_path.is_none() {
-        return Err(CliErr::Msg("daemon requires --auth <f> and/or --ca <f>"));
+        return Err(CliErr::Msg(
+            "daemon requires --auth <f> and/or --trusted-ca <f>",
+        ));
+    }
+    if udp_bind.is_none() && tcp_bind.is_none() {
+        return Err(CliErr::Msg(
+            "daemon cannot disable both UDP and TCP listeners (--no-udp --no-tcp)",
+        ));
+    }
+    if sandbox && privsep {
+        return Err(CliErr::Msg(
+            "--sandbox and --privsep are mutually exclusive (use --sandbox for interactive PTYs, or --privsep for non-PTY restricted mode)",
+        ));
+    }
+    if privsep && run_as_user.is_some() {
+        return Err(CliErr::Msg(
+            "--privsep cannot be combined with --run-as (start the monitor as the target user via systemd User= or sudo -u)",
+        ));
     }
 
     // Monitor parent process for `--privsep`: disables core dumps, starts the Monitor exec broker,
@@ -1118,9 +1217,24 @@ fn cmd_forward(args: &[String]) -> Result<ExitCode, CliErr> {
             continue;
         }
         match args[i].as_str() {
-            "-L" => local_spec = Some(next_opt(args, &mut i)?),
-            "-R" => remote_spec = Some(next_opt(args, &mut i)?),
-            "-D" => socks_spec = Some(next_opt(args, &mut i)?),
+            "-L" => {
+                if local_spec.is_some() || remote_spec.is_some() || socks_spec.is_some() {
+                    return Err(CliErr::Msg("specify only one of -L, -R, or -D per invocation"));
+                }
+                local_spec = Some(next_opt(args, &mut i)?);
+            }
+            "-R" => {
+                if local_spec.is_some() || remote_spec.is_some() || socks_spec.is_some() {
+                    return Err(CliErr::Msg("specify only one of -L, -R, or -D per invocation"));
+                }
+                remote_spec = Some(next_opt(args, &mut i)?);
+            }
+            "-D" => {
+                if local_spec.is_some() || remote_spec.is_some() || socks_spec.is_some() {
+                    return Err(CliErr::Msg("specify only one of -L, -R, or -D per invocation"));
+                }
+                socks_spec = Some(next_opt(args, &mut i)?);
+            }
             other if host_arg.is_none() => {
                 host_arg = Some(other);
                 i += 1;
@@ -1148,7 +1262,7 @@ fn cmd_cert(args: &[String]) -> Result<ExitCode, CliErr> {
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--ca" => ca_key_path = Some(next_opt(args, &mut i)?),
+                    "--ca" | "--ca-key" => ca_key_path = Some(next_opt(args, &mut i)?),
                     "--subject" => subject_arg = Some(next_opt(args, &mut i)?),
                     "--ttl" => {
                         ttl_secs = next_opt(args, &mut i)?
@@ -1249,10 +1363,9 @@ fn cmd_audit(args: &[String]) -> Result<ExitCode, CliErr> {
 #[inline(never)]
 fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut opts = CommonSshOpts::default();
-    let mut tcp_port_opt: Option<u16> = None;
     let mut force_tcp = false;
     let mut raw_pty = false;
-    let mut session = "main";
+    let mut session_opt: Option<&str> = None;
     let mut local_fwd: Option<&str> = None;
     let mut remote_fwd: Option<&str> = None;
     let mut socks_fwd: Option<&str> = None;
@@ -1284,11 +1397,25 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
                 force_tcp = true;
                 i += 1;
             }
-            "--tcp-port" => tcp_port_opt = Some(parse_u16_arg(next_opt(args, &mut i)?)?),
-            "-s" | "--session" => session = next_opt(args, &mut i)?,
-            "-L" => local_fwd = Some(next_opt(args, &mut i)?),
-            "-R" => remote_fwd = Some(next_opt(args, &mut i)?),
-            "-D" => socks_fwd = Some(next_opt(args, &mut i)?),
+            "-s" | "--session" => session_opt = Some(next_opt(args, &mut i)?),
+            "-L" => {
+                if local_fwd.is_some() || remote_fwd.is_some() || socks_fwd.is_some() {
+                    return Err(CliErr::Msg("specify only one of -L, -R, or -D per invocation"));
+                }
+                local_fwd = Some(next_opt(args, &mut i)?);
+            }
+            "-R" => {
+                if local_fwd.is_some() || remote_fwd.is_some() || socks_fwd.is_some() {
+                    return Err(CliErr::Msg("specify only one of -L, -R, or -D per invocation"));
+                }
+                remote_fwd = Some(next_opt(args, &mut i)?);
+            }
+            "-D" => {
+                if local_fwd.is_some() || remote_fwd.is_some() || socks_fwd.is_some() {
+                    return Err(CliErr::Msg("specify only one of -L, -R, or -D per invocation"));
+                }
+                socks_fwd = Some(next_opt(args, &mut i)?);
+            }
             "-h" | "--help" => {
                 print_usage();
                 return Ok(ExitCode::SUCCESS);
@@ -1312,11 +1439,44 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
         print_usage();
         return Ok(ExitCode::from(2));
     };
-    if local_fwd.is_some() || remote_fwd.is_some() || socks_fwd.is_some() {
+    let has_fwd = local_fwd.is_some() || remote_fwd.is_some() || socks_fwd.is_some();
+    let is_exec = !cmd_parts.is_empty();
+    let has_explicit_session = session_opt.is_some();
+    let session = session_opt.unwrap_or("main");
+    if has_fwd && is_exec {
+        return Err(CliErr::Msg(
+            "port forwarding (-L/-R/-D) cannot be combined with a remote command",
+        ));
+    }
+    if has_fwd && raw_pty {
+        return Err(CliErr::Msg(
+            "--raw PTY mode cannot be combined with port forwarding (-L/-R/-D)",
+        ));
+    }
+    if has_fwd && has_explicit_session {
+        return Err(CliErr::Msg(
+            "-s/--session cannot be combined with port forwarding (-L/-R/-D)",
+        ));
+    }
+    if raw_pty && is_exec {
+        return Err(CliErr::Msg(
+            "--raw PTY mode cannot be combined with a non-interactive command",
+        ));
+    }
+    if raw_pty && has_explicit_session {
+        return Err(CliErr::Msg(
+            "-s/--session cannot be combined with --raw PTY mode",
+        ));
+    }
+    if is_exec && has_explicit_session {
+        return Err(CliErr::Msg(
+            "-s/--session cannot be combined with a non-interactive command",
+        ));
+    }
+    if has_fwd {
         return run_forward_resolved(local_fwd, remote_fwd, socks_fwd, harg, &opts);
     }
 
-    let is_exec = !cmd_parts.is_empty();
     let use_tcp = is_exec || force_tcp || opts.jump.is_some();
     let default_port = if use_tcp { 4443 } else { 4242 };
     let (r, target, _jump) = resolve_with_jump(harg, default_port, &opts)?;
@@ -1349,7 +1509,7 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
             &r.cert_bytes,
         )?
     } else {
-        let fallback_target = format_host_port(&r.host, tcp_port_opt.unwrap_or(4443));
+        let fallback_target = format_host_port(&r.host, opts.tcp_port.unwrap_or(4443));
         run_live_client_with_cert(
             &target,
             &r.key_or_agent,
@@ -1377,11 +1537,11 @@ fn cmd_pair(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--key" => {
-                key_path = Some(args.get(i + 1).ok_or("--key requires a path")?);
+            "-k" | "--key" | "--host-key" => {
+                key_path = Some(args.get(i + 1).ok_or("--host-key requires a path")?);
                 i += 2;
             }
-            "--auth" => {
+            "-a" | "--auth" => {
                 auth_path = Some(args.get(i + 1).ok_or("--auth requires a path")?);
                 i += 2;
             }
@@ -1491,7 +1651,26 @@ fn cmd_join(args: &[String]) -> Result<ExitCode, CliErr> {
     }
     let uri = uri.ok_or("usage: mote join <mote://pair?...> [--key <file>] [--name <label>]")?;
     let custom_key = key_path.is_some();
-    let kp = key_path.unwrap_or_else(|| {
+    let custom_kh = kh_path.is_some();
+    // Honor matching ~/.ssh/config IdentityFile for the invite host so `join`, `id HOST`,
+    // and `mote HOST` always enroll and use the same identity.
+    let cfg_key = mote::pairing::PairInvite::parse_uri(uri)
+        .ok()
+        .and_then(|inv| parse_target_spec(&inv.host_port, 4449).ok())
+        .and_then(|pt| {
+            let home = home_dir()?;
+            let txt = read_text_file_bounded(
+                &Path::new(&home).join(".ssh").join("config"),
+                MAX_CONFIG_FILE_BYTES,
+            )?;
+            let c = resolve_ssh_config(&txt, &pt.host);
+            if c.identity_file.is_empty() {
+                None
+            } else {
+                Some(expand_tilde(&c.identity_file))
+            }
+        });
+    let kp = key_path.or(cfg_key).unwrap_or_else(|| {
         let mote_ed = expand_tilde("~/.mote/id_ed25519");
         let ssh_ed = expand_tilde("~/.ssh/id_ed25519");
         if Path::new(&mote_ed).exists() {
@@ -1511,16 +1690,37 @@ fn cmd_join(args: &[String]) -> Result<ExitCode, CliErr> {
         .unwrap_or_else(|| expand_tilde("~/.ssh/known_hosts"));
     let res = run_pair_join(uri, Path::new(&kp), Some(Path::new(&kh)), &label)?;
     let t = Theme::stdout();
+    let shell_quote = |s: &str| -> String {
+        if s.bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b'$' | b'\\' | b'`'))
+        {
+            format!("'{}'", s.replace('\'', "'\\''"))
+        } else {
+            s.to_owned()
+        }
+    };
     let host_connect = if res.daemon_udp_port == 4242 {
         res.host.clone()
     } else {
         format_host_port(&res.host, res.daemon_udp_port)
     };
-    let connect_cmd = if custom_key {
-        format!("mote -i {kp} {host_connect}")
-    } else {
-        format!("mote {host_connect}")
-    };
+    let mut connect_cmd = String::new();
+    if custom_kh {
+        connect_cmd.push_str("MOTE_KNOWN_HOSTS=");
+        connect_cmd.push_str(&shell_quote(&kh));
+        connect_cmd.push(' ');
+    }
+    connect_cmd.push_str("mote");
+    if custom_key {
+        connect_cmd.push_str(" -i ");
+        connect_cmd.push_str(&shell_quote(&kp));
+    }
+    if res.daemon_tcp_port != 0 && res.daemon_tcp_port != 4443 {
+        connect_cmd.push_str(" --tcp-port ");
+        push_u64_str(&mut connect_cmd, res.daemon_tcp_port as u64);
+    }
+    connect_cmd.push(' ');
+    connect_cmd.push_str(&host_connect);
     println!(
         "{g}✓{r} {b}Paired with {host}!{r}",
         g = t.green(),
@@ -1581,10 +1781,15 @@ fn cmd_keygen(args: &[String]) -> Result<ExitCode, CliErr> {
 #[inline(never)]
 fn cmd_id(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut explicit: Option<String> = None;
+    let mut host_arg: Option<&str> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-i" | "--key" => explicit = Some(expand_tilde(next_opt(args, &mut i)?)),
+            other if host_arg.is_none() && !other.starts_with('-') => {
+                host_arg = Some(other);
+                i += 1;
+            }
             _ => {
                 print_subcommand_help("id");
                 return Ok(ExitCode::from(2));
@@ -1605,7 +1810,7 @@ fn cmd_id(args: &[String]) -> Result<ExitCode, CliErr> {
         let d = decode_ephemeral_grant(&tok, now_s)?;
         let fp = format_openssh_fingerprint_sha256(&d.cert.subject_pub);
         println!(
-            "{a}Active identity{r} {d}(MOTE_GRANT ephemeral RAM-only cert){r}",
+            "{a}Active identity{r} {d}(MOTE_GRANT ephemeral bearer cert){r}",
             a = t.accent(),
             d = t.dim(),
             r = t.reset(),
@@ -1622,7 +1827,22 @@ fn cmd_id(args: &[String]) -> Result<ExitCode, CliErr> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let source = match explicit {
+    let cfg_key = host_arg.and_then(|h| {
+        let parsed = parse_target_spec(h, 4242).ok()?;
+        let home = home_dir()?;
+        let txt = read_text_file_bounded(
+            &Path::new(&home).join(".ssh").join("config"),
+            MAX_CONFIG_FILE_BYTES,
+        )?;
+        let c = resolve_ssh_config(&txt, &parsed.host);
+        if c.identity_file.is_empty() {
+            None
+        } else {
+            Some(expand_tilde(&c.identity_file))
+        }
+    });
+
+    let source = match explicit.or(cfg_key) {
         Some(k) => k,
         None => select_default_identity(false)?,
     };
@@ -1633,34 +1853,73 @@ fn cmd_id(args: &[String]) -> Result<ExitCode, CliErr> {
             .into_iter()
             .next()
             .ok_or("no Ed25519 or SK key in ssh-agent")?;
-        let (kind, pub_k) = match first {
-            AgentIdentity::Ed25519(pk) => ("ssh-agent (Ed25519)", pk),
-            AgentIdentity::SkEd25519(sk) => ("ssh-agent (FIDO2 SK-Ed25519)", sk.pub_key),
-        };
-        let fp = format_openssh_fingerprint_sha256(&pub_k);
-        println!("{a}Active identity{r} {d}({kind}){r}", a = t.accent(), d = t.dim(), r = t.reset());
-        println!("{}", render_key_identicon(&pub_k, t));
-        println!("  {d}Source:{r}      {sock}", d = t.dim(), r = t.reset());
-        println!("  {d}Fingerprint:{r} {c}{fp}{r}", d = t.dim(), c = t.cyan(), r = t.reset());
-        println!(
-            "  {d}Public key:{r}  {}",
-            format_openssh_ed25519_pub(&pub_k, "mote"),
-            d = t.dim(),
-            r = t.reset(),
-        );
+        match first {
+            AgentIdentity::Ed25519(pk) => {
+                let fp = format_openssh_fingerprint_sha256(&pk);
+                println!(
+                    "{a}Active identity{r} {d}(ssh-agent · Ed25519){r}",
+                    a = t.accent(),
+                    d = t.dim(),
+                    r = t.reset()
+                );
+                println!("{}", render_key_identicon(&pk, t));
+                println!("  {d}Source:{r}      {sock}", d = t.dim(), r = t.reset());
+                println!("  {d}Fingerprint:{r} {c}{fp}{r}", d = t.dim(), c = t.cyan(), r = t.reset());
+                println!(
+                    "  {d}Public key:{r}  {}",
+                    format_openssh_ed25519_pub(&pk, "mote"),
+                    d = t.dim(),
+                    r = t.reset(),
+                );
+            }
+            AgentIdentity::SkEd25519(sk) => {
+                let fp = format_openssh_sk_fingerprint_sha256(&sk.pub_key, &sk.application)?;
+                let pub_line = format_openssh_sk_ed25519_pub(&sk.pub_key, &sk.application, "mote")?;
+                println!(
+                    "{a}Active identity{r} {d}(ssh-agent · FIDO2 SK-Ed25519){r}",
+                    a = t.accent(),
+                    d = t.dim(),
+                    r = t.reset()
+                );
+                println!("{}", render_key_identicon(&sk.pub_key, t));
+                println!("  {d}Source:{r}      {sock}", d = t.dim(), r = t.reset());
+                println!("  {d}Application:{r} {}", sk.application, d = t.dim(), r = t.reset());
+                println!("  {d}Fingerprint:{r} {c}{fp}{r}", d = t.dim(), c = t.cyan(), r = t.reset());
+                println!("  {d}Public key:{r}  {pub_line}", d = t.dim(), r = t.reset());
+            }
+        }
     } else {
-        let id = load_identity_any(&source)?;
-        let fp = format_openssh_fingerprint_sha256(&id.public);
-        println!("{a}Active identity{r}", a = t.accent(), r = t.reset());
-        println!("{}", render_key_identicon(&id.public, t));
-        println!("  {d}Path:{r}        {source}", d = t.dim(), r = t.reset());
-        println!("  {d}Fingerprint:{r} {c}{fp}{r}", d = t.dim(), c = t.cyan(), r = t.reset());
-        println!(
-            "  {d}Public key:{r}  {}",
-            format_openssh_ed25519_pub(&id.public, "mote"),
-            d = t.dim(),
-            r = t.reset(),
-        );
+        // Check FIDO2 sk-ssh-ed25519 key-handle file before software identity loader
+        let sk_opt = read_text_file_bounded(Path::new(&source), 65_536)
+            .and_then(|txt| parse_openssh_sk_ed25519_key_handle_pub(&txt).ok());
+        if let Some(sk) = sk_opt {
+            let fp = format_openssh_sk_fingerprint_sha256(&sk.pub_key, &sk.application)?;
+            let pub_line = format_openssh_sk_ed25519_pub(&sk.pub_key, &sk.application, "mote")?;
+            println!(
+                "{a}Active identity{r} {d}(FIDO2 SK-Ed25519 key handle · signs via ssh-agent){r}",
+                a = t.accent(),
+                d = t.dim(),
+                r = t.reset()
+            );
+            println!("{}", render_key_identicon(&sk.pub_key, t));
+            println!("  {d}Path:{r}        {source}", d = t.dim(), r = t.reset());
+            println!("  {d}Application:{r} {}", sk.application, d = t.dim(), r = t.reset());
+            println!("  {d}Fingerprint:{r} {c}{fp}{r}", d = t.dim(), c = t.cyan(), r = t.reset());
+            println!("  {d}Public key:{r}  {pub_line}", d = t.dim(), r = t.reset());
+        } else {
+            let id = load_identity_any(&source)?;
+            let fp = format_openssh_fingerprint_sha256(&id.public);
+            println!("{a}Active identity{r}", a = t.accent(), r = t.reset());
+            println!("{}", render_key_identicon(&id.public, t));
+            println!("  {d}Path:{r}        {source}", d = t.dim(), r = t.reset());
+            println!("  {d}Fingerprint:{r} {c}{fp}{r}", d = t.dim(), c = t.cyan(), r = t.reset());
+            println!(
+                "  {d}Public key:{r}  {}",
+                format_openssh_ed25519_pub(&id.public, "mote"),
+                d = t.dim(),
+                r = t.reset(),
+            );
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1707,8 +1966,8 @@ fn cmd_grant(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--ca" => {
-                ca_path = Some(args.get(i + 1).ok_or("--ca requires a key path")?);
+            "--ca" | "--ca-key" => {
+                ca_path = Some(args.get(i + 1).ok_or("--ca-key requires a key path")?);
                 i += 2;
             }
             "--ttl" => {
@@ -1744,24 +2003,41 @@ fn cmd_grant(args: &[String]) -> Result<ExitCode, CliErr> {
     ))?;
     let (grant_str, cert) = mint_ephemeral_grant(&ca_key, ttl_secs, caps_mask, cmd_prefix)?;
     if json_out {
-        println!(
-            "{{\"grant\":\"{}\",\"serial\":{},\"valid_before\":{},\"caps\":\"{}\",\"cmd_prefix\":\"{}\"}}",
-            &*grant_str,
-            cert.serial,
-            cert.valid_before_s,
-            format_caps_mask(cert.caps_mask),
-            cert.allowed_cmd_prefix
-        );
+        let mut s = String::with_capacity(160 + grant_str.len() + cert.allowed_cmd_prefix.len());
+        s.push_str("{\"grant\":");
+        push_json_escaped(&mut s, &grant_str);
+        s.push_str(",\"serial\":");
+        push_u64_str(&mut s, cert.serial);
+        s.push_str(",\"valid_before\":");
+        push_u64_str(&mut s, cert.valid_before_s);
+        s.push_str(",\"caps\":");
+        push_json_escaped(&mut s, &format_caps_mask(cert.caps_mask));
+        s.push_str(",\"cmd_prefix\":");
+        push_json_escaped(&mut s, &cert.allowed_cmd_prefix);
+        s.push('}');
+        println!("{s}");
     } else {
         println!("{}", &*grant_str);
         eprintln!(
-            "Issued ephemeral grant (serial={}, ttl={}s, caps={}). Use via: MOTE_GRANT='...' mote <host>",
+            "Issued ephemeral grant (serial={}, ttl={}s, caps={}). Treat as a bearer secret; run command-scoped: MOTE_GRANT='...' mote <host>",
             cert.serial,
             ttl_secs,
             format_caps_mask(cert.caps_mask)
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn args_request_help(args: &[String]) -> bool {
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        if a == "-h" || a == "--help" {
+            return true;
+        }
+    }
+    false
 }
 
 #[cold]
@@ -1777,32 +2053,52 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
             return Ok(ExitCode::SUCCESS);
         }
         "help" => {
+            if args.len() > 2 {
+                print_error_with_hints(
+                    "usage: mote help [command] (pass a single command name)",
+                );
+                return Ok(ExitCode::from(2));
+            }
             if let Some(sub) = args.get(1) {
-                if !print_subcommand_help(sub) {
+                if sub == "-h" || sub == "--help" || sub == "help" {
                     print_main_help();
+                    return Ok(ExitCode::SUCCESS);
+                }
+                if !print_subcommand_help(sub) {
+                    print_error_with_hints(&format!(
+                        "unknown help topic '{sub}' (run `mote --help` to list commands)"
+                    ));
+                    return Ok(ExitCode::from(2));
                 }
             } else {
                 print_main_help();
             }
             return Ok(ExitCode::SUCCESS);
         }
-        "-V" | "--version" | "version" => {
+        "-V" | "--version" => {
             println!(
                 "mote {} (ML-KEM-768 + X25519 + Ed25519 + ChaCha20-Poly1305)",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(ExitCode::SUCCESS);
         }
-        "bench" => {
-            run_benchmark_report()?;
+        "version" if !args_request_help(&args[1..]) => {
+            println!(
+                "mote {} (ML-KEM-768 + X25519 + Ed25519 + ChaCha20-Poly1305)",
+                env!("CARGO_PKG_VERSION")
+            );
             return Ok(ExitCode::SUCCESS);
         }
-        sub if args.get(1).is_some_and(|a| a == "-h" || a == "--help") => {
+        sub if args_request_help(&args[1..]) => {
             if print_subcommand_help(sub) {
                 return Ok(ExitCode::SUCCESS);
             }
         }
         _ => {}
+    }
+    if args[0] == "bench" {
+        run_benchmark_report()?;
+        return Ok(ExitCode::SUCCESS);
     }
     match args[0].as_str() {
         "daemon" => cmd_daemon(&args[1..], false),
@@ -1848,8 +2144,10 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
             Ok(ExitCode::SUCCESS)
         }
         "exec" => {
-            if args.len() < 5 {
-                return Err(CliErr::Msg("usage: mote exec <host:port> <key|agent> <pub_hex> <cmd>"));
+            if args.len() != 5 {
+                return Err(CliErr::Msg(
+                    "usage: mote exec <host:port> <key|agent> <pub_hex> <cmd> (quote multi-word commands, or use: mote <host> -- <cmd...>)",
+                ));
             }
             let expected_srv = parse_hex_32(&args[3])?;
             let stdin_data = read_piped_stdin_bounded()?;
@@ -1902,6 +2200,12 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    unsafe {
+        // Restore default SIGPIPE so piping `mote --help | head` or `mote bench | head -1`
+        // terminates cleanly instead of panicking with exit 134 on broken pipe.
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run_cli(&args) {
         Ok(code) => code,

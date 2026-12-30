@@ -222,12 +222,14 @@ fn live_pq_device_pairing_e2e_and_adversarial_security_checks() {
         server_pub: srv_pub,
         token: Zeroizing::new([0x33; 16]),
         expires_unix: now_unix_s().saturating_sub(5),
+        daemon_udp_port: 4242,
+        daemon_tcp_port: 4443,
     };
     assert!(run_pair_join(&expired.encode_uri().unwrap(), &client_key_path, None, "exp").is_err());
     assert!(sanitize_device_label("evil\nssh-ed25519 AAAA").is_err());
     assert!(sanitize_device_label("../escape").is_err());
 
-    // Verify revoked host key cannot be clobbered by join
+    // Verify revoked host key fails locally BEFORE contacting server (no partial-success auth)
     let rev_kh = tmp.join("revoked_kh");
     let rev_line = format!(
         "@revoked [127.0.0.1]:4443 {}\n",
@@ -237,7 +239,10 @@ fn live_pq_device_pairing_e2e_and_adversarial_security_checks() {
     let (rev_listener, rev_invite) =
         prepare_pair_session(lo_ephemeral, Some("127.0.0.1"), srv_pub, 60).unwrap();
     let rev_uri = rev_invite.encode_uri().unwrap();
-    let auth_c4 = auth_path.clone();
+    let auth_c4 = tmp.join("rev_auth_untouched");
+    let auth_c4_check = auth_c4.clone();
+    let stop_rev = Arc::new(AtomicBool::new(false));
+    let stop_rev_c = stop_rev.clone();
     let rev_h = std::thread::spawn(move || {
         serve_pair_once(
             rev_listener,
@@ -247,11 +252,16 @@ fn live_pq_device_pairing_e2e_and_adversarial_security_checks() {
             4242,
             4443,
             true,
-            None,
+            Some(&stop_rev_c),
         )
     });
     assert!(run_pair_join(&rev_uri, &client_key_path, Some(&rev_kh), "rev-test").is_err());
+    stop_rev.store(true, Ordering::Relaxed);
     let _ = rev_h.join();
+    assert!(
+        !auth_c4_check.exists(),
+        "server must not append authorized_keys when client known_hosts rejects host"
+    );
 
     // Also test append_known_host_ed25519 normal path still works
     let _ = append_known_host_ed25519(&tmp.join("kh_ok"), "example.internal", 4443, &srv_pub);
@@ -466,6 +476,544 @@ fn cp_remote_errors_return_readable_messages_not_eof() {
 }
 
 #[test]
+fn coherence_help_routing_stdout_conflicts_and_grant_caps() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_mote");
+
+    // 1. Every subcommand & nested subcommand --help must exit 0, write to stdout, and have zero side effects
+    for argv in [
+        vec!["--help"],
+        vec!["help", "--help"],
+        vec!["help", "-h"],
+        vec!["help", "version"],
+        vec!["bench", "--help"],
+        vec!["bench-v2", "--help"],
+        vec!["blob", "--help"],
+        vec!["blob", "fetch", "--help"],
+        vec!["cert", "issue", "--help"],
+        vec!["cert", "inspect", "--help"],
+        vec!["grant", "--help"],
+        vec!["grant", "inspect", "--help"],
+        vec!["audit", "verify", "--help"],
+        vec!["id", "--help"],
+        vec!["daemon", "--help"],
+        vec!["help", "pair"],
+    ] {
+        let out = Command::new(bin)
+            .args(&argv)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "help failed for {argv:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.trim().is_empty(),
+            "help for {argv:?} must write to stdout"
+        );
+        assert!(
+            !stdout.contains("2,000-line build log burst"),
+            "bench --help must not execute benchmark!"
+        );
+    }
+
+    // 2. Unknown help topic and trailing extra help args exit nonzero
+    for bad_h in [
+        vec!["help", "nonexistent_topic_xyz"],
+        vec!["help", "cert", "nonsense"],
+    ] {
+        let bad_help = Command::new(bin)
+            .args(&bad_h)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(!bad_help.status.success(), "{bad_h:?} must fail");
+    }
+
+    // 3. Incompatible daemon & client option combinations must be rejected fail-closed
+    for bad_args in [
+        vec!["daemon", "--host-key", "/dev/null", "--auth", "/dev/null", "--sandbox", "--privsep"],
+        vec!["daemon", "--host-key", "/dev/null", "--auth", "/dev/null", "--no-udp", "--no-tcp"],
+        vec!["daemon", "--host-key", "/dev/null", "--auth", "/dev/null", "--privsep", "--run-as", "nobody"],
+        vec!["-L", "8080:127.0.0.1:80", "-D", "1080", "127.0.0.1"],
+        vec!["-D", "1080", "127.0.0.1", "--", "echo", "hi"],
+        vec!["--raw", "-D", "1080", "127.0.0.1"],
+        vec!["--raw", "127.0.0.1", "--", "echo", "hi"],
+        vec!["-s", "work", "127.0.0.1", "--", "echo", "hi"],
+        vec!["-s", "main", "127.0.0.1", "--", "echo", "hi"],
+        vec!["-s", "work", "--raw", "127.0.0.1"],
+        vec!["-s", "main", "--raw", "127.0.0.1"],
+        vec!["-s", "main", "-D", "1080", "127.0.0.1"],
+    ] {
+        let out = Command::new(bin)
+            .args(&bad_args)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "conflicting args {bad_args:?} must be rejected"
+        );
+    }
+
+    // 4. `--caps all` includes CAP_READ_ONLY; both grant AND cert issue reject invalid --cmd-prefix
+    let all_caps = mote::v03_ops::parse_caps_csv("all").unwrap();
+    assert_ne!(all_caps & CAP_READ_ONLY, 0, "`all` must include CAP_READ_ONLY");
+    let ca_id = IdentityKey::from_seed([0xE4u8; 32]);
+    assert!(
+        mint_ephemeral_grant(&ca_id, 60, CAP_EXEC, "echo \"bad\"").is_err(),
+        "grant must reject unsafe shell punctuation at issuance"
+    );
+    assert!(
+        mint_ephemeral_grant(&ca_id, 60, CAP_EXEC, "echo hi; id").is_err(),
+        "grant must reject shell metacharacters at issuance"
+    );
+    let cert_tmp = std::env::temp_dir().join(format!("mote_bad_cert_{}.cert", std::process::id()));
+    assert!(
+        mote::v03_ops::issue_cert_to_file(
+            &ca_id,
+            ca_id.public,
+            1,
+            60,
+            CAP_EXEC,
+            "echo \"bad\"",
+            &cert_tmp
+        )
+        .is_err(),
+        "cert issue must also reject unsafe shell punctuation at issuance"
+    );
+    let _ = fs::remove_file(&cert_tmp);
+}
+
+#[test]
+fn coherence_proxyjump_env_kh_missing_attach_and_active_cert_expiry() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_mote");
+    let tmp = std::env::temp_dir().join(format!("mote_coh_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join(".mote")).unwrap();
+    fs::create_dir_all(tmp.join(".ssh")).unwrap();
+
+    let bastion_seed = [0xB1u8; 32];
+    let bastion_pub = IdentityKey::from_seed(bastion_seed).public;
+    let dest_seed = [0xB2u8; 32];
+    let dest_pub = IdentityKey::from_seed(dest_seed).public;
+    let ca_seed = [0xB3u8; 32];
+    let ca_id = IdentityKey::from_seed(ca_seed);
+
+    let cli_key = tmp.join(".mote").join("id_ed25519");
+    let cli_pub = mote::runtime::generate_identity_file(cli_key.to_str().unwrap()).unwrap();
+
+    let bastion_tcp = free_tcp_addr();
+    let dest_tcp = free_tcp_addr();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let stop_b = stop.clone();
+    let bh = std::thread::spawn(move || {
+        let _ = run_daemon(DaemonConfig {
+            udp_bind: None,
+            tcp_bind: Some(bastion_tcp),
+            server_id_seed: Zeroizing::new(bastion_seed),
+            authorized_clients: vec![cli_pub],
+            trusted_cas: Vec::new(),
+            shell: mote::pty_sys::resolve_default_shell(),
+            stop: stop_b,
+        });
+    });
+
+    let stop_d = stop.clone();
+    let dh = std::thread::spawn(move || {
+        let _ = run_daemon(DaemonConfig {
+            udp_bind: None,
+            tcp_bind: Some(dest_tcp),
+            server_id_seed: Zeroizing::new(dest_seed),
+            authorized_clients: vec![cli_pub],
+            trusted_cas: vec![ca_id.public],
+            shell: mote::pty_sys::resolve_default_shell(),
+            stop: stop_d,
+        });
+    });
+
+    for addr in [bastion_tcp, dest_tcp] {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl {
+            if std::net::TcpStream::connect(addr).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    // Pin BOTH bastion and dest in an explicit MOTE_KNOWN_HOSTS file (repro of R8)
+    let custom_kh = tmp.join("custom_known_hosts");
+    append_known_host_ed25519(&custom_kh, "127.0.0.1", bastion_tcp.port(), &bastion_pub).unwrap();
+    append_known_host_ed25519(&custom_kh, "127.0.0.1", dest_tcp.port(), &dest_pub).unwrap();
+
+    // 1. ProxyJump (-J) succeeds with MOTE_KNOWN_HOSTS set!
+    let out_j = Command::new(bin)
+        .args([
+            "-J",
+            &bastion_tcp.to_string(),
+            &dest_tcp.to_string(),
+            "--",
+            "echo jumped-with-env-kh",
+        ])
+        .env("HOME", &tmp)
+        .env("MOTE_KNOWN_HOSTS", &custom_kh)
+        .env("NO_COLOR", "1")
+        .env_remove("MOTE_GRANT")
+        .output()
+        .unwrap();
+    assert!(
+        out_j.status.success(),
+        "ProxyJump with MOTE_KNOWN_HOSTS failed: stderr={}",
+        String::from_utf8_lossy(&out_j.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out_j.stdout).trim(),
+        "jumped-with-env-kh"
+    );
+
+    // 2. `mote attach -s missing --read-only --json` exits NONZERO with clear error (R15)
+    let out_miss = Command::new(bin)
+        .args([
+            "attach",
+            "-s",
+            "missing_sess_xyz",
+            "--read-only",
+            "--json",
+            &dest_tcp.to_string(),
+        ])
+        .env("HOME", &tmp)
+        .env("MOTE_KNOWN_HOSTS", &custom_kh)
+        .env("NO_COLOR", "1")
+        .env_remove("MOTE_GRANT")
+        .output()
+        .unwrap();
+    assert!(
+        !out_miss.status.success(),
+        "attach to missing session must exit nonzero!"
+    );
+    let miss_err = String::from_utf8_lossy(&out_miss.stderr);
+    assert!(
+        miss_err.contains("not found") || miss_err.contains("closed"),
+        "expected clear missing-session error, got: {miss_err}"
+    );
+
+    // 3. AgentSync JSON renderer includes exit_code when exited (S1)
+    let json_with_exit = mote::mote2_features::format_agent_record_json_full(
+        "work",
+        3,
+        0,
+        "",
+        "done",
+        Some(7),
+    );
+    assert!(json_with_exit.contains("\"exit_code\":7"));
+
+    // 4. Real active-session expiry (S2): spawn a real named PTY session, attach a 2s cert observer,
+    //    verify initial snapshot arrives, wait past exact valid_before_s (>= boundary), and prove
+    //    the observer actively disconnects with an expiry error (never accepting Ok or not-found!).
+    #[cfg(unix)]
+    {
+        let obs_key = tmp.join("obs.key");
+        let obs_pub = mote::runtime::generate_identity_file(obs_key.to_str().unwrap()).unwrap();
+        let short_cert_path = tmp.join("short.cert");
+        mote::v03_ops::issue_cert_to_file(
+            &ca_id,
+            obs_pub,
+            99,
+            2, // 2-second TTL
+            CAP_READ_ONLY,
+            "",
+            &short_cert_path,
+        )
+        .unwrap();
+
+        // Spawn a live named TCP PTY session ("exp_work") on dest_tcp via Python pty helper
+        let mut pty_holder = Command::new("python3")
+            .args([
+                "-c",
+                "import os, pty, subprocess, sys, time; \
+                 m, s = pty.openpty(); \
+                 p = subprocess.Popen(sys.argv[1:], stdin=s, stdout=s, stderr=s, close_fds=True); \
+                 os.close(s); \
+                 time.sleep(5); \
+                 p.terminate(); p.wait()",
+                bin,
+                "--tcp",
+                "-s",
+                "exp_work",
+                &dest_tcp.to_string(),
+            ])
+            .env("HOME", &tmp)
+            .env("MOTE_KNOWN_HOSTS", &custom_kh)
+            .env("NO_COLOR", "1")
+            .env_remove("MOTE_GRANT")
+            .spawn()
+            .expect("spawn pty holder");
+
+        // Wait briefly for "exp_work" to register its first snapshot in the daemon hub
+        std::thread::sleep(Duration::from_millis(450));
+
+        let obs_out = Command::new(bin)
+            .args([
+                "attach",
+                "-s",
+                "exp_work",
+                "--read-only",
+                "--json",
+                "--cert",
+                short_cert_path.to_str().unwrap(),
+                "-i",
+                obs_key.to_str().unwrap(),
+                &dest_tcp.to_string(),
+            ])
+            .env("HOME", &tmp)
+            .env("MOTE_KNOWN_HOSTS", &custom_kh)
+            .env("NO_COLOR", "1")
+            .env_remove("MOTE_GRANT")
+            .output()
+            .unwrap();
+
+        let _ = pty_holder.kill();
+        let _ = pty_holder.wait();
+
+        let obs_stdout = String::from_utf8_lossy(&obs_out.stdout);
+        let obs_stderr = String::from_utf8_lossy(&obs_out.stderr);
+        assert!(
+            obs_stdout.contains("\"session\":\"exp_work\""),
+            "observer must receive initial live snapshot before expiry; stdout={obs_stdout:?} stderr={obs_stderr:?}"
+        );
+        assert!(
+            !obs_out.status.success(),
+            "observer must exit nonzero on cert expiry; stdout={obs_stdout:?} stderr={obs_stderr:?}"
+        );
+        assert!(
+            obs_stderr.contains("expired"),
+            "observer must report certificate/grant expiry, got stderr={obs_stderr:?}"
+        );
+
+        // 5. R3: Existing UDP pin + @revoked companion TCP pin MUST fail closed (no fallback bypass!)
+        let rev_home = tmp.join("rev_fallback_home");
+        fs::create_dir_all(rev_home.join(".mote")).unwrap();
+        fs::create_dir_all(rev_home.join(".ssh")).unwrap();
+        fs::copy(&cli_key, rev_home.join(".mote").join("id_ed25519")).unwrap();
+        let rev_kh_default = rev_home.join(".ssh").join("known_hosts");
+        let fake_udp_port: u16 = 45991;
+        append_known_host_ed25519(&rev_kh_default, "127.0.0.1", fake_udp_port, &dest_pub).unwrap();
+        let mut rev_txt = fs::read_to_string(&rev_kh_default).unwrap();
+        rev_txt.push_str(&format!(
+            "@revoked [127.0.0.1]:{} {}\n",
+            dest_tcp.port(),
+            format_openssh_ed25519_pub(&dest_pub, "")
+        ));
+        fs::write(&rev_kh_default, rev_txt).unwrap();
+
+        let rev_out = Command::new(bin)
+            .args([
+                "-p",
+                &fake_udp_port.to_string(),
+                "--tcp-port",
+                &dest_tcp.port().to_string(),
+                "127.0.0.1",
+            ])
+            .env("HOME", &rev_home)
+            .env_remove("MOTE_KNOWN_HOSTS")
+            .env_remove("MOTE_GRANT")
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(
+            !rev_out.status.success(),
+            "revoked companion TCP key must fail closed even with valid UDP pin!"
+        );
+        assert!(
+            String::from_utf8_lossy(&rev_out.stderr).contains("revoked"),
+            "expected revoked error, got: {}",
+            String::from_utf8_lossy(&rev_out.stderr)
+        );
+
+        // 6. R16: Custom-port pairing precheck prevents partial server authorization on @revoked
+        let custom_u: u16 = 46040;
+        let custom_t: u16 = 46041;
+        let (p_list, mut p_inv) = prepare_pair_session(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Some("127.0.0.1"),
+            dest_pub,
+            60,
+        )
+        .unwrap();
+        p_inv.daemon_udp_port = custom_u;
+        p_inv.daemon_tcp_port = custom_t;
+        let p_uri = p_inv.encode_uri().unwrap();
+        assert!(p_uri.contains("&u=46040") && p_uri.contains("&t=46041"));
+        let p_kh = tmp.join("custom_pair_rev_kh");
+        fs::write(
+            &p_kh,
+            format!(
+                "@revoked [127.0.0.1]:{custom_t} {}\n",
+                format_openssh_ed25519_pub(&dest_pub, "")
+            ),
+        )
+        .unwrap();
+        let p_auth = tmp.join("custom_pair_auth_untouched");
+        let p_auth_c = p_auth.clone();
+        let p_stop = Arc::new(AtomicBool::new(false));
+        let p_stop_c = p_stop.clone();
+        let p_srv = std::thread::spawn(move || {
+            serve_pair_once(
+                p_list,
+                p_inv,
+                IdentityKey::from_seed(dest_seed),
+                &p_auth_c,
+                custom_u,
+                custom_t,
+                true,
+                Some(&p_stop_c),
+            )
+        });
+        assert!(run_pair_join(&p_uri, &cli_key, Some(&p_kh), "custom-port-test").is_err());
+        p_stop.store(true, Ordering::Relaxed);
+        let _ = p_srv.join();
+        assert!(
+            !p_auth.exists(),
+            "custom-port revoked pin must fail before server writes authorized_keys"
+        );
+        // And verify no partial UDP pin was added to p_kh
+        let kh_after = fs::read_to_string(&p_kh).unwrap();
+        assert!(
+            !kh_after.contains(&format!(":{custom_u}")),
+            "failed custom-port join must not leave partial UDP pin"
+        );
+
+        // 7. R3/R16: Oversized (>1 MiB) known_hosts & directory known_hosts fail closed (never empty!)
+        let big_kh = tmp.join("oversized_known_hosts");
+        let mut big_buf = format!(
+            "@revoked [127.0.0.1]:{custom_t} {}\n#",
+            format_openssh_ed25519_pub(&dest_pub, "")
+        );
+        big_buf.extend(std::iter::repeat_n('x', 1_048_600));
+        big_buf.push('\n');
+        fs::write(&big_kh, big_buf).unwrap();
+        assert!(
+            mote::openssh_compat::read_known_hosts_strict(&big_kh).is_err(),
+            "oversized known_hosts must fail closed"
+        );
+        assert!(
+            run_pair_join(&p_uri, &cli_key, Some(&big_kh), "big-kh").is_err(),
+            "pairing must reject oversized known_hosts before contacting server"
+        );
+        let dir_kh = tmp.join("dir_known_hosts");
+        fs::create_dir_all(&dir_kh).unwrap();
+        assert!(
+            run_pair_join(&p_uri, &cli_key, Some(&dir_kh), "dir-kh").is_err(),
+            "pairing must reject directory known_hosts before contacting server"
+        );
+
+        // 8. R1: Raw PTY preserves legitimate POSIX exit codes 110 and 126 without false diagnosis
+        let (rc110, _) = mote::v03_ops::run_raw_pty_scripted(
+            &dest_tcp.to_string(),
+            cli_key.to_str().unwrap(),
+            dest_pub,
+            &[],
+            b"exit 110\n",
+        )
+        .expect("raw PTY exit 110 must succeed cleanly");
+        assert_eq!(rc110, 110);
+        let (rc126, _) = mote::v03_ops::run_raw_pty_scripted(
+            &dest_tcp.to_string(),
+            cli_key.to_str().unwrap(),
+            dest_pub,
+            &[],
+            b"exit 126\n",
+        )
+        .expect("raw PTY exit 126 must succeed cleanly");
+        assert_eq!(rc126, 126);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = bh.join();
+    let _ = dh.join();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn coherence_privsep_monitor_forwards_sighup_without_dying() {
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_mote");
+    let tmp = std::env::temp_dir().join(format!("mote_privsep_hup_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let srv_key = tmp.join("srv.key");
+    let srv_pub = mote::runtime::generate_identity_file(srv_key.to_str().unwrap()).unwrap();
+    let cli_key = tmp.join("cli.key");
+    let cli_pub = mote::runtime::generate_identity_file(cli_key.to_str().unwrap()).unwrap();
+    let auth_path = tmp.join("authorized_keys");
+    fs::write(&auth_path, format!("{}\n", format_openssh_ed25519_pub(&cli_pub, "c1"))).unwrap();
+
+    let tcp_addr = free_tcp_addr();
+    let mut child = Command::new(bin)
+        .args([
+            "daemon",
+            "--host-key",
+            srv_key.to_str().unwrap(),
+            "--auth",
+            auth_path.to_str().unwrap(),
+            "--no-udp",
+            "--listen-tcp",
+            &tcp_addr.to_string(),
+            "--privsep",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn privsep daemon");
+
+    let dl = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < dl {
+        if std::net::TcpStream::connect(tcp_addr).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Send SIGHUP directly to the --privsep monitor parent PID
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGHUP);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "--privsep monitor must NOT die on SIGHUP!"
+    );
+
+    // Daemon must still serve authenticated exec after SIGHUP!
+    let rc = run_mote2_tcp_exec_client_with_options(
+        &tcp_addr.to_string(),
+        cli_key.to_str().unwrap(),
+        srv_pub,
+        "echo after-hup",
+        &[],
+        &[],
+    )
+    .expect("exec after SIGHUP must succeed");
+    assert_eq!(rc, 0);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn cli_modern_ux_help_version_id_and_default_key_beats_agent() {
     use std::process::Command;
 
@@ -475,15 +1023,15 @@ fn cli_modern_ux_help_version_id_and_default_key_beats_agent() {
     fs::create_dir_all(tmp.join(".mote")).unwrap();
     fs::create_dir_all(tmp.join(".ssh")).unwrap();
 
-    // 1. Bare `mote` shows modern help (not benchmark dump)
+    // 1. Bare `mote` shows modern help on stdout (not benchmark dump)
     let out_help = Command::new(bin)
         .env("NO_COLOR", "1")
         .output()
         .expect("run mote");
     assert!(out_help.status.success());
-    let help_err = String::from_utf8_lossy(&out_help.stderr);
-    assert!(help_err.contains("PAIR & IDENTITY"));
-    assert!(help_err.contains("EXAMPLES"));
+    let help_out = String::from_utf8_lossy(&out_help.stdout);
+    assert!(help_out.contains("PAIR & IDENTITY"));
+    assert!(help_out.contains("EXAMPLES"));
 
     // 2. `mote --version` and `mote pair --help`
     let out_ver = Command::new(bin).arg("--version").output().unwrap();
@@ -497,7 +1045,7 @@ fn cli_modern_ux_help_version_id_and_default_key_beats_agent() {
         .output()
         .unwrap();
     assert!(out_pair_h.status.success());
-    assert!(String::from_utf8_lossy(&out_pair_h.stderr).contains("mote pair"));
+    assert!(String::from_utf8_lossy(&out_pair_h.stdout).contains("mote pair"));
 
     // 3. `mote keygen` (non-TTY) creates ~/.mote/id_ed25519 by default & prints public=<hex>
     let out_kg = Command::new(bin)
@@ -585,5 +1133,182 @@ fn cli_modern_ux_help_version_id_and_default_key_beats_agent() {
 
     stop.store(true, Ordering::Relaxed);
     let _ = daemon_h.join();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn coherence_known_hosts_symlink_lock_toctou_and_tcp_tofu_port() {
+    use mote::openssh_compat::{
+        append_known_hosts_ed25519_atomic, read_known_hosts_strict, verify_known_hosts,
+    };
+    let tmp = std::env::temp_dir().join(format!("mote-r4-kh-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let k1 = IdentityKey::generate().unwrap().public;
+    let k2 = IdentityKey::generate().unwrap().public;
+
+    // 1. Symlink preservation & dangling symlink rejection (Unix)
+    #[cfg(unix)]
+    {
+        let real_kh = tmp.join("real_known_hosts");
+        let link_kh = tmp.join("link_known_hosts");
+        fs::write(&real_kh, "").unwrap();
+        std::os::unix::fs::symlink(&real_kh, &link_kh).unwrap();
+
+        append_known_hosts_ed25519_atomic(&link_kh, "127.0.0.1", &[46040, 46041], &k1).unwrap();
+        // Symlink MUST remain a symlink pointing to real_kh!
+        assert!(
+            fs::symlink_metadata(&link_kh)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "known_hosts symlink must be preserved"
+        );
+        let content_real = fs::read_to_string(&real_kh).unwrap();
+        verify_known_hosts(&content_real, "127.0.0.1", 46040, &k1).unwrap();
+        verify_known_hosts(&content_real, "127.0.0.1", 46041, &k1).unwrap();
+
+        // Subsequent revocation in real_kh MUST be observed via link_kh!
+        let rev_line = format!(
+            "@revoked [127.0.0.1]:46041 {}\n",
+            format_openssh_ed25519_pub(&k1, "")
+        );
+        fs::write(&real_kh, format!("{content_real}{rev_line}")).unwrap();
+        let via_link = read_known_hosts_strict(&link_kh).unwrap();
+        assert!(verify_known_hosts(&via_link, "127.0.0.1", 46041, &k1).is_err());
+        // Under-lock revalidation rejects re-committing a revoked port!
+        assert!(append_known_hosts_ed25519_atomic(&link_kh, "127.0.0.1", &[46041], &k1).is_err());
+
+        // Dangling symlink MUST fail closed!
+        let dangling = tmp.join("dangling_kh");
+        std::os::unix::fs::symlink(tmp.join("does_not_exist"), &dangling).unwrap();
+        assert!(read_known_hosts_strict(&dangling).is_err());
+        assert!(append_known_hosts_ed25519_atomic(&dangling, "127.0.0.1", &[4443], &k1).is_err());
+    }
+
+    // 2. Concurrent multi-writer serialization on an ~800 KB known_hosts file (zero lost updates)
+    let conc_kh = tmp.join("concurrent_known_hosts");
+    let mut big = String::with_capacity(810_000);
+    for _ in 0..800 {
+        big.push('#');
+        for _ in 0..998 {
+            big.push('x');
+        }
+        big.push('\n');
+    }
+    fs::write(&conc_kh, &big).unwrap();
+
+    let mut handles = Vec::new();
+    for i in 0u16..4 {
+        let p_kh = conc_kh.clone();
+        let pk = if i % 2 == 0 { k1 } else { k2 };
+        let base_port = 47000 + i * 2;
+        handles.push(std::thread::spawn(move || {
+            append_known_hosts_ed25519_atomic(&p_kh, "127.0.0.1", &[base_port, base_port + 1], &pk)
+                .unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let final_kh = read_known_hosts_strict(&conc_kh).unwrap();
+    for i in 0u16..4 {
+        let pk = if i % 2 == 0 { k1 } else { k2 };
+        let base_port = 47000 + i * 2;
+        verify_known_hosts(&final_kh, "127.0.0.1", base_port, &pk)
+            .expect("concurrent pin UDP missing");
+        verify_known_hosts(&final_kh, "127.0.0.1", base_port + 1, &pk)
+            .expect("concurrent pin TCP missing");
+    }
+
+    // 3. Mismatch and dual-key conflict revalidation fails closed (both key orderings, R3b)
+    assert!(append_known_hosts_ed25519_atomic(&conc_kh, "127.0.0.1", &[47000], &k2).is_err());
+    let conflict_kh_a = tmp.join("conflict_a");
+    let conflict_kh_b = tmp.join("conflict_b");
+    let p1 = format_openssh_ed25519_pub(&k1, "");
+    let p2 = format_openssh_ed25519_pub(&k2, "");
+    fs::write(
+        &conflict_kh_a,
+        format!("[127.0.0.1]:46041 {p1}\n[127.0.0.1]:46041 {p2}\n"),
+    )
+    .unwrap();
+    fs::write(
+        &conflict_kh_b,
+        format!("[127.0.0.1]:46041 {p2}\n[127.0.0.1]:46041 {p1}\n"),
+    )
+    .unwrap();
+    assert!(append_known_hosts_ed25519_atomic(&conflict_kh_a, "127.0.0.1", &[46041], &k1).is_err());
+    assert!(append_known_hosts_ed25519_atomic(&conflict_kh_b, "127.0.0.1", &[46041], &k1).is_err());
+
+    // 3b. Required existing pin check fails closed if the prior pin disappeared/truncated (R3a)
+    let req_kh = tmp.join("req_existing");
+    fs::write(&req_kh, "").unwrap();
+    assert!(
+        mote::openssh_compat::append_known_hosts_ed25519_atomic_checked(
+            &req_kh,
+            "127.0.0.1",
+            &[46040],
+            &[46041],
+            &k1,
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(&req_kh).unwrap(), "");
+    let missing_kh = tmp.join("req_deleted");
+    assert!(
+        mote::openssh_compat::append_known_hosts_ed25519_atomic_checked(
+            &missing_kh,
+            "127.0.0.1",
+            &[46040],
+            &[46041],
+            &k1,
+        )
+        .is_err()
+    );
+    assert!(!missing_kh.exists());
+
+    // 4. Symlink retargeting across directories retries lock onto the new target dir (R16)
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let dir_a = tmp.join("dir_a");
+        let dir_b = tmp.join("dir_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let real_a = dir_a.join("kh");
+        let real_b = dir_b.join("kh");
+        let link = tmp.join("retarget_link");
+        fs::write(&real_a, "").unwrap();
+        fs::write(&real_b, "").unwrap();
+        std::os::unix::fs::symlink(&real_a, &link).unwrap();
+
+        // Hold flock on dir_a while writer 1 starts, then retarget link -> real_b and release dir_a!
+        let lock_a = fs::File::open(&dir_a).unwrap();
+        assert_eq!(unsafe { libc::flock(lock_a.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let link1 = link.clone();
+        let link2 = link.clone();
+        let h1 = std::thread::spawn(move || {
+            append_known_hosts_ed25519_atomic(&link1, "127.0.0.1", &[48001, 48002], &k1).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        // Atomically retarget symlink from real_a -> real_b
+        let tmp_link = tmp.join("retarget_link.new");
+        std::os::unix::fs::symlink(&real_b, &tmp_link).unwrap();
+        fs::rename(&tmp_link, &link).unwrap();
+        // Start writer 2 targeting the retargeted link concurrently as we release dir_a
+        let h2 = std::thread::spawn(move || {
+            append_known_hosts_ed25519_atomic(&link2, "127.0.0.1", &[48003, 48004], &k2).unwrap();
+        });
+        drop(lock_a);
+        h1.join().unwrap();
+        h2.join().unwrap();
+        let final_b = read_known_hosts_strict(&real_b).unwrap();
+        verify_known_hosts(&final_b, "127.0.0.1", 48001, &k1).expect("retarget w1 UDP missing");
+        verify_known_hosts(&final_b, "127.0.0.1", 48002, &k1).expect("retarget w1 TCP missing");
+        verify_known_hosts(&final_b, "127.0.0.1", 48003, &k2).expect("retarget w2 UDP missing");
+        verify_known_hosts(&final_b, "127.0.0.1", 48004, &k2).expect("retarget w2 TCP missing");
+    }
+
     let _ = fs::remove_dir_all(&tmp);
 }

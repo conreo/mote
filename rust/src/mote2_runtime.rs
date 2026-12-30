@@ -751,6 +751,38 @@ pub fn run_noninteractive_exec_with_stdin(
     exec_sys::run_exec_inner(command, restricted, stdin_data).map_err(fmt_rt_err)
 }
 
+static LOOPBACK_JUMP_MAP: std::sync::OnceLock<
+    std::sync::Mutex<Vec<(SocketAddr, String, u16)>>,
+> = std::sync::OnceLock::new();
+
+fn jump_map() -> &'static std::sync::Mutex<Vec<(SocketAddr, String, u16)>> {
+    LOOPBACK_JUMP_MAP.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Scoped registry mapping a local ProxyJump relay socket (`127.0.0.1:<ephemeral>`) to its
+/// logical destination `(host, port)` across all spawned worker threads (`-L`, `-D`, `cp`, `exec`).
+pub struct LogicalKnownHostsGuard {
+    relay_addr: SocketAddr,
+}
+
+impl LogicalKnownHostsGuard {
+    pub fn enter(relay_addr: SocketAddr, host: String, port: u16) -> Self {
+        if let Ok(mut g) = jump_map().lock() {
+            g.retain(|(a, _, _)| *a != relay_addr);
+            g.push((relay_addr, host, port));
+        }
+        Self { relay_addr }
+    }
+}
+
+impl Drop for LogicalKnownHostsGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = jump_map().lock() {
+            g.retain(|(a, _, _)| *a != self.relay_addr);
+        }
+    }
+}
+
 #[inline(never)]
 pub(crate) fn verify_env_known_hosts(
     host: &str,
@@ -761,7 +793,20 @@ pub(crate) fn verify_env_known_hosts(
         let trimmed = kh_path.trim();
         if !trimmed.is_empty() {
             let kh_text = read_text_bounded(trimmed, MAX_AUTH_FILE_BYTES, "read known_hosts")?;
-            verify_known_hosts(&kh_text, host, port, expected_server_pub)?;
+            let mapped = host.parse::<std::net::IpAddr>().ok().and_then(|ip| {
+                let sa = SocketAddr::new(ip, port);
+                jump_map()
+                    .lock()
+                    .ok()?
+                    .iter()
+                    .find(|(a, _, _)| *a == sa)
+                    .map(|(_, lh, lp)| (lh.clone(), *lp))
+            });
+            if let Some((lhost, lport)) = mapped {
+                verify_known_hosts(&kh_text, &lhost, lport, expected_server_pub)?;
+            } else {
+                verify_known_hosts(&kh_text, host, port, expected_server_pub)?;
+            }
         }
     }
     Ok(())
@@ -1064,6 +1109,7 @@ pub(crate) struct ConfirmedClientMeta {
     pub granted_caps: u32,
     pub allowed_cmd_prefix: String,
     pub used_cert: bool,
+    pub cert_valid_before_s: Option<u64>,
 }
 
 /// Complete server-side PQ handshake over TCP, returning confirmed client metadata,
@@ -1169,6 +1215,7 @@ pub(crate) fn accept_pq_tcp_handshake(
         granted_caps: prov.granted_caps,
         allowed_cmd_prefix: prov.allowed_cmd_prefix,
         used_cert: prov.cert_valid_before_s.is_some(),
+        cert_valid_before_s: prov.cert_valid_before_s,
     };
     let ch = TcpV2Channel::new(conn, prov.keys, tb, pending, epoch, true);
     Ok(Some((meta, confirm_mac, ch)))
@@ -1280,9 +1327,8 @@ pub(crate) fn serve_tcp_exec_req_with_broker(
 ) -> Result<Vec<u8>, RtErr> {
     let mut stdin_buf = Vec::new();
     let mut stdin_done = false;
-    let mut got_stdin_frame = false;
     let stdin_start = Instant::now();
-    let _ = ch.conn.set_read_timeout(Some(Duration::from_millis(40)));
+    let _ = ch.conn.set_read_timeout(Some(EXEC_IO_TIMEOUT));
 
     while !stdin_done {
         if stdin_start.elapsed() >= EXEC_IO_TIMEOUT {
@@ -1290,16 +1336,9 @@ pub(crate) fn serve_tcp_exec_req_with_broker(
         }
         if ch.pending.is_empty() {
             match ch.poll_read_nonblocking() {
-                Ok(None) => break,
-                Ok(Some(0)) => {
-                    if !got_stdin_frame {
-                        break;
-                    }
-                    return Err(RtErr::Msg("exec stdin timeout"));
-                }
-                Ok(Some(_)) => {
-                    let _ = ch.conn.set_read_timeout(Some(EXEC_IO_TIMEOUT));
-                }
+                Ok(None) => return Err(RtErr::Msg("unexpected EOF before exec stdin EOF")),
+                Ok(Some(0)) => return Err(RtErr::Msg("exec stdin timeout")),
+                Ok(Some(_)) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -1311,7 +1350,6 @@ pub(crate) fn serve_tcp_exec_req_with_broker(
                     eof,
                     data,
                 } if rid == req_id => {
-                    got_stdin_frame = true;
                     if stdin_buf.len().saturating_add(data.len()) > MAX_EXEC_CAPTURE_BYTES {
                         return Err(RtErr::Msg("exec stdin exceeded capture limit"));
                     }

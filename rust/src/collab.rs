@@ -25,7 +25,7 @@ use crate::mote2_crypto::{
     CAP_PTY, CAP_READ_ONLY,
 };
 use crate::mote2_features::{
-    format_agent_record_json, owner_label, push_json_escaped, BlobStore, Mote2Frame,
+    format_agent_record_json_full, owner_label, push_json_escaped, BlobStore, Mote2Frame,
     CHAN_KIND_COLLAB_ATTACH, MAX_BLOB_SIZE, MAX_BLOB_STORE_ITEMS, MAX_DAEMON_SESSIONS,
     MAX_TCP_EXT_DATA, MAX_V2_EXT_DATA, OWNER_AGENT, OWNER_HUMAN, OWNER_SHARED,
 };
@@ -374,6 +374,7 @@ struct CollabCtx<'a> {
     client_pub: [u8; 32],
     granted_caps: u32,
     used_cert: bool,
+    cert_valid_before_s: Option<u64>,
     cid: u64,
     actor: String,
     audit_id: &'a IdentityKey,
@@ -532,6 +533,19 @@ fn serve_collab_handoff(ch: &mut TcpV2Channel, ctx: &CollabCtx<'_>) -> Result<()
     Ok(())
 }
 
+const COLLAB_ERR_NOT_FOUND: u32 = 2;
+const COLLAB_ERR_DENIED: u32 = 13;
+const COLLAB_ERR_EXPIRED: u32 = 110;
+
+#[cold]
+#[inline(never)]
+fn send_collab_close_graceful(ch: &mut TcpV2Channel, chan_id: u64, code: u32) {
+    let _ = ch.conn.set_nonblocking(false);
+    let _ = ch.send_frame(&Mote2Frame::ChanClose { chan_id, code });
+    let _ = ch.conn.flush();
+    let _ = ch.conn.shutdown(std::net::Shutdown::Write);
+}
+
 #[cold]
 #[inline(never)]
 fn serve_collab_stream(
@@ -548,15 +562,21 @@ fn serve_collab_stream(
     let session_owner_pub = {
         let st = ctx.collab.lock().map_err(|_| "collab hub poisoned")?;
         let Some(s) = st.sessions.iter().find(|s| s.name == ctx.session_name) else {
+            drop(st);
+            send_collab_close_graceful(ch, ctx.chan_id, COLLAB_ERR_NOT_FOUND);
             return Err(RtErr::Msg("named session not found"));
         };
-        authorize_session_access(
+        if let Err(e) = authorize_session_access(
             &s.owner_pub,
             &ctx.client_pub,
             ctx.granted_caps,
             ctx.used_cert,
             req_cap,
-        )?;
+        ) {
+            drop(st);
+            send_collab_close_graceful(ch, ctx.chan_id, COLLAB_ERR_DENIED);
+            return Err(e);
+        }
         s.owner_pub
     };
     ctx.audit(
@@ -574,6 +594,13 @@ fn serve_collab_stream(
     let is_agent_client = (ctx.granted_caps & CAP_PTY) == 0;
 
     while !stop.load(Ordering::Relaxed) {
+        if let Some(exp) = ctx.cert_valid_before_s {
+            if wall_unix_seconds() >= exp {
+                ctx.audit("cert_expired", None);
+                send_collab_close_graceful(ch, ctx.chan_id, COLLAB_ERR_EXPIRED);
+                return Ok(());
+            }
+        }
         if ch.pending.is_empty() {
             match ch.poll_read_nonblocking() {
                 Ok(None) | Err(_) => break,
@@ -685,6 +712,14 @@ fn serve_collab_stream(
             (sf, notices, !s.active && s.exit_code.is_some())
         };
 
+        if let Some(exp) = ctx.cert_valid_before_s {
+            if wall_unix_seconds() >= exp {
+                ctx.audit("cert_expired", None);
+                send_collab_close_graceful(ch, ctx.chan_id, COLLAB_ERR_EXPIRED);
+                return Ok(());
+            }
+        }
+
         if sync_snap.is_some() || !new_notices.is_empty() {
             let _ = ch.conn.set_nonblocking(false);
             if let Some((gen, exit_code, owner, clean_text)) = sync_snap {
@@ -738,6 +773,7 @@ pub(crate) fn serve_collab_channel(
     client_pub: [u8; 32],
     granted_caps: u32,
     used_cert: bool,
+    cert_valid_before_s: Option<u64>,
     audit_id: &IdentityKey,
     audit_log: Option<&Arc<PersistentAuditLog>>,
     collab: &SharedCollabHub,
@@ -749,6 +785,7 @@ pub(crate) fn serve_collab_channel(
         client_pub,
         granted_caps,
         used_cert,
+        cert_valid_before_s,
         cid: ch.keys.cid,
         actor: hex_encode(&client_pub[..8]),
         audit_id,
@@ -925,6 +962,7 @@ fn run_attach_client_inner(
 
     let start = Instant::now();
     let mut records = Vec::new();
+    let mut events_seen: usize = 0;
     let mut stdout = std::io::stdout();
     loop {
         if let Some(limit) = max_events {
@@ -939,7 +977,19 @@ fn run_attach_client_inner(
         }
         let frame = match ch.recv_frame() {
             Ok(Some(f)) => f,
-            Ok(None) => break,
+            Ok(None) => {
+                if max_events.is_none() && timeout.is_none() {
+                    if events_seen == 0 {
+                        return Err(RtErr::Msg(
+                            "session closed before initial snapshot (session may not exist or access denied)",
+                        ));
+                    }
+                    return Err(RtErr::Msg(
+                        "observer disconnected unexpectedly before session close",
+                    ));
+                }
+                break;
+            }
             Err(RtErr::Io(_, ref e))
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -952,11 +1002,19 @@ fn run_attach_client_inner(
             Mote2Frame::AgentSync {
                 gen,
                 cwd,
+                has_exit,
+                exit_code,
                 control_owner,
                 clean_text,
-                ..
             } => Some(if json_mode {
-                format_agent_record_json(session_name, gen, control_owner, &cwd, &clean_text)
+                format_agent_record_json_full(
+                    session_name,
+                    gen,
+                    control_owner,
+                    &cwd,
+                    &clean_text,
+                    if has_exit { Some(exit_code) } else { None },
+                )
             } else {
                 let mut s = String::with_capacity(64 + session_name.len() + clean_text.len());
                 s.push_str("\x1b[2J\x1b[H[mote attach:");
@@ -975,16 +1033,29 @@ fn run_attach_client_inner(
                 total_len,
                 summary,
             } => Some(format_blob_notice_json(&hash, total_len, &summary)),
-            Mote2Frame::ChanClose { .. } => break,
+            Mote2Frame::ChanClose { code, .. } => {
+                if code == COLLAB_ERR_NOT_FOUND {
+                    return Err(RtErr::Msg("named session not found"));
+                } else if code == COLLAB_ERR_DENIED {
+                    return Err(RtErr::V2(Mote2CryptoError::CapabilityDenied));
+                } else if code == COLLAB_ERR_EXPIRED {
+                    return Err(RtErr::Msg("observer disconnected: certificate or grant expired"));
+                } else if code != 0 {
+                    return Err(RtErr::Msg("observer closed with remote error"));
+                }
+                break;
+            }
             _ => None,
         };
         if let Some(line) = line_opt {
+            events_seen += 1;
             if max_events.is_none() {
                 let _ = stdout.write_all(line.as_bytes());
                 let _ = stdout.write_all(b"\n");
                 let _ = stdout.flush();
+            } else {
+                records.push(line);
             }
-            records.push(line);
         }
     }
     Ok(records)

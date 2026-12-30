@@ -632,6 +632,27 @@ fn spawn_privsep_worker_inner(
         unsafe { libc::close(fds[1]) };
         drop(payload);
 
+        // Forward SIGHUP from the --privsep monitor parent to the worker child so
+        // `kill -HUP <monitor_pid>` hot-reloads authorized_keys instead of killing the monitor.
+        static PRIVSEP_CHILD_PID: std::sync::atomic::AtomicI32 =
+            std::sync::atomic::AtomicI32::new(0);
+        extern "C" fn forward_sighup_to_worker(_sig: libc::c_int) {
+            let child = PRIVSEP_CHILD_PID.load(Ordering::Relaxed);
+            if child > 0 {
+                unsafe {
+                    let _ = libc::kill(child, libc::SIGHUP);
+                }
+            }
+        }
+        PRIVSEP_CHILD_PID.store(pid, Ordering::Release);
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = forward_sighup_to_worker as *const () as usize;
+            sa.sa_flags = libc::SA_RESTART;
+            let _ = libc::sigemptyset(&mut sa.sa_mask);
+            let _ = libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
+        }
+
         let mut status: libc::c_int = 0;
         loop {
             let r = unsafe { libc::waitpid(pid, &mut status, 0) };
@@ -639,9 +660,11 @@ fn spawn_privsep_worker_inner(
                 break;
             }
             if r < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                PRIVSEP_CHILD_PID.store(0, Ordering::Release);
                 return Err(RtErr::Io("privsep wait", io::Error::last_os_error()));
             }
         }
+        PRIVSEP_CHILD_PID.store(0, Ordering::Release);
         let code = if libc::WIFEXITED(status) {
             libc::WEXITSTATUS(status)
         } else if libc::WIFSIGNALED(status) {

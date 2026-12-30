@@ -1,30 +1,45 @@
-# Mote Architecture & 1:1 Codebase Map (LLM Reference)
+# Mote Architecture & Codebase Map (Engineering / LLM Reference)
 
-## Cross-Language Module Correspondence
+## 1. Production Rust Module Map (`rust/src/`)
 
-| Responsibility | Blood Reference (`src/`) | Rust Production (`rust/src/`) | Lean 4 Model (`proofs/`) |
-| --- | --- | --- | --- |
-| Varint, ZigZag, Hex, Text Safety | `src/varint.blood` | `rust/src/varint.rs` | `zigzag_roundtrip` |
-| Shared Zstd Terminal Dictionary | `src/dict.blood` | `rust/src/dict.rs` | — |
-| MOTE/1 Crypto & Anti-Replay | `src/crypto.blood` | `rust/src/crypto.rs` | `ReplayWindow`, `SenderCounter` |
-| MOTE/1 Frames & Diff Codec | `src/frame.blood` | `rust/src/frame.rs` | — |
-| VT100 Engine & Viewport Sync | `src/sync.blood` (+ `vt` pkg) | `rust/src/vt.rs`, `rust/src/sync.rs` | `applyDiff`, `Assembler` |
-| MOTE/1 Session State Machines | `src/session.blood` | `rust/src/session.rs` | `RoamState`, `InputDeliveryState`, `ClientAckFrontier`, `CloseMachine` |
-| OS PTY / ConPTY & Live UDP | `src/net_runtime.blood` | `rust/src/pty_sys.rs`, `rust/src/runtime.rs` | — |
-| FIPS 203 ML-KEM-768 | `src/mlkem768.blood` | `ml-kem = "0.3.8"` crate | — |
-| MOTE/2 PQ Handshake, Rekey, Cert, Audit | `src/mote2_crypto.blood` | `rust/src/mote2_crypto.rs` | `EpochRxState`, `ProvisionalGate`, `serverAcceptsClientHello2` |
-| OpenSSH Retro-Compat & `ssh-agent` | `src/openssh_compat.blood` | `rust/src/openssh_compat.rs` | `evalKnownHosts` |
-| MOTE/2 Frames, Hub, Blobs, TCP Framing | `src/mote2_features.blood` | `rust/src/mote2_features.rs` | `canUseChannel` |
-| MOTE/2 Live TCP `exec` & Bench | `src/mote2_runtime.blood` | `rust/src/mote2_runtime.rs` | — |
-| CLI Entrypoint | `src/main.blood` | `rust/src/main.rs` | — |
-| Test Suites | `src/protocol_tests.blood`, `src/mote2_tests.blood` | `rust/tests/protocol_tests.rs`, `rust/tests/mote2_tests.rs` | `proofs/MoteProtocol.lean` |
+[rust/src/lib.rs](../../rust/src/lib.rs) exposes the 20 production modules backing the `mote` binary:
+
+| Module | Responsibility |
+| --- | --- |
+| `rust/src/main.rs` | CLI dispatcher, unified endpoint/port/TOFU/ProxyJump resolver, identity precedence, `mote id`/`keygen`/`pair`/`join`/`grant`/`cert`/`audit`/`cp`/`forward`/`attach`/`handoff`/`blob`/`daemon`/`bench` |
+| `rust/src/cli_ui.rs` | Zero-dependency TTY/`NO_COLOR`-aware styling, stdout help screens, 5×9 visual key identicons, OS-CSPRNG keygen animation, actionable error hints |
+| `rust/src/daemon.rs` | Multi-session UDP + TCP daemon, detached named PTYs (1h TTL), `cp` server/client with semantic `ChanClose` error codes, `-L`/`-R` relays, SIGHUP reload |
+| `rust/src/privsep.rs` | `--privsep` Monitor exec broker (`MPB1` stdin bootstrap, loopback auth), SIGHUP forwarding to worker, OS sandboxing (Linux/Android `seccomp-bpf`, macOS Seatbelt, Windows Job Object) |
+| `rust/src/mote2_crypto.rs` | Unified PQ handshake (`ML-KEM-768 + X25519 + Ed25519` Suite 2 & FIDO2 `sk-ssh-ed25519` Suite 3), HKDF key schedule, epoch rekey/retirement, stateless UDP cookie, `MoteCert`, `AuditLog` |
+| `rust/src/mote2_features.rs` | Extension frames (`0x20..=0x2B`), `TcpFrameBuffer` (`<=16,384 B`), `BlobStore`, `Mote2DaemonHub`, JSON formatting (`push_json_escaped`) |
+| `rust/src/mote2_runtime.rs` | TCP handshake & `TcpV2Channel`, bounded dual-pipe `exec` (`<=16 MiB`), `LogicalKnownHostsGuard` for ProxyJump, `bench-v2` |
+| `rust/src/openssh_compat.rs` | OpenSSH `id_ed25519` (plaintext & `aes256-ctr`+`bcrypt` encrypted), FIDO2 `sk-ssh-ed25519@openssh.com` key handles & `PROTOCOL.u2f` sigs, `ssh-agent` (`SSH_AUTH_SOCK`), `authorized_keys`, `known_hosts` (`@revoked`, `|1|`), `~/.ssh/config` |
+| `rust/src/pairing.rs` | Single-use PQ QR device pairing (`mote pair` / `mote join`) and ephemeral bearer grants (`mote grant` / `MOTE_GRANT`) |
+| `rust/src/qr.rs` | Pure-Rust zero-dependency ISO/IEC 18004 QR code encoder & terminal Unicode half-block renderer |
+| `rust/src/collab.rs` | Live session snapshots, read-only `attach` (`--json` JSONL with `exit_code`), active-session cert expiry enforcement, experimental `handoff` & `blob fetch` |
+| `rust/src/v03_ops.rs` | TCP-only TOFU probe/confirm, `MOTEDIR1` recursive archive pack/unpack, SOCKS5 `-D`, Unix socket forwarding, `-J` ProxyJump, `--raw` PTY client, `PersistentAuditLog`, `--run-as` privilege drop, `parse_caps_csv` |
+| `rust/src/vt.rs` | High-speed contiguous slab/ring-buffer VT100/CSI/Truecolor/UTF-8/CJK emulator & `ScrollbackRing` (`ATTR_HIDDEN` redaction) |
+| `rust/src/sync.rs` | Viewport diff encoder/decoder, dirty-row skipping, lazy scrollback paging, overlay ANSI renderer |
+| `rust/src/session.rs` | Interactive UDP roaming state machine (`ClientSession`/`ServerSession`), input frontier, signal window, final-gen-gated `Close` |
+| `rust/src/runtime.rs` | Live interactive UDP client & server loops, `generate_identity_file` (`O_EXCL | O_NOFOLLOW`, `0600`) |
+| `rust/src/pty_sys.rs` | Cross-platform POSIX PTY / Windows ConPTY / Android `posix_openpt` & exclusive `0600` file creation |
+| `rust/src/crypto.rs` | Ed25519 identity wrapper, `ChaCha20-Poly1305`, 64-slot sliding anti-replay window, `random_bytes` (`getrandom`) |
+| `rust/src/dict.rs` | Pure-Rust `miniz_oxide` raw RFC 1951 DEFLATE (mode `0x01`) with hard `1 MiB` decompression cap |
+| `rust/src/frame.rs` & `rust/src/varint.rs` | Interactive VT state-sync frames (`< 0x20`), canonical LEB128 varints, ZigZag, hex, SWAR safe-cell-text validation |
 
 ---
 
-## Key Invariants Agents Must Preserve When Editing
+## 2. Formal Model & Historical Blood Prototype
 
-1. **Wire Compatibility:** Any change to packet layouts, frame tags, dictionary bytes (`TERMINAL_DICT_BYTES`), KDF labels (`MOTE2-TH`, `MOTE2-C2S`, `MOTE2-S2C`, `MOTE2-REKEY`, `MOTE2-CONFIRM`, `MOTE2-CH`, `MOTE2-SH`, `MOTE2-COOKIE`, `MOTE2-CERT`, `MOTE2-AUDIT`), or nonce construction MUST be applied identically to **both** `src/` (Blood) and `rust/src/` (Rust) and verified with bidirectional live interop.
-2. **MTU Bound:** Every UDP datagram and TCP-framed packet MUST stay `<= 1,200` bytes (`MAX_UDP_PACKET`).
-3. **Secret Hygiene:** Never drop `Zeroize`/`ZeroizeOnDrop`/`Zeroizing` (Rust) or `linear` / `std.crypto.Secret` / `Vec.zeroize` (Blood) on keys, seeds, PRKs, ML-KEM `dk`, or temporary PEM buffers.
-4. **Cross-Platform Compilation:** Keep `#[cfg(unix)]` and `#[cfg(windows)]` cleanly separated in `rust/src/pty_sys.rs`, `rust/src/runtime.rs`, `rust/src/openssh_compat.rs`, and `rust/src/mote2_runtime.rs`. Always verify `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, and `x86_64-pc-windows-gnu` via `PKG_CONFIG_ALLOW_CROSS=1 ZSTD_SYS_USE_PKG_CONFIG=1 cargo check --tests --target <triple>`.
-5. **Proof Sync:** Any change to replay windows, roaming monotonicity, epoch retirement, provisional TTL, Close gating, channel capability gating, or `known_hosts` revocation precedence MUST be reflected in [proofs/MoteProtocol.lean](../../proofs/MoteProtocol.lean) and verified with `lean MoteProtocol.lean` (zero `sorryAx`).
+- **Formal model ([proofs/MoteProtocol.lean](../../proofs/MoteProtocol.lean)):** Checked with Lean `4.35.0` (**37 explicit axiom-audited theorems**, zero `sorryAx`) covering replay windows, roaming monotonicity, epoch retirement (`max_seen >= 2`), lossless `Close`, provisional TTL, `known_hosts` revocation, `MOTEDIR1` path safety, SIGHUP reload, decompression cap, FIDO2 `UP`/`UV`/suite separation, QR pairing TTL, and grant scope confinement.
+- **Historical Blood prototype ([src/](../../src/)):** Earlier reference prototype (`Blood 0.0.26`) from `v0.1–v0.2` (uses legacy MOTE/1 + zstd dictionary framing and `1,200 B` TCP max). Retained as historical/research reference; it is **not** kept in 1:1 module or wire parity with `v0.6.x` Rust.
+
+---
+
+## 3. Invariants Contributors Must Preserve
+
+1. **Zero C Crypto/Compression Dependencies:** Do not reintroduce OpenSSL, `zstd-sys`, or other C wire libraries into `rust/Cargo.toml`. Keep `rust/` compiling cleanly with `cargo build --release --locked` on Rust 1.89+.
+2. **UDP MTU Bound:** Every UDP datagram MUST remain `<= 1,200` bytes (`MAX_UDP_PACKET`). TCP frames are bounded at `<= 16,384` bytes (`MAX_TCP_PACKET`).
+3. **Secret Hygiene:** Preserve `Zeroize` / `ZeroizeOnDrop` / `Zeroizing` across keys, seeds, HKDF PRKs, session keys, passphrases, `MPB1` bootstrap tokens, and temporary PEM buffers.
+4. **Cross-Platform Separation:** Keep `#[cfg(unix)]`, `#[cfg(target_os = "android")]`, `#[cfg(target_os = "macos")]`, and `#[cfg(windows)]` cleanly separated. Verify cross-targets with `cargo check --tests --target <triple>` (no C cross-compiler required).
+5. **Proof & Docs Sync:** Update [proofs/MoteProtocol.lean](../../proofs/MoteProtocol.lean), [docs/llm/protocol.md](protocol.md), [LLMS.md](../../LLMS.md), and [packaging/mote.1](../../packaging/mote.1) whenever protocol state machines, flags, or operational limits change.

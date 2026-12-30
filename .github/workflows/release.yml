@@ -20,7 +20,7 @@ jobs:
         run: |
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.35.0
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Machine-check Mote protocol theorems (33/33, 0 sorryAx)
+      - name: Machine-check Mote protocol theorems (37 axiom-audited invariants, 0 sorryAx)
         run: |
           cd proofs
           lean MoteProtocol.lean

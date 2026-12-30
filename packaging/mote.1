@@ -1,155 +1,257 @@
 .TH MOTE 1 "December 2026" "Mote 0.6.2-beta.1" "User Commands"
 .SH NAME
-mote \- post-quantum, ultra-low-bandwidth roaming remote shell
+mote \- low-bandwidth post-quantum roaming remote shell
 .SH SYNOPSIS
 .B mote
-[\fIOPTIONS\fR] [\fIuser@\fR]\fIhost\fR[:\fIport\fR] [\-\- \fIcommand\fR]
+[\fIOPTIONS\fR] \fIHOST\fR[:\fIPORT\fR] [\-\- \fICOMMAND\fR...]
 .br
-.B mote daemon
-\-\-key \fIFILE\fR \-\-auth \fIFILE\fR [\fIOPTIONS\fR]
+.B mote id
+[\fIHOST\fR] [\-i \fIKEY\fR|\fBagent\fR]
+.br
+.B mote keygen
+[\fIKEY_FILE\fR]
+.br
+.B mote pair
+\-\-host\-key \fIFILE\fR \-\-auth \fIFILE\fR [\fIOPTIONS\fR]
+.br
+.B mote join
+\fImote://pair?...\fR [\fIOPTIONS\fR]
 .br
 .B mote cp
 [\-r] [\fIOPTIONS\fR] \fISRC\fR \fIDST\fR
 .br
-.B mote attach
-\-s \fINAME\fR [\-\-read\-only] [\-\-json] \fIHOST\fR
+.B mote forward
+\-L|\-R|\-D \fISPEC\fR [\fIOPTIONS\fR] \fIHOST\fR[:\fIPORT\fR]
 .br
-.B mote handoff
-\-s \fINAME\fR \-\-to human|agent|shared \fIHOST\fR
+.B mote daemon
+\-\-host\-key \fIFILE\fR [\-\-auth \fIFILE\fR] [\-\-trusted\-ca \fIFILE\fR] [\fIOPTIONS\fR]
 .br
-.B mote blob fetch
-\fISHA256\fR [\-\-offset \fIN\fR] [\-\-len \fIM\fR] \fIHOST\fR
+.B mote grant
+\-\-ca\-key \fIFILE\fR [\fIOPTIONS\fR] |
+.B mote grant inspect
+[\fITOKEN\fR]
 .br
 .B mote cert
 issue|inspect [\fIOPTIONS\fR]
 .br
-.B mote pair
-\-\-key \fIFILE\fR \-\-auth \fIFILE\fR [\-\-host \fIADDR\fR] [\-\-ttl \fI60\fR] [\-\-yes]
+.B mote attach
+\-s \fINAME\fR [\-\-read\-only] [\-\-json] [\fIOPTIONS\fR] \fIHOST\fR[:\fIPORT\fR]
 .br
-.B mote join
-\fImote://pair?...\fR [\-\-key \fIFILE\fR] [\-\-name \fILABEL\fR]
+.B mote handoff
+\-s \fINAME\fR \-\-to human|agent|shared [\fIOPTIONS\fR] \fIHOST\fR[:\fIPORT\fR]
 .br
-.B mote grant
-\-\-ca \fIKEY\fR [\-\-ttl \fI900\fR] [\-\-caps \fICSV\fR] [\-\-cmd\-prefix \fICMD\fR] | inspect
+.B mote blob fetch
+\fISHA256\fR [\-\-offset \fIN\fR] [\-\-len \fIM\fR] [\fIOPTIONS\fR] \fIHOST\fR[:\fIPORT\fR]
 .br
 .B mote audit verify
 \fIJSONL_FILE\fR \-\-server\-pub \fIHEX\fR
 .br
-.B mote keygen
-\fIKEY_FILE\fR
-.br
 .B mote bench
+|
+.B mote help
+[\fICOMMAND\fR] |
+.B mote \-\-version
 .SH DESCRIPTION
 .B mote
-is a post-quantum (ML-KEM-768 + X25519 + Ed25519 + ChaCha20-Poly1305),
-ultra-low-bandwidth roaming remote shell written in 100% pure Rust with zero C
-dependencies.
+is a low-bandwidth post-quantum (ML-KEM-768 + X25519 + Ed25519 +
+ChaCha20-Poly1305) roaming remote shell written in pure Rust (no OpenSSL or C
+compression libraries).
 .PP
 Mote uses its own wire protocol (requiring \fBmote\fR on both client and server;
 it is not wire-compatible with \fBsshd\fR) while reusing existing
 \fI~/.ssh/id_ed25519\fR keys (plaintext or passphrase-encrypted),
-\fISSH_AUTH_SOCK\fR (\fBssh-agent\fR), \fI~/.ssh/config\fR, and
-\fI~/.ssh/known_hosts\fR.
+\fI~/.ssh/id_ed25519_sk\fR hardware key handles, \fISSH_AUTH_SOCK\fR
+(\fBssh-agent\fR), \fI~/.ssh/config\fR (\fBHostName\fR, \fBIdentityFile\fR,
+\fBPort\fR), and \fI~/.ssh/known_hosts\fR.
 .PP
 Interactive sessions synchronize the visible terminal viewport over roaming UDP
-(default port 4242) with automatic encrypted TCP fallback (default port 4443).
+(default port 4242) with automatic encrypted TCP fallback (default port 4443
+after 1.5s if UDP handshake gets no reply). Inside a roaming shell,
+\fBCtrl+]\fR enters server-side scrollback, \fBPgUp\fR/\fBPgDn\fR pages, and
+\fBEsc\fR returns to live output.
+.PP
+Commands execute under the daemon's OS user (e.g. \fBmote\fR under systemd).
+An optional \fIuser@\fR prefix is parsed for compatibility but does not switch
+remote OS accounts.
 .SH CLIENT OPTIONS
 .TP
-.BR \-i " " \fIKEY\fR
-Path to an Ed25519 private key (Mote hex format, OpenSSH \fIid_ed25519\fR
-including passphrase-encrypted \fIaes256-ctr\fR + \fIbcrypt\fR keys, or FIDO2
-hardware key handle \fIid_ed25519_sk\fR delegated to \fBssh-agent\fR) or
-\fBagent\fR to sign via \fISSH_AUTH_SOCK\fR (supports both \fIssh-ed25519\fR
-and FIDO2/YubiKey \fIsk-ssh-ed25519@openssh.com\fR keys).
+.BR \-i ", " \-\-key " " \fIKEY\fR|\fBagent\fR
+Client identity path or \fBagent\fR. Default resolution order:
+\fBMOTE_GRANT\fR (when no \fB\-i\fR/\fB\-\-cert\fR) -> \fB\-i\fR ->
+\fI~/.ssh/config\fR \fBIdentityFile\fR -> \fI~/.mote/id_ed25519\fR ->
+\fI~/.ssh/id_ed25519\fR -> \fI~/.ssh/id_ed25519_sk\fR -> \fISSH_AUTH_SOCK\fR.
+.TP
+.BR \-p ", " \-\-port " " \fIPORT\fR
+Override the primary connection port (defaults: 4242 UDP shell, 4443 TCP
+exec/cp/forward/attach).
+.TP
+.BR \-\-tcp
+Force encrypted TCP transport (default port 4443) instead of UDP.
+.TP
+.BR \-\-tcp\-port " " \fIPORT\fR
+Override the companion TCP port used for UDP fallback, forced TCP, and
+\fB\-\-tofu\fR probing (default 4443).
 .TP
 .BR \-\-tofu
-On first connection to an unknown host, probe the server public key over TCP
-(never UDP), display its SHA-256 fingerprint, prompt for confirmation, and
-save it to \fIknown_hosts\fR. Refuses revoked (\fB@revoked\fR) or mismatched keys.
+On first connection to an unknown host, probe the server over TCP (never UDP),
+display its visual identicon and SHA-256 fingerprint, prompt for confirmation,
+and save the pin to \fIknown_hosts\fR. For interactive UDP shells, probes the
+companion TCP port (\fB\-\-tcp\-port\fR or 4443) and pins both UDP and TCP
+ports; TCP-only commands (\fBexec\fR, \fBcp\fR, \fBforward\fR) pin their TCP
+port. Fails closed on \fB@revoked\fR, mismatched keys, or unreadable/oversized
+(>1 MiB) \fIknown_hosts\fR files.
 .TP
-.BR \-s " " \fINAME\fR
-Attach to or create an owner-isolated persistent named session that survives
-disconnects and IP roaming.
+.BR \-\-server\-pub " " \fIHEX\fR
+Pin the server Ed25519 public key directly (64 hex characters).
+.TP
+.BR \-s ", " \-\-session " " \fINAME\fR
+Attach to or create an owner-isolated named session (1\(en32 ASCII
+alphanumeric/\fB_\fR/\fB-\fR chars, excluding \fBmain\fR). Detached PTYs remain
+in daemon RAM for 1 hour until reattached or daemon restart.
 .TP
 .BR \-\-raw
-Bypass viewport state-sync and stream raw encrypted PTY bytes over TCP for
-Kitty Graphics, Sixel, OSC 52 clipboard, OSC 8 hyperlinks, and mouse reporting.
+Stream raw encrypted PTY bytes over TCP (Kitty/Sixel, OSC 52, mouse). Cannot be
+combined with a remote command.
 .TP
 .BR \-L " " \fISPEC\fR
 Local TCP (\fI[bind:]lport:rhost:rport\fR) or Unix domain socket
-(\fI/local.sock:/remote.sock\fR) port forward.
+(\fI/local.sock:/remote.sock\fR) forward.
 .TP
 .BR \-R " " \fISPEC\fR
-Remote TCP port forward (\fI[bind:]rport:lhost:lport\fR).
+Single-connection remote TCP port forward (\fI[bind:]rport:lhost:lport\fR;
+120s accept timeout).
 .TP
 .BR \-D " " \fI[bind:]port\fR
-Local RFC 1928 SOCKS5 dynamic proxy.
+Local RFC 1928 SOCKS5 dynamic proxy. Only one of \fB\-L\fR, \fB\-R\fR, or
+\fB\-D\fR may be specified per invocation.
 .TP
-.BR \-J " " \fIBASTION\fR
+.BR \-J ", " \-\-jump " " \fIBASTION\fR
 End-to-end encrypted ProxyJump through a bastion host running \fBmote daemon\fR.
+Use \fB\-\-jump\-pub\fR \fIHEX\fR to pin the bastion public key directly.
 .TP
 .BR \-\-cert " " \fIFILE\fR
 Present a short-lived Ed25519 capability-scoped \fBMoteCert\fR.
+.TP
+.BR \-V ", " \-\-version
+Print version and cryptographic suite.
+.TP
+.BR \-h ", " \-\-help
+Print help to stdout (also \fBmote help\fR \fICOMMAND\fR or \fBmote\fR \fICOMMAND\fR \fB\-\-help\fR).
+.SH PAIRING, IDENTITY, & DELEGATION
+.TP
+.BR "mote keygen" " [" \fIFILE\fR "]"
+Generate a 256-bit OS-CSPRNG Ed25519 private key exclusively (mode 0600;
+default \fI~/.mote/id_ed25519\fR). Non-TTY stdout outputs \fBpublic=<64-hex>\fR.
+.TP
+.BR "mote id" " [" \fIHOST\fR "] [\-i " \fIKEY\fR "]"
+Display the active identity, visual identicon, SHA-256 fingerprint, and
+OpenSSH public-key line (alias: \fBwhoami\fR).
+.TP
+.BR "mote pair" " \-k|\-\-host\-key " \fIFILE\fR " \-a|\-\-auth " \fIFILE\fR
+Open a temporary single-use PQ pairing listener (default \fI0.0.0.0:0\fR, TTL
+10\(en300s default 60s, max 3 attempts) and display a Unicode QR code +
+ready-to-paste \fBmote join\fR command. Options: \fB\-\-bind\fR, \fB\-\-host\fR,
+\fB\-\-ttl\fR, \fB\-\-udp\-port\fR, \fB\-\-tcp\-port\fR, \fB\-\-yes\fR,
+\fB\-\-no\-qr\fR. Reload running \fBmoted\fR afterward.
+.TP
+.BR "mote join" " " \fIURI\fR " [\-i " \fIFILE\fR "] [\-\-known\-hosts " \fIFILE\fR "] [\-\-name " \fILABEL\fR "]"
+Join using a single-use \fImote://pair?...\fR URI, pre-checking
+\fIknown_hosts\fR for the URI's advertised ports before contacting the server
+and pinning both ports atomically.
+.TP
+.BR "mote grant" " \-\-ca\-key " \fIFILE\fR " [\-\-ttl 900] [\-\-caps CSV] [\-\-cmd\-prefix CMD] [\-\-json]"
+Mint a self-contained ephemeral bearer grant (\fBmote\-grant\-v1:...\fR;
+TTL 10\(en86400s, default cap \fBread\-only\fR). Capabilities:
+\fBpty,exec,fwd,cp,ro,agent,collab,all\fR. Expiry is enforced at handshake
+admission and actively disconnects established observer streams when
+\fInow >= valid_before\fR. Inspect with \fBmote grant inspect\fR.
+.TP
+.BR "mote attach" " \-s " \fINAME\fR " [\-\-read\-only] [\-\-json] " \fIHOST\fR
+Stream live read-only screen updates (plain or JSONL with \fBexit_code\fR).
+.TP
+.BR "mote handoff" " / " "mote blob fetch" " [experimental]"
+Experimental session control-owner switch and lazy exec-output blob range fetch
+(two-client CLI write-attach is not yet exposed).
+.TP
+.BR "mote cert issue" " \-\-ca\-key " \fIFILE\fR " \-\-subject " \fIPUB\fR " \-\-ttl " \fISEC\fR " \-o " \fIFILE\fR
+Issue a signed \fBMoteCert\fR (defaults: TTL 3600s, caps \fBexec\fR, serial 1;
+options: \fB\-\-caps\fR, \fB\-\-cmd\-prefix\fR, \fB\-\-serial\fR, \fB\-\-out\fR).
 .SH DAEMON OPTIONS
 .TP
-.BR \-\-key " " \fIFILE\fR
-Server Ed25519 host key file (mode 0600).
+.BR \-k ", " \-\-host\-key " " \fIFILE\fR
+Server Ed25519 host private key (mode 0600; alias: \fB\-\-key\fR).
 .TP
-.BR \-\-auth " " \fIFILE\fR
-Authorized Ed25519 client public keys file. Reloaded live on \fBSIGHUP\fR.
+.BR \-a ", " \-\-auth " " \fIFILE\fR
+Authorized client public keys. At least one of \fB\-\-auth\fR or
+\fB\-\-trusted\-ca\fR is required. Reloaded live on \fBSIGHUP\fR (empty reload
+refused fail-closed).
 .TP
-.BR \-\-ca " " \fIFILE\fR
-Trusted Ed25519 CA public keys for verifying \fBMoteCert\fR grants. Reloaded on \fBSIGHUP\fR.
+.BR \-\-trusted\-ca " " \fIFILE\fR
+Trusted Ed25519 CA public keys for \fBMoteCert\fR / \fBMOTE_GRANT\fR (alias:
+\fB\-\-ca\fR). Reloaded on \fBSIGHUP\fR.
+.TP
+.BR \-\-listen\-udp " " \fIADDR\fR ", " \-\-no\-udp
+UDP bind address (alias: \fB\-\-udp\fR; default \fI0.0.0.0:4242\fR).
+.TP
+.BR \-\-listen\-tcp " " \fIADDR\fR ", " \-\-no\-tcp
+TCP bind address (alias: \fB\-\-tcp\fR; default \fI0.0.0.0:4443\fR). Cannot
+disable both UDP and TCP.
 .TP
 .BR \-\-audit\-log " " \fIFILE\fR
-Append-only Ed25519-signed hash-chained JSONL audit log.
-.TP
-.BR \-\-udp " " \fIADDR\fR
-UDP bind address for roaming shells (default \fI0.0.0.0:4242\fR).
-.TP
-.BR \-\-tcp " " \fIADDR\fR
-TCP bind address for fallback shells, \fBexec\fR, forwarding, \fBcp\fR, and
-Human <-> AI collaboration channels (default \fI0.0.0.0:4443\fR).
-.TP
-.BR \-\-privsep
-Enable multi-process privilege separation: isolates the network-facing worker
-under Linux \fBseccomp-bpf\fR, macOS Seatbelt (\fBsandbox_init\fR), or a Windows
-Job Object (\fBActiveProcessLimit=1\fR), delegating command execution to a
-monitor broker over an authenticated stdin-bootstrapped loopback channel.
+Optional append-only Ed25519-signed hash-chained JSONL event log.
 .TP
 .BR \-\-sandbox
-Apply OS syscall hardening in single-process daemon mode.
+Recommended interactive daemon mode (Linux/Android \fBseccomp-bpf\fR denylist;
+allows interactive PTYs). Used by packaged \fBmoted.service\fR. Mutually
+exclusive with \fB\-\-privsep\fR.
+.TP
+.BR \-\-privsep
+Restricted non-PTY multi-process mode: monitor exec broker + locked worker
+(Linux/Android \fBseccomp-bpf\fR no-exec/no-fork, macOS Seatbelt, Windows Job
+Object). Interactive PTY and \fB\-\-raw\fR requests are denied. Forwards
+\fBSIGHUP\fR to the worker. Cannot be combined with \fB\-\-run\-as\fR.
 .TP
 .BR \-\-run\-as " " \fIUSER\fR
-Drop privileges to \fIUSER\fR after binding sockets (Unix only; refuses UID 0).
+Drop privileges to \fIUSER\fR after binding sockets (Unix; refuses UID 0; not
+combinable with \fB\-\-privsep\fR).
+.TP
+.BR \-\-shell " " \fIPATH\fR
+Override login shell for PTY sessions.
 .SH ENVIRONMENT
 .TP
-.B SSH_AUTH_SOCK
-Unix domain socket path for \fBssh-agent\fR Ed25519 signing.
+.B MOTE_GRANT
+Ephemeral bearer grant token (\fBmote\-grant\-v1:...\fR). Treat as a secret;
+prefer command-scoped assignment rather than exporting globally.
 .TP
 .B MOTE_KNOWN_HOSTS
 Override path to \fIknown_hosts\fR (default \fI~/.ssh/known_hosts\fR).
 .TP
-.B MOTE_GRANT
-Self-contained ephemeral LLM / AI Agent delegation grant (\fBmote\-grant\-v1:...\fR)
-generated by \fBmote grant\fR; decoded strictly in RAM with automatic TTL expiry.
+.B SSH_AUTH_SOCK
+Unix domain socket path for \fBssh-agent\fR Ed25519 / FIDO2 SK signing.
 .TP
 .B MOTE_KEY_PASSPHRASE
 Non-interactive passphrase for encrypted OpenSSH \fIid_ed25519\fR keys.
-.SH FILES
+.TP
+.B NO_COLOR
+Disable ANSI terminal colors and TTY keygen animation when set.
+.SH PACKAGED SERVICE FILES
+When installed via Debian/RPM packages, \fBmoted.service\fR runs as
+\fBmote:mote\fR with \fB\-\-sandbox\fR, \fBProtectSystem=strict\fR,
+\fBPrivateTmp=yes\fR, and \fBReadWritePaths=/var/log/mote /var/lib/mote\fR
+(manual \fBmote daemon\fR does not load these paths automatically):
 .TP
 .I /etc/mote/host_ed25519
-Default daemon host private key (mode 0600).
+Host private key (mode 0600, owned by \fBmote:mote\fR).
 .TP
 .I /etc/mote/authorized_keys
-Default daemon authorized Ed25519 client public keys.
+Authorized client public keys.
 .TP
 .I /var/log/mote/audit.jsonl
-Default signed tamper-evident JSONL audit log.
+Signed JSONL event log.
 .SH SECURITY NOTICE
-Mote is early-beta software and has not undergone an independent third-party
-cryptographic audit. Run \fBmote daemon\fR side-by-side with OpenSSH
-(\fBsshd\fR on TCP/22) rather than as your sole production access path.
+Mote is early-beta software without an independent third-party cryptographic
+audit. Run \fBmote daemon\fR alongside OpenSSH (\fBsshd\fR on TCP/22) rather
+than as your sole production remote access path.
 .SH SEE ALSO
 .BR ssh (1),
 .BR ssh-agent (1),

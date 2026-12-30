@@ -1074,6 +1074,12 @@ fn handle_tcp_client(
     if first_plain[0] < 0x20 {
         require_cap(link.granted_caps, CAP_PTY)?;
         if strict_worker_sandbox {
+            let _ = ch.send_frame(&Mote2Frame::ChanClose {
+                chan_id: 0,
+                code: 0x1000_007E,
+            });
+            let _ = ch.conn.flush();
+            let _ = ch.conn.shutdown(std::net::Shutdown::Write);
             return Err(deny_privsep_pty(&aud, &link.session_name));
         }
         aud.rec("tcp_pty_open", &link.session_name);
@@ -1135,6 +1141,7 @@ fn handle_tcp_client(
             link.client_pub,
             link.granted_caps,
             link.used_cert,
+            link.cert_valid_before_s,
             &audit_id,
             audit_log.as_ref(),
             &collab,
@@ -1187,6 +1194,12 @@ fn handle_tcp_client(
         } => {
             require_cap(link.granted_caps, CAP_PTY)?;
             if strict_worker_sandbox {
+                let _ = ch.send_frame(&Mote2Frame::ChanClose {
+                    chan_id,
+                    code: 0x1000_007E,
+                });
+                let _ = ch.conn.flush();
+                let _ = ch.conn.shutdown(std::net::Shutdown::Write);
                 return Err(deny_privsep_pty(&aud, &target_host));
             }
             aud.rec("raw_pty_open", &target_host);
@@ -1886,6 +1899,7 @@ fn run_live_tcp_client_inner(
     let _ = ch.conn.set_nonblocking(true);
     let mut rx_buf = [0u8; 8192];
 
+    let mut saw_server_pkt = false;
     while !cli.is_closed() {
         let now = ch.epoch.elapsed().as_micros() as u64;
         ui.step_input(&tty, &mut cli, now);
@@ -1894,6 +1908,11 @@ fn run_live_tcp_client_inner(
             let _ = ch.conn.set_nonblocking(false);
             for p in pkts {
                 if write_tcp_frame(&mut ch.conn, &p).is_err() {
+                    if !saw_server_pkt {
+                        return Err(RtErr::Msg(
+                            "interactive PTY closed by server (if server uses --privsep, switch to --sandbox)",
+                        ));
+                    }
                     return Err(RtErr::Msg("tcp write failed"));
                 }
             }
@@ -1904,6 +1923,7 @@ fn run_live_tcp_client_inner(
             Ok(Some(_)) => {
                 while let Some(p) = ch.pending.pop_front() {
                     if let Ok(evs) = cli.on_packet(&p, now) {
+                        saw_server_pkt = true;
                         ui.on_events(evs);
                     }
                 }
@@ -1912,10 +1932,13 @@ fn run_live_tcp_client_inner(
         ui.render(&tty, &cli);
         std::thread::sleep(Duration::from_millis(4));
     }
-    Ok(match cli.lifecycle {
-        Lifecycle::Closed { exit_code, .. } => exit_code.min(255) as u8,
-        _ => 0,
-    })
+    match cli.lifecycle {
+        Lifecycle::Closed { exit_code, .. } => Ok(exit_code.min(255) as u8),
+        _ if !saw_server_pkt => Err(RtErr::Msg(
+            "interactive PTY closed by server (if server uses --privsep, switch to --sandbox)",
+        )),
+        _ => Ok(0),
+    }
 }
 
 /// Local port forwarding (`-L local_bind:dst_host:dst_port`) over encrypted PQ Mote tunnel.

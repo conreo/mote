@@ -280,11 +280,11 @@ pub fn print_error_with_hints(msg: &str) {
     }
 }
 
-/// Top-level modern help screen.
+/// Top-level modern help screen (writes to stdout for clean piping).
 #[cold]
 #[inline(never)]
 pub fn print_main_help() {
-    let t = Theme::stderr();
+    let t = Theme::stdout();
     let a = t.accent();
     let b = t.bold();
     let c = t.cyan();
@@ -292,69 +292,74 @@ pub fn print_main_help() {
     let r = t.reset();
     let ver = env!("CARGO_PKG_VERSION");
 
-    eprintln!(
+    println!(
         "\
-{a}mote{r} {d}v{ver}{r} — Post-quantum roaming remote shell {d}(ML-KEM-768 + X25519 + Ed25519){r}
+{a}mote{r} {d}v{ver}{r} — Low-bandwidth post-quantum roaming remote shell {d}(ML-KEM-768 + X25519 + Ed25519){r}
 
 {b}USAGE{r}
-  {c}mote{r} [options] [user@]<host[:port]> [-- <cmd>]
+  {c}mote{r} [options] <host[:port]> [-- <cmd>]
   {c}mote{r} <command> [options]
 
 {b}CONNECT{r}
-  {c}mote <host>{r}                   Interactive roaming shell {d}(UDP 4242, TCP fallback){r}
-  {c}mote <host> -- <cmd>{r}          Non-interactive binary-clean exec {d}(TCP 4443){r}
-  {c}mote --tofu <host>{r}            Verify fingerprint & pin new host to known_hosts
-  {c}mote -s <name> <host>{r}         Attach/resume a named detached session
+  {c}mote <host>{r}                   Interactive roaming shell {d}(UDP 4242, TCP 4443 fallback){r}
+  {c}mote -s <name> <host>{r}         Attach/resume a named detached session {d}(1h in-memory){r}
+  {c}mote <host> -- <cmd>{r}          Non-interactive bounded binary exec {d}(TCP 4443, <=16 MiB){r}
+  {c}mote --raw <host>{r}             Raw passthrough PTY over TCP {d}(for 256-color/modern TUI){r}
+  {c}mote --tofu <host>{r}            Verify fingerprint & pin UDP + TCP host keys to known_hosts
 
 {b}PAIR & IDENTITY{r}
   {c}pair{r}                          Show a single-use PQ QR code to authorize a device
   {c}join{r} <uri>                    Pair this device from a `mote://pair?...` URI
-  {c}id{r} {d}(alias: whoami){r}            Show the active default identity & fingerprint
+  {c}id{r} [host] {d}(alias: whoami){r}     Show the active identity & fingerprint
   {c}keygen{r} [path]                 Generate a 256-bit OS-CSPRNG Ed25519 key {d}(default ~/.mote/id_ed25519){r}
-  {c}grant{r}                         Mint or inspect an ephemeral RAM-only AI agent grant
+  {c}grant{r}                         Mint or inspect an ephemeral bearer grant (`MOTE_GRANT`)
 
 {b}FILES & TUNNELS{r}
-  {c}cp{r} [-r] <src> <dst>           Encrypted, SHA-256 verified file / directory copy
+  {c}cp{r} [-r] <src> <dst>           Encrypted, SHA-256 verified file / directory copy {d}(<=256 MiB){r}
   {c}forward{r} -L|-R|-D <spec> <h>   Local, remote, Unix socket, or SOCKS5 forwarding
+  {c}mote -L|-R|-D <spec> <host>{r}   Inline forwarding shorthand
 
-{b}HUMAN ↔ AI COLLABORATION{r}
-  {c}attach{r} -s <name> <host>       Observe a live session {d}(--read-only, --json){r}
-  {c}handoff{r} -s <name> --to <who>  Transfer live control {d}(human | agent | shared){r}
-  {c}blob fetch{r} <sha256> <host>    Fetch a content-addressed output blob on demand
+{b}COLLABORATION & BLOBS{r}
+  {c}attach{r} -s <name> <host>       Live read-only observation {d}(--read-only, --json){r}
+  {c}handoff{r} -s <name> --to <who> <host>  {d}[experimental]{r} Switch session control owner
+  {c}blob fetch{r} <sha256> <host>    {d}[experimental]{r} Fetch a stored exec output blob
 
 {b}SERVER & AUDIT{r}
-  {c}daemon{r}                        Run multi-session PQ server {d}(--sandbox | --privsep){r}
-  {c}cert{r} issue|inspect            Issue or inspect capability-scoped certificates
-  {c}audit verify{r} <jsonl>          Verify Ed25519 hash-chained tamper-evident logs
+  {c}daemon{r}                        Multi-session PQ server {d}(--sandbox for PTYs | --privsep non-PTY){r}
+  {c}cert{r} issue|inspect            Issue or inspect capability-scoped Ed25519 certificates
+  {c}audit verify{r} <jsonl> --server-pub <hex>  Verify Ed25519 hash-chained audit logs
   {c}bench{r}                         Run built-in PQ handshake, VT & sync benchmarks
 
 {b}COMMON OPTIONS{r}
-  {c}-i, --key <path|agent>{r}        Client key {d}(auto: ~/.mote/id_ed25519 → ~/.ssh/id_ed25519 → agent){r}
-  {c}-p, --port <n>{r}                Override port {d}(4242 UDP shell, 4443 TCP exec/cp){r}
-  {c}-J, --jump <host>{r}             Connect via a Mote bastion jump host
-  {c}--tofu{r}                        Interactive Trust-On-First-Use over TCP
-  {c}--tcp{r} / {c}--raw{r}                 Force TCP transport / raw passthrough PTY
+  {c}-i, --key <path|agent>{r}        Client key {d}(MOTE_GRANT → -i → ~/.ssh/config → ~/.mote → ~/.ssh → sk → agent){r}
+  {c}-p, --port <n>{r}                Primary connection port {d}(4242 UDP shell, 4443 TCP exec/cp){r}
+  {c}--tcp{r} / {c}--tcp-port <n>{r}        Force TCP / set TCP fallback & TOFU port {d}(default 4443){r}
+  {c}--cert <file>{r}                 Present a CA-signed capability certificate
+  {c}-J, --jump <host>{r}             Connect via a Mote bastion jump host {d}(--jump-pub <hex>){r}
+  {c}--tofu{r}                        Interactive Trust-On-First-Use over TCP {d}(pins UDP + TCP){r}
   {c}--server-pub <hex>{r}            Pin server Ed25519 public key directly
   {c}-V, --version{r}                 Print version and cryptographic suite
-  {c}-h, --help{r}                    Print help {d}(also: mote <command> --help){r}
+  {c}-h, --help{r}                    Print help {d}(also: mote help <command> or mote <command> --help){r}
 
 {b}EXAMPLES{r}
-  {d}# Pair a phone or laptop in 10 seconds{r}
-  mote pair --key /etc/mote/host_ed25519 --auth /etc/mote/authorized_keys
-  mote join 'mote://pair?...'
+  {d}# Server: pair your first device, then start the sandboxed daemon{r}
+  sudo mote pair --host-key /etc/mote/host_ed25519 --auth /etc/mote/authorized_keys
+  sudo systemctl enable --now moted
 
-  {d}# Connect with zero flags (auto-selects your paired identity){r}
-  mote 192.168.1.25
-  mote 192.168.1.25 -- \"uname -a\"
-  mote cp -r ./dist 192.168.1.25:/var/lib/mote/dist"
+  {d}# Client: join once, then connect with zero flags{r}
+  mote join 'mote://pair?...' --name laptop
+  mote -s work 192.168.1.25
+  mote 192.168.1.25 -- 'uname -a'
+  mote cp ./example.txt 192.168.1.25:/var/lib/mote/example.txt"
     );
 }
 
-/// Focused help screen for individual subcommands (`mote <cmd> --help`).
+/// Focused help screen for individual subcommands (`mote <cmd> --help` / `mote help <cmd>`).
+/// Writes to stdout for clean piping.
 #[cold]
 #[inline(never)]
 pub fn print_subcommand_help(cmd: &str) -> bool {
-    let t = Theme::stderr();
+    let t = Theme::stdout();
     let b = t.bold();
     let c = t.cyan();
     let d = t.dim();
@@ -366,18 +371,21 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
 {b}mote pair{r} — Authorize a new device over ML-KEM-768 + X25519 via QR code
 
 {b}USAGE{r}
-  {c}mote pair{r} --key <host_key> --auth <authorized_keys> [options]
+  {c}mote pair{r} --host-key <file> --auth <file> [options]
 
 {b}OPTIONS{r}
-  {c}--key <file>{r}        Server host Ed25519 key {d}(e.g. /etc/mote/host_ed25519){r}
-  {c}--auth <file>{r}       authorized_keys file to append the new device to
-  {c}--bind <ip:port>{r}    Listening address {d}(default 0.0.0.0:0){r}
-  {c}--host <ip[:port]>{r}  Advertised address encoded in the QR code
-  {c}--ttl <secs>{r}        Single-use invite lifetime {d}(10–300, default 60){r}
-  {c}--udp-port <port>{r}   Daemon UDP port advertised to client {d}(default 4242){r}
-  {c}--tcp-port <port>{r}   Daemon TCP port advertised to client {d}(default 4443){r}
-  {c}--yes{r}               Skip interactive SAS approval prompt
-  {c}--no-qr{r}             Print the URI only (no Unicode QR matrix)"
+  {c}-k, --host-key <file>{r}   Server host Ed25519 key {d}(alias: --key){r}
+  {c}-a, --auth <file>{r}       authorized_keys file to append the new device to
+  {c}--bind <ip:port>{r}        Temporary pairing TCP listener {d}(default 0.0.0.0:0){r}
+  {c}--host <ip[:port]>{r}      Advertised pairing address encoded in the QR code
+  {c}--ttl <secs>{r}            Single-use invite lifetime {d}(10–300, default 60){r}
+  {c}--udp-port <port>{r}       Daemon UDP port advertised to client {d}(default 4242){r}
+  {c}--tcp-port <port>{r}       Daemon TCP port advertised to client {d}(default 4443){r}
+  {c}--yes{r}                   Skip interactive server-side fingerprint approval prompt
+  {c}--no-qr{r}                 Suppress the Unicode QR matrix (still prints command & fingerprint)
+
+{b}NOTES{r}
+  • Reload an already-running daemon after pairing (`sudo systemctl reload moted`)."
         )),
         "join" => Some(format!(
             "\
@@ -387,9 +395,9 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
   {c}mote join{r} <mote://pair?...> [options]
 
 {b}OPTIONS{r}
-  {c}-i, --key <file>{r}        Client key path {d}(default: ~/.mote/id_ed25519 or ~/.ssh/id_ed25519){r}
-  {c}--known-hosts <file>{r}    known_hosts file to pin {d}(default: ~/.ssh/known_hosts){r}
-  {c}--name <label>{r}          Device label saved in server authorized_keys"
+  {c}-i, --key <file>{r}        Client key path {d}(default: ~/.mote/id_ed25519 if present, else ~/.ssh/id_ed25519, else create ~/.mote/id_ed25519){r}
+  {c}--known-hosts <file>{r}    known_hosts file to pin {d}(default: $MOTE_KNOWN_HOSTS or ~/.ssh/known_hosts){r}
+  {c}--name <label>{r}          Device label saved in server authorized_keys {d}(alias: --label){r}"
         )),
         "keygen" => Some(format!(
             "\
@@ -399,22 +407,24 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
   {c}mote keygen{r} [key_file]    {d}(defaults to ~/.mote/id_ed25519){r}
 
 {b}NOTES{r}
-  • Uses getrandom(2) / SecRandomCopyBytes / BCryptGenRandom directly (no userspace PRNG).
+  • Pulls 256 bits directly from getrandom(2) / SecRandomCopyBytes / BCryptGenRandom.
   • Refuses to overwrite an existing file (O_CREAT | O_EXCL | O_NOFOLLOW, mode 0600).
-  • Zeroizes private seed bytes immediately after writing."
+  • Non-TTY stdout outputs `public=<64-hex>`; run `mote id -i <key_file>` for the `ssh-ed25519` line."
         )),
         "id" | "whoami" => Some(format!(
             "\
-{b}mote id{r} — Show the active default identity Mote will use to connect
+{b}mote id{r} — Show the active identity Mote will use to connect
 
 {b}USAGE{r}
-  {c}mote id{r} [-i <key|agent>]
+  {c}mote id{r} [host] [-i <key|agent>]
 
 {b}RESOLUTION ORDER{r}
-  1. Explicit `-i <key>` or `MOTE_GRANT`
-  2. `~/.mote/id_ed25519` {d}(created by `mote join` or `mote keygen`){r}
-  3. `~/.ssh/id_ed25519` / `~/.ssh/id_ed25519_sk`
-  4. `SSH_AUTH_SOCK` {d}(ssh-agent){r}"
+  1. `MOTE_GRANT` {d}(when neither `-i` nor `--cert` is set){r}
+  2. Explicit `-i <key>`
+  3. `~/.ssh/config` `IdentityFile` {d}(when [host] is given){r}
+  4. `~/.mote/id_ed25519`
+  5. `~/.ssh/id_ed25519` → `~/.ssh/id_ed25519_sk`
+  6. `SSH_AUTH_SOCK` {d}(ssh-agent){r}"
         )),
         "cp" => Some(format!(
             "\
@@ -425,78 +435,131 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
   {c}mote cp{r} [-r] [opts] <host[:port]:/remote/path> <local>
 
 {b}OPTIONS{r}
-  {c}-r, --recursive{r}     Transfer an entire directory tree (zip-slip & symlink protected)
+  {c}-r, --recursive{r}     Transfer an entire directory tree {d}(<=10,000 entries, depth 64, <=256 MiB){r}
   {c}-i, --key <path>{r}    Override client identity
   {c}-J, --jump <host>{r}   Transfer through a bastion jump host
-  {c}--tofu{r}              Verify & pin unknown host key on first connect"
+  {c}--tofu{r}              Verify & pin unknown host key on first connect
+
+{b}NOTES{r}
+  • Destination filename must be explicit (trailing `/` or `.` is rejected).
+  • Single files and recursive archives are bounded at 256 MiB."
         )),
         "forward" => Some(format!(
             "\
 {b}mote forward{r} — Encrypted TCP, Unix socket, and SOCKS5 port forwarding
 
 {b}USAGE{r}
-  {c}mote forward{r} -L [bind:]port:dst:dstport <host[:port]>
-  {c}mote forward{r} -L /local.sock:/remote.sock <host[:port]>
-  {c}mote forward{r} -R [bind:]port:dst:dstport <host[:port]>
-  {c}mote forward{r} -D [bind:]port <host[:port]>"
+  {c}mote forward{r} -L [bind:]port:dst:dstport [opts] <host[:port]>
+  {c}mote forward{r} -L /local.sock:/remote.sock [opts] <host[:port]>
+  {c}mote forward{r} -R [bind:]port:dst:dstport [opts] <host[:port]>
+  {c}mote forward{r} -D [bind:]port [opts] <host[:port]>
+
+{b}NOTES{r}
+  • Inline syntax `mote -L|-R|-D <spec> <host>` is equivalent.
+  • `-R` accepts one inbound connection (120s accept timeout) and exits when that relay finishes."
         )),
         "grant" => Some(format!(
             "\
-{b}mote grant{r} — Ephemeral, RAM-only, capability-scoped grants for AI agents
+{b}mote grant{r} — Ephemeral, capability-scoped bearer grants for AI agents & CI
 
 {b}USAGE{r}
-  {c}mote grant{r} --ca <ca_key> [--ttl 900] [--caps read-only|exec,...] [--cmd-prefix <cmd>] [--json]
+  {c}mote grant{r} --ca-key <key> [--ttl 900] [--caps <csv>] [--cmd-prefix <cmd>] [--json]
   {c}mote grant inspect{r} [grant_token]
 
-{b}EXAMPLE{r}
-  export MOTE_GRANT=\"$(mote grant --ca ca.key --caps exec --cmd-prefix 'git status' --ttl 300)\"
-  mote prod-box -- \"git status\""
+{b}CAPABILITIES (--caps){r}
+  pty, exec, fwd (port-fwd), cp (bulk-cp), ro (read-only), agent, collab, all
+  {d}Default: read-only · Allowed TTL: 10–86400s (default 900s){r}
+
+{b}SECURITY & EXAMPLE{r}
+  • The daemon must trust the CA public key via `--trusted-ca <ca.pub>` (alias `--ca`).
+  • Treat the grant token as a bearer secret (it embeds the ephemeral private seed).
+  • Prefer command-scoped assignment rather than `export MOTE_GRANT=...`:
+    grant=$(mote grant --ca-key ca.key --caps exec --cmd-prefix 'git status' --ttl 300)
+    MOTE_GRANT=\"$grant\" mote prod-box -- 'git status -sb'; unset grant"
         )),
         "daemon" => Some(format!(
             "\
 {b}mote daemon{r} — Multi-session post-quantum Mote server
 
 {b}USAGE{r}
-  {c}mote daemon{r} --key <host_key> --auth <authorized_keys> [options]
+  {c}mote daemon{r} --host-key <file> [--auth <file>] [--trusted-ca <file>] [options]
 
 {b}OPTIONS{r}
-  {c}--udp <ip:port>{r} / {c}--no-udp{r}    Interactive roaming UDP listener {d}(default 0.0.0.0:4242){r}
-  {c}--tcp <ip:port>{r} / {c}--no-tcp{r}    Exec/cp/forward/fallback TCP listener {d}(default 0.0.0.0:4443){r}
-  {c}--ca <file>{r}                   Trusted CA public key(s) for certs & `MOTE_GRANT`
-  {c}--audit-log <jsonl>{r}           Ed25519 hash-chained tamper-evident audit log
-  {c}--sandbox{r}                     Kernel sandbox (seccomp-bpf / Seatbelt) allowing PTYs
-  {c}--privsep{r}                     Monitor + locked no-exec/no-fork worker (exec-only)
-  {c}--run-as <user>{r}               Drop privileges to OS user after binding sockets
-  {c}--shell <path>{r}                Override default login shell"
+  {c}-k, --host-key <file>{r}       Server Ed25519 host private key {d}(alias: --key){r}
+  {c}-a, --auth <file>{r}           Authorized client public keys {d}(at least --auth or --trusted-ca required){r}
+  {c}--trusted-ca <file>{r}         Trusted CA public key(s) for certs & grants {d}(alias: --ca){r}
+  {c}--listen-udp <ip:port>{r}      Interactive roaming UDP listener {d}(alias: --udp, default 0.0.0.0:4242){r}
+  {c}--listen-tcp <ip:port>{r}      Exec/cp/forward/fallback TCP listener {d}(alias: --tcp, default 0.0.0.0:4443){r}
+  {c}--no-udp{r} / {c}--no-tcp{r}         Disable UDP or TCP listener {d}(cannot disable both){r}
+  {c}--audit-log <jsonl>{r}         Ed25519 hash-chained signed event log
+  {c}--sandbox{r}                   Recommended interactive mode (Linux seccomp-bpf denylist; allows PTYs)
+  {c}--privsep{r}                   Restricted non-PTY mode (Monitor broker + locked no-exec/no-fork worker; denies PTYs)
+  {c}--run-as <user>{r}             Drop privileges after binding sockets {d}(not combinable with --privsep){r}
+  {c}--shell <path>{r}              Override default login shell for PTYs"
         )),
         "attach" | "handoff" => Some(format!(
             "\
-{b}mote {cmd}{r} — Live Human ↔ AI session observation and control handoff
+{b}mote {cmd}{r} — Live session observation and experimental control handoff
 
 {b}USAGE{r}
   {c}mote attach{r} -s <session> [--read-only] [--json] [opts] <host[:port]>
-  {c}mote handoff{r} -s <session> --to human|agent|shared [opts] <host[:port]>"
+  {c}mote handoff{r} -s <session> --to human|agent|shared [opts] <host[:port]>
+
+{b}NOTES{r}
+  • `mote attach` streams live screen updates (read-only CLI observer).
+  • `mote handoff` is experimental: it updates the session control owner metadata, while interactive two-client agent write-attach is not yet exposed in the CLI."
+        )),
+        "blob" => Some(format!(
+            "\
+{b}mote blob fetch{r} — Fetch a byte range from a stored exec output blob [experimental]
+
+{b}USAGE{r}
+  {c}mote blob fetch{r} <sha256> [--offset N] [--len M] [opts] <host[:port]>
+
+{b}NOTES{r}
+  • Daemon automatically stores exec stdout >= 4 KiB (up to 4 MiB/blob, 64 items, 16 MiB store).
+  • Default `--len` is 65536 bytes; repeat with `--offset` for larger blobs."
         )),
         "cert" => Some(format!(
             "\
 {b}mote cert{r} — Capability-scoped, short-lived Ed25519 certificates
 
 {b}USAGE{r}
-  {c}mote cert issue{r} --ca <ca_key> --subject <pub> --ttl <secs> [--caps exec,pty,cp,fwd,read-only] [--cmd-prefix <cmd>] -o <cert_file>
-  {c}mote cert inspect{r} <cert_file>"
+  {c}mote cert issue{r} --ca-key <key> --subject <pub|file> --ttl <secs> [--caps <csv>] [--cmd-prefix <cmd>] [--serial <n>] -o <file>
+  {c}mote cert inspect{r} <cert_file>
+
+{b}NOTES{r}
+  • Defaults: `--ttl 3600`, `--caps exec`, `--serial 1`."
         )),
         "audit" => Some(format!(
             "\
-{b}mote audit{r} — Verify tamper-evident Ed25519 hash-chained JSONL logs
+{b}mote audit{r} — Verify tamper-evident Ed25519 hash-chained JSONL event logs
 
 {b}USAGE{r}
-  {c}mote audit verify{r} <audit.jsonl> --server-pub <64-hex>"
+  {c}mote audit verify{r} <audit.jsonl> --server-pub <64-hex>
+
+{b}NOTES{r}
+  • Verifies up to 16 MiB per log file (rotate logs periodically in production)."
+        )),
+        "bench" | "bench-v2" => Some(format!(
+            "\
+{b}mote {cmd}{r} — Run built-in post-quantum handshake, VT engine, and sync benchmarks
+
+{b}USAGE{r}
+  {c}mote {cmd}{r}"
+        )),
+        "version" => Some(format!(
+            "\
+{b}mote version{r} — Print the Mote version and cryptographic suite
+
+{b}USAGE{r}
+  {c}mote version{r} | {c}mote -V{r} | {c}mote --version{r}"
         )),
         _ => None,
     };
 
     if let Some(body) = text {
-        eprintln!("{body}");
+        println!("{body}");
         true
     } else {
         false

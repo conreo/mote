@@ -43,8 +43,8 @@ use crate::mote2_runtime::{
     TcpV2Channel, EXEC_HANDSHAKE_TIMEOUT, MAX_AUTH_FILE_BYTES,
 };
 use crate::openssh_compat::{
-    append_known_host_ed25519, format_openssh_fingerprint_sha256, parse_target_spec,
-    resolve_host_addr, verify_known_hosts, OpenSshError, SkAuthorizedKey,
+    format_openssh_fingerprint_sha256, parse_target_spec,
+    resolve_host_addr, OpenSshError, SkAuthorizedKey,
 };
 use crate::pty_sys::{read_stdin_nonblocking, LocalTty, PtyProcess};
 use crate::varint::{hex_decode_32, hex_encode_into};
@@ -1002,21 +1002,42 @@ pub fn tofu_confirm_and_save(
     pub_key: &[u8; 32],
     auto_accept: bool,
 ) -> Result<(), String> {
-    let existing = kh_path
-        .to_str()
-        .and_then(|s| read_text_bounded(s, MAX_AUTH_FILE_BYTES, "read known_hosts").ok())
-        .unwrap_or_default();
-    match verify_known_hosts(&existing, host, port, pub_key) {
-        Ok(()) => return Ok(()),
-        Err(OpenSshError::UnknownHostKey) => {}
-        Err(e) => return Err(e.to_string()),
+    tofu_confirm_and_save_ports(kh_path, host, &[port], pub_key, auto_accept)
+}
+
+/// Interactive TOFU confirmation prompt that atomically commits one or more ports for `host`.
+#[cold]
+#[inline(never)]
+pub fn tofu_confirm_and_save_ports(
+    kh_path: &Path,
+    host: &str,
+    ports: &[u16],
+    pub_key: &[u8; 32],
+    auto_accept: bool,
+) -> Result<(), String> {
+    let existing = crate::openssh_compat::read_known_hosts_strict(kh_path)?;
+    let mut to_add: Vec<u16> = Vec::with_capacity(ports.len());
+    for &p in ports {
+        match crate::openssh_compat::verify_known_hosts_unique(&existing, host, p, pub_key) {
+            Ok(()) => {}
+            Err(OpenSshError::UnknownHostKey) => {
+                if !to_add.contains(&p) {
+                    to_add.push(p);
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        }
     }
+    if to_add.is_empty() {
+        return Ok(());
+    }
+    let display_port = to_add[0];
 
     let fp = format_openssh_fingerprint_sha256(pub_key);
     let t = crate::cli_ui::Theme::stderr();
     if !auto_accept {
         eprintln!(
-            "{y}!{r} {b}Verify new host '{host}' (port {port}){r}",
+            "{y}!{r} {b}Verify new host '{host}' (port {display_port}){r}",
             y = t.yellow(),
             b = t.bold(),
             r = t.reset(),
@@ -1056,7 +1077,9 @@ pub fn tofu_confirm_and_save(
             return Err("host key verification rejected by user".into());
         }
     }
-    append_known_host_ed25519(kh_path, host, port, pub_key)?;
+    // Pass ALL requested ports so append_known_hosts_ed25519_atomic revalidates every port
+    // (including already-pinned ports) under the file lock before committing, closing TOCTOU.
+    crate::openssh_compat::append_known_hosts_ed25519_atomic(kh_path, host, ports, pub_key)?;
     eprintln!(
         "{g}✓{r} Permanently pinned '{host}' (ED25519 {fp}) to known_hosts.",
         g = t.green(),
@@ -2233,6 +2256,7 @@ fn run_raw_pty_client_inner(
 
     let mut in_buf = [0u8; 4096];
     let mut exit_code: u32 = 0;
+    let mut saw_server_frame = false;
     let mut stdin_eof = false;
 
     loop {
@@ -2290,6 +2314,7 @@ fn run_raw_pty_client_inner(
         let mut done = false;
         while let Some(p) = ch.pending.pop_front() {
             did_work = true;
+            saw_server_frame = true;
             match ch.open_pkt(&p)? {
                 Mote2Frame::ChanData {
                     chan_id: 1,
@@ -2306,6 +2331,14 @@ fn run_raw_pty_client_inner(
                     }
                 }
                 Mote2Frame::ChanClose { chan_id: 1, code } => {
+                    if code == 0x1000_007E {
+                        return Err(RtErr::Msg(
+                            "interactive PTY disabled in --privsep daemon (use --sandbox for interactive shells)",
+                        ));
+                    }
+                    if code == 0x1000_006E {
+                        return Err(RtErr::Msg("session closed: certificate or grant expired"));
+                    }
                     exit_code = code;
                     done = true;
                     break;
@@ -2319,6 +2352,11 @@ fn run_raw_pty_client_inner(
         if !did_work {
             std::thread::sleep(Duration::from_millis(4));
         }
+    }
+    if !saw_server_frame {
+        return Err(RtErr::Msg(
+            "server closed raw PTY before opening (if server uses --privsep, switch to --sandbox)",
+        ));
     }
     Ok(exit_code.min(255) as u8)
 }
@@ -2418,7 +2456,7 @@ pub fn parse_caps_csv(spec: &str) -> Result<u32, String> {
             "ro" | "read-only" => mask |= CAP_READ_ONLY,
             "agent" => mask |= CAP_AGENT_STREAM,
             "collab" => mask |= CAP_COLLAB_WRITE,
-            "all" => mask |= CAP_ALL_INTERACTIVE | CAP_AGENT_STREAM | CAP_COLLAB_WRITE,
+            "all" => mask |= CAP_ALL_INTERACTIVE | CAP_READ_ONLY | CAP_AGENT_STREAM | CAP_COLLAB_WRITE,
             _ => return Err("unknown capability in --caps".into()),
         }
     }
@@ -2535,6 +2573,19 @@ fn issue_cert_to_file_inner(
 ) -> Result<MoteCert, RtErr> {
     if ttl_secs == 0 {
         return Err(RtErr::Msg("certificate --ttl must be >= 1 second"));
+    }
+    if !allowed_cmd_prefix.is_empty()
+        && crate::mote2_crypto::authorize_capability(
+            CAP_EXEC,
+            CAP_EXEC,
+            allowed_cmd_prefix,
+            allowed_cmd_prefix,
+        )
+        .is_err()
+    {
+        return Err(RtErr::Msg(
+            "invalid --cmd-prefix: contains disallowed shell metacharacters or control bytes",
+        ));
     }
     let now_s = wall_unix_seconds();
     let valid_before_s = now_s

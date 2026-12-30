@@ -4,7 +4,7 @@
 use aes::Aes256Enc;
 use ctr::cipher::{BlockEncrypt, KeyInit};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::net::{SocketAddr, ToSocketAddrs};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
@@ -1249,6 +1249,29 @@ pub fn lookup_known_host_ed25519(
     Ok(chosen)
 }
 
+/// Strict enrollment/revalidation check: enforces both `verify_known_hosts` (catching `@revoked`
+/// even when no non-revoked pin exists) and `lookup_known_host_ed25519` uniqueness (rejecting
+/// conflicting multiple non-revoked keys for the same `(host, port)` regardless of line order).
+#[cold]
+#[inline(never)]
+pub fn verify_known_hosts_unique(
+    known_hosts_text: &str,
+    host: &str,
+    port: u16,
+    server_pub: &[u8; 32],
+) -> Result<(), OpenSshError> {
+    let direct = verify_known_hosts(known_hosts_text, host, port, server_pub);
+    if matches!(direct, Err(OpenSshError::HostKeyRevoked)) {
+        return Err(OpenSshError::HostKeyRevoked);
+    }
+    let unique = lookup_known_host_ed25519(known_hosts_text, host, port)?;
+    match (direct, unique) {
+        (Ok(()), Some(k)) if ct_eq_32(&k, server_pub) => Ok(()),
+        (Err(OpenSshError::UnknownHostKey), None) => Err(OpenSshError::UnknownHostKey),
+        _ => Err(OpenSshError::HostKeyMismatch),
+    }
+}
+
 /// Format OpenSSH `SHA256:<unpadded-base64>` fingerprint (matches `ssh-keygen -lf`).
 #[cold]
 #[inline(never)]
@@ -1262,6 +1285,22 @@ pub fn format_openssh_fingerprint_sha256(pub_key: &[u8; 32]) -> String {
     s
 }
 
+/// Format OpenSSH `SHA256:<unpadded-base64>` fingerprint for a FIDO2 `sk-ssh-ed25519@openssh.com` key.
+#[cold]
+#[inline(never)]
+pub fn format_openssh_sk_fingerprint_sha256(
+    pub_key: &[u8; 32],
+    application: &str,
+) -> Result<String, OpenSshError> {
+    let blob = encode_openssh_sk_ed25519_blob(pub_key, application)?;
+    let digest = Sha256::digest(&blob);
+    let b64 = base64_encode(&digest);
+    let mut s = String::with_capacity(7 + b64.len());
+    s.push_str("SHA256:");
+    s.push_str(b64.trim_end_matches('='));
+    Ok(s)
+}
+
 fn is_safe_known_host_name(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 255
@@ -1272,6 +1311,296 @@ fn is_safe_known_host_name(host: &str) -> bool {
         })
 }
 
+const MAX_KNOWN_HOSTS_BYTES: usize = 1_048_576;
+
+/// Resolve a `known_hosts` path fail-closed.
+/// - Truly absent path -> `Ok((path, false))`
+/// - Regular file (<= 1 MiB) -> `Ok((path, true))`
+/// - Symlink to an existing regular file (<= 1 MiB) -> `Ok((canonical_target, true))` so atomic
+///   writes replace the target file in place and preserve the symlink itself.
+/// - Dangling symlink, symlink loop, directory, non-regular file (FIFO/device), or > 1 MiB -> `Err`.
+#[cold]
+#[inline(never)]
+fn resolve_known_hosts_target(
+    path: &std::path::Path,
+) -> Result<(std::path::PathBuf, bool), String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((path.to_path_buf(), false)),
+        Err(e) => Err(format!("stat known_hosts: {e}")),
+        Ok(m) if m.file_type().is_symlink() => {
+            let resolved = std::fs::canonicalize(path)
+                .map_err(|e| format!("known_hosts symlink target invalid: {e}"))?;
+            let tm = std::fs::metadata(&resolved)
+                .map_err(|e| format!("stat known_hosts target: {e}"))?;
+            if tm.is_dir() {
+                return Err("known_hosts path is a directory".into());
+            }
+            if !tm.is_file() {
+                return Err("known_hosts path is not a regular file".into());
+            }
+            if tm.len() as usize > MAX_KNOWN_HOSTS_BYTES {
+                return Err("known_hosts exceeds 1 MiB safety limit".into());
+            }
+            Ok((resolved, true))
+        }
+        Ok(m) if m.is_dir() => Err("known_hosts path is a directory".into()),
+        Ok(m) if !m.is_file() => Err("known_hosts path is not a regular file".into()),
+        Ok(m) if m.len() as usize > MAX_KNOWN_HOSTS_BYTES => {
+            Err("known_hosts exceeds 1 MiB safety limit".into())
+        }
+        Ok(_) => Ok((path.to_path_buf(), true)),
+    }
+}
+
+/// Strictly read an existing `known_hosts` file up to 1 MiB.
+/// Returns `Ok(String::new())` ONLY when the file does not exist; fails closed on directories,
+/// dangling/invalid symlinks, non-regular files, oversized files (>1 MiB), permission errors,
+/// or invalid UTF-8 so a revoked pin can never be silently bypassed.
+#[cold]
+#[inline(never)]
+pub fn read_known_hosts_strict(path: &std::path::Path) -> Result<String, String> {
+    let (target, exists) = resolve_known_hosts_target(path)?;
+    if !exists {
+        return Ok(String::new());
+    }
+    let f = std::fs::File::open(&target).map_err(|e| format!("open known_hosts: {e}"))?;
+    let mut buf = Vec::new();
+    use std::io::Read;
+    f.take((MAX_KNOWN_HOSTS_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read known_hosts: {e}"))?;
+    if buf.len() > MAX_KNOWN_HOSTS_BYTES {
+        return Err("known_hosts exceeds 1 MiB safety limit".into());
+    }
+    String::from_utf8(buf).map_err(|_| "known_hosts is not valid UTF-8".into())
+}
+
+/// Atomically append one or more `(host, port)` Ed25519 pins to `known_hosts` under an exclusive
+/// directory lock (Unix `flock`), revalidating every port against the latest on-disk trust file
+/// (rejecting `@revoked`, mismatched, or conflicting pins introduced concurrently), preserving
+/// symlinks and file permissions, ignoring `SIGXFSZ` so `EFBIG` triggers cleanup cleanly, and
+/// committing via exclusive temp file + `sync_all` + `rename`.
+#[cold]
+#[inline(never)]
+pub fn append_known_hosts_ed25519_atomic(
+    path: &std::path::Path,
+    host: &str,
+    ports: &[u16],
+    pub_key: &[u8; 32],
+) -> Result<(), String> {
+    append_known_hosts_ed25519_atomic_checked(path, host, &[], ports, pub_key)
+}
+
+/// Same atomic locked commit as [`append_known_hosts_ed25519_atomic`], additionally requiring
+/// every port in `required_existing_ports` to ALREADY be present and uniquely pinned to `pub_key`
+/// under the directory lock (failing closed if a prior pin was deleted, truncated, replaced,
+/// revoked, or retargeted away while waiting on the lock).
+#[cold]
+#[inline(never)]
+pub fn append_known_hosts_ed25519_atomic_checked(
+    path: &std::path::Path,
+    host: &str,
+    required_existing_ports: &[u16],
+    ports: &[u16],
+    pub_key: &[u8; 32],
+) -> Result<(), String> {
+    if !is_safe_known_host_name(host) {
+        return Err("invalid host/port for known_hosts".into());
+    }
+    for &p in required_existing_ports {
+        if p == 0 {
+            return Err("invalid host/port for known_hosts".into());
+        }
+    }
+    let mut uniq_ports: Vec<u16> = Vec::with_capacity(ports.len());
+    for &p in ports {
+        if p == 0 {
+            return Err("invalid host/port for known_hosts".into());
+        }
+        if !uniq_ports.contains(&p) {
+            uniq_ports.push(p);
+        }
+    }
+    if uniq_ports.is_empty() && required_existing_ports.is_empty() {
+        return Ok(());
+    }
+
+    // Resolve target and acquire exclusive directory lock on Unix, retrying if a symlink
+    // retargeted to a different parent directory between resolution and lock acquisition.
+    #[cfg(unix)]
+    let (_dir_lock, target) = {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+        let mut attempts = 0u8;
+        loop {
+            attempts += 1;
+            if attempts > 8 {
+                return Err("known_hosts target changed concurrently; retry".into());
+            }
+            let (pre_target, _) = resolve_known_hosts_target(path)?;
+            if let Some(parent) = pre_target.parent() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
+                    crate::v03_ops::create_dir_all_mode(parent, 0o700)
+                        .map_err(|e| format!("create known_hosts dir: {e}"))?;
+                }
+            }
+            let lock_dir = match pre_target.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => std::path::Path::new("."),
+            };
+            let df =
+                std::fs::File::open(lock_dir).map_err(|e| format!("open known_hosts dir: {e}"))?;
+            loop {
+                let rc = unsafe { libc::flock(df.as_raw_fd(), libc::LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("lock known_hosts dir: {err}"));
+            }
+            // Re-resolve while holding the lock and verify the locked fd matches the current
+            // target's parent directory inode (st_dev, st_ino).
+            let (cur_target, _) = resolve_known_hosts_target(path)?;
+            let cur_parent = match cur_target.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => std::path::Path::new("."),
+            };
+            let lock_meta = df
+                .metadata()
+                .map_err(|e| format!("stat known_hosts lock dir: {e}"))?;
+            let cur_meta = std::fs::metadata(cur_parent)
+                .map_err(|e| format!("stat known_hosts target dir: {e}"))?;
+            if lock_meta.dev() == cur_meta.dev() && lock_meta.ino() == cur_meta.ino() {
+                break (df, cur_target);
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let target = {
+        let (pre_target, _) = resolve_known_hosts_target(path)?;
+        if let Some(parent) = pre_target.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                crate::v03_ops::create_dir_all_mode(parent, 0o700)
+                    .map_err(|e| format!("create known_hosts dir: {e}"))?;
+            }
+        }
+        pre_target
+    };
+
+    // Re-read and enforce unique non-revoked trust rules under the lock.
+    let existing = read_known_hosts_strict(&target)?;
+    for &p in required_existing_ports {
+        verify_known_hosts_unique(&existing, host, p, pub_key).map_err(|e| e.to_string())?;
+    }
+    let mut to_add: Vec<u16> = Vec::with_capacity(uniq_ports.len());
+    for &p in &uniq_ports {
+        match verify_known_hosts_unique(&existing, host, p, pub_key) {
+            Ok(()) => {}
+            Err(OpenSshError::UnknownHostKey) => to_add.push(p),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if to_add.is_empty() {
+        return Ok(());
+    }
+
+    #[cfg(unix)]
+    let orig_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&target)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777)
+    };
+
+    let host_lc = host.to_ascii_lowercase();
+    let pub_line = format_openssh_ed25519_pub(pub_key, "");
+    let mut combined = String::with_capacity(
+        existing.len() + to_add.len() * (host_lc.len() + pub_line.len() + 16),
+    );
+    combined.push_str(&existing);
+    if !combined.is_empty() && !combined.ends_with('\n') {
+        combined.push('\n');
+    }
+    for p in to_add {
+        if p == 22 {
+            combined.push_str(&host_lc);
+        } else {
+            combined.push('[');
+            combined.push_str(&host_lc);
+            combined.push_str("]:");
+            crate::v03_ops::push_u64_str(&mut combined, p as u64);
+        }
+        combined.push(' ');
+        combined.push_str(&pub_line);
+        combined.push('\n');
+    }
+    if combined.len() > MAX_KNOWN_HOSTS_BYTES {
+        return Err("known_hosts exceeds 1 MiB safety limit".into());
+    }
+
+    let fname = target
+        .file_name()
+        .ok_or_else(|| "invalid known_hosts file path".to_owned())?;
+    let suffix = crate::crypto::random_bytes::<8>().map_err(|e| e.to_string())?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(fname);
+    tmp_name.push(".mote.");
+    tmp_name.push(crate::varint::hex_encode(&suffix));
+    tmp_name.push(".tmp");
+    let tmp_path = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => std::path::PathBuf::from(tmp_name),
+    };
+
+    struct TmpGuard(Option<std::path::PathBuf>);
+    impl Drop for TmpGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    struct SigxfszGuard(libc::sighandler_t);
+    #[cfg(unix)]
+    impl Drop for SigxfszGuard {
+        fn drop(&mut self) {
+            if self.0 != libc::SIG_ERR {
+                unsafe {
+                    libc::signal(libc::SIGXFSZ, self.0);
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    let _sigxfsz_guard = SigxfszGuard(unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) });
+
+    let mut f = crate::pty_sys::create_exclusive_file_0600(&tmp_path)
+        .map_err(|e| format!("create known_hosts tmp: {e}"))?;
+    let mut guard = TmpGuard(Some(tmp_path.clone()));
+
+    #[cfg(unix)]
+    if let Some(mode) = orig_mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
+    }
+
+    f.write_all(combined.as_bytes())
+        .map_err(|e| format!("write known_hosts: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("sync known_hosts: {e}"))?;
+    drop(f);
+
+    std::fs::rename(&tmp_path, &target).map_err(|e| format!("replace known_hosts: {e}"))?;
+    guard.0 = None;
+    Ok(())
+}
+
 /// Append a trusted Ed25519 host key entry to `known_hosts` (0600 file, 0700 parent dir on Unix).
 #[inline(never)]
 pub fn append_known_host_ed25519(
@@ -1280,67 +1609,7 @@ pub fn append_known_host_ed25519(
     port: u16,
     pub_key: &[u8; 32],
 ) -> Result<(), String> {
-    append_known_host_ed25519_inner(path, host, port, pub_key)
-        .map_err(crate::mote2_runtime::fmt_rt_err)
-}
-
-#[cold]
-#[inline(never)]
-fn append_known_host_ed25519_inner(
-    path: &std::path::Path,
-    host: &str,
-    port: u16,
-    pub_key: &[u8; 32],
-) -> Result<(), crate::mote2_runtime::RtErr> {
-    use crate::mote2_runtime::RtErr;
-    if port == 0 || !is_safe_known_host_name(host) {
-        return Err(RtErr::Msg("invalid host/port for known_hosts"));
-    }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            crate::v03_ops::create_dir_all_mode(parent, 0o700)
-                .map_err(|e| RtErr::Io("create known_hosts dir", e))?;
-        }
-    }
-    let host_lc = host.to_ascii_lowercase();
-    let pub_line = format_openssh_ed25519_pub(pub_key, "");
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(path)
-        .map_err(|e| RtErr::Io("open known_hosts", e))?;
-    let mut need_leading_nl = false;
-    if let Ok(len) = f.seek(SeekFrom::End(0)) {
-        if len > 0 && f.seek(SeekFrom::End(-1)).is_ok() {
-            let mut last = [0u8; 1];
-            if f.read_exact(&mut last).is_ok() && last[0] != b'\n' {
-                need_leading_nl = true;
-            }
-        }
-    }
-    let mut entry = String::with_capacity(host_lc.len() + pub_line.len() + 16);
-    if need_leading_nl {
-        entry.push('\n');
-    }
-    if port == 22 {
-        entry.push_str(&host_lc);
-    } else {
-        entry.push('[');
-        entry.push_str(&host_lc);
-        entry.push_str("]:");
-        crate::v03_ops::push_u64_str(&mut entry, port as u64);
-    }
-    entry.push(' ');
-    entry.push_str(&pub_line);
-    entry.push('\n');
-    f.write_all(entry.as_bytes())
-        .map_err(|e| RtErr::Io("write known_hosts", e))?;
-    Ok(())
+    append_known_hosts_ed25519_atomic(path, host, &[port], pub_key)
 }
 
 // ============================================================================

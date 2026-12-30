@@ -1,16 +1,18 @@
 # Mote (`v0.6.2-beta.1`)
 
-> Pure-Rust (zero C dependencies), ultra-low-bandwidth, unified post-quantum (`ML-KEM-768 + X25519`) roaming remote shell (own wire protocol; reuses existing `~/.ssh` Ed25519 & FIDO2/YubiKey `sk-ssh-ed25519@openssh.com` keys, config, and `ssh-agent`) with pure-Rust QR device pairing (`mote pair`/`mote join`), ephemeral RAM-only LLM delegation (`mote grant` / `MOTE_GRANT`), native Android/Termux ARM64 (`mote-android-aarch64`), native Linux distro packages (`.deb` amd64/arm64, `.rpm` x86_64/aarch64, Arch `PKGBUILD`, `man 1 mote`), multi-session `--privsep` daemon (`seccomp-bpf`/Seatbelt/Job Object sandbox), TCP-only `--tofu`, live Human ↔ AI Agent co-pilot (`attach --read-only --json`, owner-gated `handoff`, SHA-256 `blob fetch`), `--raw` PTY, encrypted OpenSSH key decryption, `-L`/`-R`/`-D` SOCKS5, Unix socket forwarding, `-J` ProxyJump, SHA-256 `mote cp -r`, scoped `MoteCert`, `SIGHUP` hot-reload, and signed JSONL audit logs — formally verified in Lean 4 (4.35.0, 37 theorems) and implemented in Rust (54/54 release tests across Linux x86_64/ARM64, Android/Termux ARM64, macOS ARM64, Windows x86_64).
+> Mote is a low-bandwidth post-quantum (`ML-KEM-768 + X25519 + Ed25519 + ChaCha20-Poly1305`) roaming remote shell written in pure Rust (no OpenSSL or C compression libraries). It synchronizes the visible terminal over roaming UDP (`4242`) with automatic encrypted TCP fallback (`4443`), uses its own wire protocol (requiring `mote` on both client and server), and reuses Ed25519 / FIDO2 `sk-ssh-ed25519@openssh.com` identities from OpenSSH.
+>
+> **Status:** Early beta; not yet independently audited. Run alongside OpenSSH (`sshd`).
 
-## LLM & Agent Documentation
-- [LLMS.md](LLMS.md): Full machine-oriented technical reference, comparison matrix, exact benchmarks, CLI flags, and verification commands.
-- [docs/llm/protocol.md](docs/llm/protocol.md): Exact MOTE/1 & MOTE/2 byte-level wire specification, packet headers, frame tags, KDF labels, capability bits, and invariants.
-- [docs/llm/architecture.md](docs/llm/architecture.md): 1:1 module map across Blood (`src/`), Rust (`rust/src/`), and Lean 4 (`proofs/MoteProtocol.lean`), build/test commands, and invariants checklist.
-- [SECURITY.md](SECURITY.md): Cryptographic suite, zero-C pure-Rust stack, `--privsep` OS sandboxing, dropped legacy algorithms, and zeroization/constant-time guarantees.
-- [benchmarks/RESULTS.md](benchmarks/RESULTS.md): Live head-to-head wire & latency benchmark comparing Mote vs OpenSSH 10.2p1.
-- [proofs/MoteProtocol.lean](proofs/MoteProtocol.lean): 33 machine-checked Lean 4.35.0 theorems (zero `sorryAx`).
+## Engineering & Agent Documentation
+- [LLMS.md](LLMS.md): Agent & engineering operations guide — current CLI surface, identity & port precedence, JSON schemas, hard limits, and root-relative verification commands.
+- [docs/llm/protocol.md](docs/llm/protocol.md): Production Rust wire reference (packet types, KDF labels, raw RFC 1951 DEFLATE framing, Suites 2 & 3, channel kinds 1–6, pairing & grant formats).
+- [docs/llm/architecture.md](docs/llm/architecture.md): Production Rust module map (`rust/src/`), Lean 4 formal model (`proofs/MoteProtocol.lean`), and historical Blood prototype (`src/`) boundaries.
+- [SECURITY.md](SECURITY.md): Cryptographic suite, `--sandbox` vs non-PTY `--privsep` isolation boundaries, audit log scope, and zeroization guarantees.
+- [benchmarks/RESULTS.md](benchmarks/RESULTS.md): Historical `v0.4.0-beta.1` head-to-head loopback benchmark vs OpenSSH 10.2p1.
+- [proofs/MoteProtocol.lean](proofs/MoteProtocol.lean): Lean 4.35.0 formal model (37 axiom-audited theorems, zero `sorryAx`).
 
 ## Human Documentation
-- [README.md](README.md): Human-friendly overview, visual summary, comparison table, and 30-second Quick Start.
-- [docs/humans/getting-started.md](docs/humans/getting-started.md): Step-by-step installation, key setup, `--privsep` daemon operations, Human ↔ AI co-pilot commands, and side-by-side cohabitation with OpenSSH.
-- [docs/humans/concepts.md](docs/humans/concepts.md): Plain-English explanation of viewport state-sync, UDP roaming, ML-KEM-768 post-quantum KEX, Human ↔ AI Agent handoff, and Lean 4 proofs.
+- [README.md](README.md): Product overview, verified onboarding (`mote pair` / `mote join`), daily commands, and beta maturity scope.
+- [docs/humans/getting-started.md](docs/humans/getting-started.md): Distro package differences (Debian/RPM vs Arch), manual `--sandbox` vs `--privsep` daemon setup, CA delegation, and OpenSSH coexistence.
+- [docs/humans/concepts.md](docs/humans/concepts.md): Plain-English explanation of viewport state-sync, UDP roaming, hybrid PQ KEX, and formal proofs.

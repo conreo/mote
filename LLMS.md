@@ -1,114 +1,122 @@
-# Mote (`MOTE/1` & `MOTE/2`) — LLM & Engineering Reference
+# Mote — Engineering & Agent Operations Guide (`v0.6.2-beta.1`)
 
-> **Audience:** Coding agents, LLMs, protocol implementers, and security reviewers.
-> **Human-friendly overview:** See [README.md](README.md) and [docs/humans/](docs/humans/getting-started.md).
-> **Deep LLM specs:** [docs/llm/protocol.md](docs/llm/protocol.md) · [docs/llm/architecture.md](docs/llm/architecture.md) · [SECURITY.md](SECURITY.md) · [proofs/MoteProtocol.lean](proofs/MoteProtocol.lean).
-
----
-
-## Executive Summary (Machine-Checkable Facts)
-
-- **Repository:** `conreo/mote` (`mote v0.6.0-beta.1`, unified single PQ protocol + QR device pairing + ephemeral LLM `MOTE_GRANT` + native Android/Termux + FIDO2/YubiKey `sk-ssh-ed25519@openssh.com` + `--privsep` hardened pure-Rust daemon + live Human ↔ AI co-pilot + native Linux `.deb`/`.rpm`/Arch packages & ARM64)
-- **Implementations (100% pure Rust production + Blood reference oracle):**
-  - **Production:** Rust `2021` ([rust/](rust/)), **`~1.0 MB`** (`mote-linux-x86_64`) / **`~840 KB`** (`mote-android-aarch64`) / **`~817 KB`** (`macos-arm64`) / **`~849 KB`** (`windows-x86_64.exe`) stripped binaries (**zero C dependencies** — pure-Rust `miniz_oxide` DEFLATE with 1 MiB zip-bomb ceiling, pure-Rust ISO/IEC 18004 QR encoder), **`54/54`** release tests (`0` warnings), tested natively in CI on Linux (`x86_64` + `aarch64`), macOS (`arm64`), and Windows (`x86_64`), plus Android/Termux ARM64, `.deb` (amd64/arm64), `.rpm` (x86_64/aarch64), and Arch `PKGBUILD`.
-  - **Reference Prototype:** Blood `0.0.26` ([src/](src/)), `blood check` (`ok`), `blood lint` (`0` findings), `16/16` tests.
-  - **Formal Verification:** Lean `4.35.0` ([proofs/MoteProtocol.lean](proofs/MoteProtocol.lean)), **`37/37`** theorems machine-checked, `0` `sorryAx`, only standard kernel axioms (`propext`, `Classical.choice`, `Quot.sound`).
-- **FIPS 203 ML-KEM-768 differential check:** Pure-Blood [src/mlkem768.blood](src/mlkem768.blood) matched RustCrypto `ml-kem 0.3.8` on **`75,776 / 75,776` bytes** across 16 deterministic vectors (`ek`, expanded `dk`, `ct`, normal `ss`, implicit-rejection `ss`).
-- **Bandwidth (2,000-line / `160,660 B` log burst on `24×80`):**
-  - Raw SSH: `160,660 B` | Raw + DEFLATE (`-C` equiv): `9,301 B`
-  - **Mote steady-state (diff + ACK):** **`354 B`** (`-99.8%` vs raw SSH, `-96.2%` vs DEFLATE)
-  - **Live PTY vs OpenSSH 10.2p1:** **`4,734 B`** (`13.9 ms`) vs `172,028 B` (`199.5 ms`) raw / `17,812 B` (`168.7 ms`) `-C`
-  - **VT throughput (warmed):** `110.3 us` (`~1,388 MB/s`) | Incremental sync RTT: `40.6 us` (`154 B/sync avg`)
-  - **PQ handshake (`ML-KEM-768 + X25519 + Ed25519`):** `2,737 B` (`<= 1,200 B` MTU frags, `450.1 us` warmed median) | Stateless cookie retry: `34 B` | UDP TOFU amplification: **`0.0×` (TCP-only)**
+> **Audience:** Coding agents, LLMs, operators, and contributors working on `conreo/mote`.
+> **Human docs:** [README.md](README.md) · [docs/humans/getting-started.md](docs/humans/getting-started.md) · [docs/humans/concepts.md](docs/humans/concepts.md)
+> **Deep specs:** [docs/llm/protocol.md](docs/llm/protocol.md) · [docs/llm/architecture.md](docs/llm/architecture.md) · [SECURITY.md](SECURITY.md) · [proofs/MoteProtocol.lean](proofs/MoteProtocol.lean)
 
 ---
 
-## Full Technical Comparison Matrix (39 Dimensions)
+## 1. Implementation & Maturity Boundaries
 
-> Legend: `SHIPPED` = compiled, tested & live-verified in `v0.2.0` · `CORE_READY` = wire format, hub state machine & tests verified, daemon CLI wiring planned for `v0.3.0` · `PARTIAL` · `NO`
-
-| Category | Dimension | Mote (`v0.2.0`) | OpenSSH (`10.x`) | Mosh (`1.4`) | Eternal Terminal (`6.x`) | Tailscale SSH / SSM |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Bandwidth** | 2,000-line burst (`160.7 KB`) steady-state wire | `SHIPPED`: `313 B` (`-99.8%`) | `NO`: `~160.7 KB` (`~6.5 KB` w/ `-C`) | `PARTIAL`: `~1–3 KB` | `NO`: `~160.7 KB` | `NO`: `~160.7 KB` |
-| | Intermediate log/TUI coalescing | `SHIPPED` (server VT) | `NO` | `SHIPPED` | `NO` | `NO` |
-| | Shared terminal zstd dictionary | `SHIPPED` (`TERMINAL_DICT_BYTES`) | `NO` (`zlib`) | `NO` | `NO` | `NO` |
-| | On-demand lazy scrollback paging | `SHIPPED` (MTU-split) | `NO` | `NO` | `PARTIAL` | `NO` |
-| | Content-addressed lazy blobs (`BlobStore`) | `CORE_READY` (16 MiB cap) | `NO` | `NO` | `NO` | `NO` |
-| **Transport** | UDP roaming (IP/NAT/sleep survival) | `SHIPPED` | `NO` (TCP) | `SHIPPED` | `PARTIAL` (TCP reconnect) | `PARTIAL` (WG/HTTPS) |
-| | Monotonic roaming rollback defense | `SHIPPED` `(epoch, pkt_num)` | N/A | `PARTIAL` | N/A | `SHIPPED` |
-| | TCP/443 firewall fallback framing | `SHIPPED` (`TcpFrameBuffer <=1200B`) | `SHIPPED` | `NO` | `SHIPPED` (2022) | `SHIPPED` (HTTPS) |
-| | Handshake wire size | `SHIPPED`: `376 B` (v1) / `2,896 B` (v2) | `PARTIAL`: `~4–8 KB` | `PARTIAL` (SSH bootstrap) | `PARTIAL` (SSH bootstrap) | `PARTIAL` |
-| | Head-of-line blocking under loss | `SHIPPED`: None (UDP state-sync) | `NO` (TCP HoL) | `SHIPPED`: None | `NO` (TCP HoL) | `PARTIAL` |
-| | Fail-closed predictive local echo | `SHIPPED` (`CanonicalEcho` only) | `NO` | `PARTIAL` (always-on) | `NO` | `NO` |
-| | Final-gen-gated `Close` + exit status | `SHIPPED` (`final_state_gen`) | `SHIPPED` | `PARTIAL` | `SHIPPED` | `SHIPPED` |
-| **Crypto & Sec** | Post-quantum hybrid KEX (`ML-KEM-768+X25519`) | `SHIPPED` (FIPS 203) | `SHIPPED` (`mlkem768x25519`) | `NO` | `NO` | `PARTIAL` |
-| | Forward-secret in-session rekey epochs | `SHIPPED` (`u32` + R6 retire `>=2`) | `SHIPPED` | `NO` | `NO` | `SHIPPED` |
-| | Stateless UDP anti-DoS cookie | `SHIPPED` (34 B `HMAC-SHA256`) | N/A (SYN cookie) | `NO` | N/A | `SHIPPED` |
-| | Bounded provisional handshake gate + TTL | `SHIPPED` (16 slots, 5 s TTL) | `PARTIAL` | `PARTIAL` | `PARTIAL` | `SHIPPED` |
-| | Hard-drops RSA/DSA/ECDSA/CBC/password/X11 | `SHIPPED` (fail-closed) | `PARTIAL` (legacy present) | `PARTIAL` | `PARTIAL` | `SHIPPED` |
-| | Exclusive `0600` keygen (`O_EXCL\|O_NOFOLLOW`) | `SHIPPED` | `SHIPPED` | N/A | N/A | N/A |
-| | Concealed text (`ATTR_HIDDEN`) redaction | `SHIPPED` (live + scrollback) | `NO` | `NO` | `NO` | `NO` |
-| | Control-char / report injection defense | `SHIPPED` | `NO` | `PARTIAL` | `NO` | `NO` |
-| | Formal machine-checked proofs | `SHIPPED`: 26 Lean 4 theorems | `NO` | `NO` | `NO` | `NO` |
-| **OpenSSH** | `ssh-ed25519` keys & `authorized_keys` | `SHIPPED` (tabs + `restrict`) | `SHIPPED` | `SHIPPED` | `SHIPPED` | `NO` |
-| | `openssh-key-v1` (`PROTOCOL.key`) private keys | `SHIPPED` (triple pubkey + pad) | `SHIPPED` | `SHIPPED` | `SHIPPED` | `NO` |
-| | `~/.ssh/config` (`ssh_config(5)`) | `SHIPPED` | `SHIPPED` | `PARTIAL` | `PARTIAL` | `NO` |
-| | `known_hosts` (`@revoked`, `[host]:port`, `\|1\|`) | `SHIPPED` (`MOTE_KNOWN_HOSTS`) | `SHIPPED` | `SHIPPED` | `SHIPPED` | `NO` |
-| | `SSH_AUTH_SOCK` (`ssh-agent` RFC 9987) | `SHIPPED` (Unix socket) | `SHIPPED` | `SHIPPED` | `SHIPPED` | `NO` |
-| | Binary-clean non-interactive `exec` | `SHIPPED` (`mote exec`, 16 MiB cap) | `SHIPPED` | `NO` | `NO` | `PARTIAL` |
-| | Port forwarding (`-L`/`-R`/`-D`) | `CORE_READY` (`ChanOpen/Data/Close`) | `SHIPPED` | `NO` | `SHIPPED` | `SHIPPED` |
-| | File transfer (`cp` / bulk) | `CORE_READY` (`CHAN_KIND_BULK_CP`) | `SHIPPED` | `NO` | `NO` | `PARTIAL` |
-| **2026+ Next-Gen** | Persistent named sessions (`DurableSession`) | `CORE_READY` | `NO` (`tmux`) | `NO` | `NO` (`tmux`) | `NO` |
-| | Multiplayer RBAC (`attached_cids`) | `CORE_READY` | `NO` | `NO` | `NO` | `NO` |
-| | Human ↔ AI Agent dual stream & handoff | `CORE_READY` (`AgentSync`/`Handoff`) | `NO` | `NO` | `NO` | `NO` |
-| | Capability certs (`MoteCert`) + direct argv | `SHIPPED` (no `/bin/sh -c` on restricted) | `PARTIAL` | `NO` | `NO` | `SHIPPED` |
-| | Tamper-evident hash-chained signed `AuditLog` | `SHIPPED` (`AuditLog::verify`) | `NO` | `NO` | `NO` | `SHIPPED` |
-| **Footprint** | Single binary size (client + server) | `SHIPPED`: `840 KB` | `~3–6 MB+` | `~2–4 MB` | `~5–15 MB` | `~25–40 MB` |
-| | Server VT throughput (warmed) | `SHIPPED`: `~1.4 GB/s` | N/A | `~50–150 MB/s` | N/A | N/A |
-| | OS support (Linux / macOS / Windows) | `SHIPPED` (POSIX + ConPTY) | `SHIPPED` | `PARTIAL` | `PARTIAL` | `SHIPPED` |
-| | Independent dual-language wire interop | `SHIPPED` (Blood ↔ Rust) | `SHIPPED` | `NO` | `NO` | `NO` |
+- **Production implementation:** Rust `2021` in [rust/](rust/) (MSRV **Rust 1.89+** per locked `ml-kem 0.3.8` / `keccak 0.2.4`; pure-Rust crypto & `miniz_oxide` DEFLATE — no OpenSSL or C `libzstd`).
+- **CI test coverage:** Rust release test suite runs natively on Linux `x86_64`, Linux `aarch64`, macOS `arm64`, and Windows `x86_64`. Android `aarch64` (`mote-android-aarch64`) is cross-built with Android NDK (not natively test-executed in CI). On Linux CI, `.deb` packages run install & smoke checks (`apt-get install -y`), while `.rpm` packages are inspected via `rpm -qlvp`.
+- **Formal model:** [proofs/MoteProtocol.lean](proofs/MoteProtocol.lean) is checked with Lean `4.35.0` (**37 explicit `#print axioms` reports, zero `sorryAx`**). Proofs check the modeled protocol state machines, not the Rust compiler or third-party crypto crates.
+- **Historical Blood prototype:** [src/](src/) (`Blood 0.0.26`) is an earlier reference prototype using legacy MOTE/1 + zstd conventions; it is **not** wire-identical to the current `v0.6.x` Rust DEFLATE/16 KiB TCP implementation.
+- **Audit status:** Early beta without an independent third-party cryptographic audit.
 
 ---
 
-## CLI Interface (`mote v0.4.0-beta.1`)
+## 2. Canonical CLI Surface (`mote --help` writes to `stdout`)
 
 ```text
-mote [opts] [user@]<host[:port]> [-- <cmd>]     # --tofu (TCP-only), --raw, -s <name>, -J <jump>, -L/-R/-D, --cert
-mote daemon --key <f> --auth <f> [--ca <f>] [--audit-log <f>] [--run-as u] [--sandbox|--privsep] [--udp ip:p] [--tcp ip:p]
-mote attach -s <name> [--read-only] [--json] <host[:port]>   # Live Human <-> AI observer / AgentSync JSONL
-mote handoff -s <name> --to human|agent|shared <host[:port]> # Owner-enforced control handoff (audited)
-mote blob fetch <sha256> [--offset N] [--len M] <host[:port]># Lazy content-addressed output range fetch
-mote cp [-r] [opts] <src> <dst>                 # Encrypted SHA-256 verified file or recursive directory copy
-mote forward -L|-R|-D <spec> <host[:port]>      # TCP, Unix socket, or SOCKS5 dynamic forwarding
-mote cert issue --ca <key> --subject <pub> --ttl <sec> [--caps csv] [--cmd-prefix s] -o <file>
+# Connect (runs under the daemon's OS user; `user@` does not switch remote OS accounts)
+mote [CLIENT_OPTS] <host[:port]>                   # Roaming UDP shell (4242, 1.5s TCP 4443 fallback)
+mote [CLIENT_OPTS] -s <name> <host[:port]>         # Persistent named session (1h in-memory detach TTL)
+mote [CLIENT_OPTS] --raw <host[:port]>             # Raw TCP PTY passthrough (cannot combine with cmd)
+mote [CLIENT_OPTS] <host[:port]> -- <cmd...>       # Bounded binary exec (<=16 MiB stdin/stdout/stderr)
+
+# Identity & Enrollment
+mote id [host] [-i <key|agent>]                    # Active identity, visual identicon & fingerprint (alias: whoami)
+mote keygen [path]                                 # 256-bit OS-CSPRNG Ed25519 key, 0600 (default ~/.mote/id_ed25519)
+mote pair -k|--host-key <f> -a|--auth <f> [--bind ip:p] [--host addr] [--ttl 60] [--udp-port 4242] [--tcp-port 4443] [--yes] [--no-qr]
+mote join <mote://pair?...> [-i <f>] [--known-hosts <f>] [--name <label>]
+
+# Files & Tunnels (single -L, -R, or -D per invocation; cannot combine with cmd)
+mote cp [-r] [CLIENT_OPTS] <src> <dst>             # SHA-256 verified file or MOTEDIR1 dir copy (<=256 MiB)
+mote forward -L|-R|-D <spec> [CLIENT_OPTS] <host>  # Equivalent to inline `mote -L|-R|-D <spec> <host>`
+
+# Server
+mote daemon -k|--host-key <f> [-a|--auth <f>] [--trusted-ca <f>] [--audit-log <f>] \
+            [--listen-udp ip:p|--no-udp] [--listen-tcp ip:p|--no-tcp] \
+            [--sandbox | --privsep] [--run-as <user>] [--shell <path>]
+
+# Delegation & Audit (requires daemon --trusted-ca <ca_pub>)
+mote grant --ca-key <f> [--ttl 900] [--caps csv] [--cmd-prefix <cmd>] [--json]
+mote grant inspect [token]
+mote cert issue --ca-key <f> --subject <pub|file> --ttl <sec> [--caps csv] [--cmd-prefix <cmd>] [--serial n] -o <file>
 mote cert inspect <cert_file>
 mote audit verify <jsonl_file> --server-pub <64-hex>
-mote keygen <key_file>
-mote bench
+
+# Live Observation & Experimental Collaboration
+mote attach -s <name> [--read-only] [--json] [CLIENT_OPTS] <host>
+mote handoff -s <name> --to human|agent|shared [CLIENT_OPTS] <host>   # [experimental]
+mote blob fetch <sha256> [--offset N] [--len M] [CLIENT_OPTS] <host>  # [experimental]
+
+# Utility
+mote help [command] | mote --version | mote bench
 ```
 
-Environment variables:
-- `SSH_AUTH_SOCK` — Unix domain socket path for `ssh-agent` Ed25519 signing.
-- `MOTE_KNOWN_HOSTS` — Optional path to OpenSSH `known_hosts` file enforced fail-closed (`@revoked`, `[host]:port`, `|1|` HMAC-SHA1).
-- `MOTE_KEY_PASSPHRASE` — Optional non-interactive passphrase for encrypted OpenSSH `id_ed25519` keys (otherwise prompted silently with echo disabled).
+*(Compatible legacy aliases kept: daemon `--key`, `--ca`, `--udp`, `--tcp`; pair `--key`; grant/cert `--ca`. Legacy developer subcommands `serve`, `connect`, `exec`, `exec-serve`, `bench-v2` remain for benchmark harnesses; `_privsep-worker` is internal.)*
 
 ---
 
-## Verification Gate Commands
+## 3. Precedence Rules & Hard Operational Limits
+
+### Identity Resolution Order
+1. `MOTE_GRANT` (when neither `-i` nor `--cert` is passed; bearer secret containing ephemeral seed + cert)
+2. Explicit `-i` / `--key`
+3. `~/.ssh/config` `IdentityFile`
+4. `~/.mote/id_ed25519`
+5. `~/.ssh/id_ed25519` → `~/.ssh/id_ed25519_sk`
+6. `SSH_AUTH_SOCK` (`ssh-agent`, first Ed25519 or FIDO2 SK key)
+7. Interactive TTY first-run prompt to generate `~/.mote/id_ed25519` (`0600`)
+
+### Endpoint, Port, & Host Pin Precedence
+- Common client options (`CLIENT_OPTS` across connect, `cp`, `forward`, `attach`, `handoff`, `blob`): `-i/--key`, `-p/--port`, `--tcp-port`, `--tofu`, `--server-pub`, `--cert`, `-J/--jump`, `--jump-pub` (plus `--tcp`, `--raw`, `-s/--session` on the primary `mote <host>` command).
+- Primary port: `-p`/`--port` → explicit `host:port` → `--tcp-port` (for forced TCP) → `~/.ssh/config` `Port` (ignoring `0`, `22`, `4242`) → default (`4242` UDP shell, `4443` TCP exec/cp/forward/attach).
+- Interactive UDP shells check `known_hosts` for **both** the primary UDP port and the companion TCP fallback port (`--tcp-port` or `4443`), failing closed if either is `@revoked` or mismatched, or if `known_hosts` exceeds 1 MiB / cannot be read. `mote --tofu <host>` (for UDP shells) probes the companion TCP port and pins both ports after one confirmation (and repairs a missing companion pin if a UDP pin already exists); TCP-only commands (`exec`/`cp`) pin their TCP port.
+- `mote join` strictly reads `known_hosts` and pre-checks the URI's advertised UDP/TCP ports before contacting the server, then commits both pins in a single atomic file replacement (with recovery guidance if any post-approval local write fails).
+- ProxyJump (`-J`) verifies `MOTE_KNOWN_HOSTS` against the logical destination `(host, port)` across all spawned worker threads (shell, `exec`, `cp`, `-L`, `-D`); note that `--tofu` probes the destination before opening the jump tunnel.
+- Audit log scope: persistent `--audit-log` records post-authentication session events and authorization denials (`udp_pty_open`, `tcp_pty_open`, `raw_pty_open`, `exec`, `exec_denied`, `privsep_pty_denied`, `tcp_fwd`, `unix_fwd`, `rev_fwd`, `bulk_cp`, `attach_ro`, `attach_agent`, `handoff`, `handoff_denied`, `write_denied`, `owner_write_denied`, `blob_denied`, `cert_expired`; `ts_us` holds Unix seconds; best-effort writes; TCP `cid` starts at `100` per connection handler). Pre-auth TCP rejections log to daemon `stderr`; UDP pre-auth drops are silent.
+
+### Hard Operational Limits
+- **Exec (`mote host -- cmd`):** Piped `stdin`, captured `stdout`, and captured `stderr` are each buffered and capped at **16 MiB**.
+- **Copy (`mote cp` / `cp -r`):** Single files and `MOTEDIR1` directory archives capped at **256 MiB**, **10,000 entries**, **depth 64**; explicit destination filename required; packaged systemd `moted` uses `ProtectSystem=strict` + `PrivateTmp=yes` + `ReadWritePaths=/var/log/mote /var/lib/mote`.
+- **Reverse forward (`-R`):** Accepts a single inbound connection (120s accept timeout) and exits when that relay closes.
+- **Named detached PTYs (`-s`):** Retained in daemon RAM for **1 hour** (lost on daemon restart; `main` is not retained; 1–32 ASCII `[A-Za-z0-9_-]`).
+- **Daemon isolation:** `--sandbox` allows interactive PTYs (Linux/Android `seccomp-bpf` denylist). `--privsep` denies interactive PTY and `--raw` requests, forwards `SIGHUP` from monitor to worker, and cannot be combined with `--run-as` or `--sandbox`. Removing the last authorized key + `SIGHUP` fails closed and retains the previous authorization set.
+- **Capabilities (`--caps`):** `pty`, `exec`, `fwd` (`port-fwd`), `cp` (`bulk-cp`), `ro` (`read-only`), `agent`, `collab`, `all` (includes all 7 bits).
+- **Observer streams & grants:** `mote attach -s <missing>` exits nonzero; established observer streams disconnect automatically when a grant/cert TTL expires.
+
+---
+
+## 4. Machine-Readable Output Schemas
+
+- **`mote grant --json`:**
+  ```json
+  {"grant":"mote-grant-v1:...","serial":123,"valid_before":1798600000,"caps":"exec","cmd_prefix":"git status"}
+  ```
+- **`mote attach -s <name> --read-only --json <host>` (JSONL):**
+  ```json
+  {"protocol":"mote/2","session":"work","gen":4,"owner":"human","cwd":"","exit_code":0,"screen_text":"..."}
+  ```
+  *(`exit_code` is emitted once the session has exited; `cwd` is currently `""`.)*
+- **Non-TTY `mote keygen <path>`:** prints `public=<64-hex>` to stdout.
+- **Non-TTY `mote cp`:** prints `mote cp: uploaded|downloaded <bytes> bytes sha256=<64-hex>` to stderr.
+
+---
+
+## 5. Verification Commands (Run From Repository Root)
 
 ```bash
-# Rust tests + release build + benchmarks (zero C dependencies)
-cd rust && cargo test --release && cargo build --release
-./target/release/mote bench && ./target/release/mote bench-v2
+# Rust release test suite + build + microbenchmarks (requires Rust 1.89+)
+(cd rust && cargo test --release --locked && cargo build --release --locked)
+./rust/target/release/mote --version
+./rust/target/release/mote bench
 
-# Cross-target Rust check (macOS ARM64/x86_64 + Windows MSVC — no C cross-compiler needed)
-cargo check --tests --target aarch64-apple-darwin
-cargo check --tests --target x86_64-apple-darwin
-cargo check --tests --target x86_64-pc-windows-msvc
+# Lean 4.35.0 formal proof check (must print 37 axiom lines, 0 sorryAx)
+(cd proofs && lean MoteProtocol.lean)
 
-# Blood check + lint + uncached tests
-blood --frozen check && blood --frozen lint && BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --offline
-
-# Lean 4.35.0 formal proof check (must print 33 axioms lines, 0 sorryAx)
-cd proofs && lean MoteProtocol.lean
+# Installer shell syntax check
+bash -n packaging/install.sh
 ```

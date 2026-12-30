@@ -42,9 +42,9 @@ use crate::mote2_runtime::{
     MAX_AUTH_FILE_BYTES,
 };
 use crate::openssh_compat::{
-    append_known_host_ed25519, base64_decode, base64_encode, format_openssh_ed25519_pub,
+    append_known_hosts_ed25519_atomic, base64_decode, base64_encode, format_openssh_ed25519_pub,
     format_openssh_fingerprint_sha256, parse_authorized_keys_all, parse_target_spec,
-    resolve_host_addr, verify_known_hosts,
+    read_known_hosts_strict, resolve_host_addr,
 };
 use crate::qr::QrCode;
 use crate::runtime::generate_identity_file;
@@ -131,6 +131,8 @@ pub struct PairInvite {
     pub server_pub: [u8; 32],
     pub token: Zeroizing<[u8; 16]>,
     pub expires_unix: u64,
+    pub daemon_udp_port: u16,
+    pub daemon_tcp_port: u16,
 }
 
 impl PairInvite {
@@ -144,10 +146,17 @@ impl PairInvite {
         }
         let pub_b64 = b64url_encode(&self.server_pub);
         let tok_b64 = b64url_encode(&*self.token);
-        Ok(format!(
+        let mut uri = format!(
             "mote://pair?h={}&p={pub_b64}&c={tok_b64}&e={}",
             self.host_port, self.expires_unix
-        ))
+        );
+        if self.daemon_udp_port != 4242 {
+            uri.push_str(&format!("&u={}", self.daemon_udp_port));
+        }
+        if self.daemon_tcp_port != 4443 {
+            uri.push_str(&format!("&t={}", self.daemon_tcp_port));
+        }
+        Ok(uri)
     }
 
     pub fn parse_uri(uri: &str) -> Result<Self, String> {
@@ -165,6 +174,8 @@ impl PairInvite {
         let mut server_pub: Option<[u8; 32]> = None;
         let mut token: Option<Zeroizing<[u8; 16]>> = None;
         let mut expires_unix: Option<u64> = None;
+        let mut daemon_udp_port: Option<u16> = None;
+        let mut daemon_tcp_port: Option<u16> = None;
 
         for kv in rest.split('&') {
             let (k, v) = kv.split_once('=').ok_or("malformed pairing URI parameter")?;
@@ -197,6 +208,18 @@ impl PairInvite {
                         .map_err(|_| "invalid expiry in pairing URI".to_owned())?;
                     expires_unix = Some(e);
                 }
+                "u" if daemon_udp_port.is_none() => {
+                    let p = v
+                        .parse::<u16>()
+                        .map_err(|_| "invalid UDP port in pairing URI".to_owned())?;
+                    daemon_udp_port = Some(p);
+                }
+                "t" if daemon_tcp_port.is_none() => {
+                    let p = v
+                        .parse::<u16>()
+                        .map_err(|_| "invalid TCP port in pairing URI".to_owned())?;
+                    daemon_tcp_port = Some(p);
+                }
                 _ => return Err("unknown or duplicate pairing URI parameter".into()),
             }
         }
@@ -205,6 +228,8 @@ impl PairInvite {
             server_pub: server_pub.ok_or("missing server pubkey in pairing URI")?,
             token: token.ok_or("missing token in pairing URI")?,
             expires_unix: expires_unix.ok_or("missing expiry in pairing URI")?,
+            daemon_udp_port: daemon_udp_port.unwrap_or(4242),
+            daemon_tcp_port: daemon_tcp_port.unwrap_or(4443),
         })
     }
 }
@@ -375,6 +400,8 @@ pub fn prepare_pair_session(
             server_pub,
             token,
             expires_unix,
+            daemon_udp_port: 4242,
+            daemon_tcp_port: 4443,
         },
     ))
 }
@@ -626,12 +653,14 @@ fn send_pair_resp(
 /// Interactive CLI helper: starts pairing listener, prints Unicode QR code + URI, waits for one device.
 pub fn run_pair_server(opts: PairServerOptions) -> Result<PairSuccess, String> {
     let server_pub = opts.server_id.public;
-    let (listener, invite) = prepare_pair_session(
+    let (listener, mut invite) = prepare_pair_session(
         opts.bind_addr,
         opts.advertise_host.as_deref(),
         server_pub,
         opts.ttl_secs,
     )?;
+    invite.daemon_udp_port = opts.daemon_udp_port;
+    invite.daemon_tcp_port = opts.daemon_tcp_port;
     let uri = invite.encode_uri()?;
     let join_cmd = format!("mote join '{uri}'");
     let fp = format_openssh_fingerprint_sha256(&server_pub);
@@ -730,6 +759,27 @@ fn run_pair_join_inner(
     }
     let pt = parse_target_spec(&invite.host_port, 4449)?;
     let addr = resolve_host_addr(&pt.host, pt.port)?;
+
+    // Pre-check local known_hosts for the ACTUAL advertised daemon ports BEFORE contacting
+    // the server so we never leave the server authorized while the client fails on a conflict,
+    // directory path, oversized file, or permission error.
+    if let Some(kh_path) = known_hosts_path {
+        let existing = read_known_hosts_strict(kh_path).map_err(RtErr::Owned)?;
+        for p in [invite.daemon_udp_port, invite.daemon_tcp_port] {
+            if p == 0 {
+                continue;
+            }
+            match crate::openssh_compat::verify_known_hosts_unique(
+                &existing,
+                &pt.host,
+                p,
+                &invite.server_pub,
+            ) {
+                Ok(()) | Err(crate::openssh_compat::OpenSshError::UnknownHostKey) => {}
+                Err(e) => return Err(RtErr::Ssh(e)),
+            }
+        }
+    }
 
     // Generate a brand-new local 0600 Ed25519 key if missing (private key NEVER leaves this device)
     let key_str = key_path.to_str().ok_or("non-UTF-8 key path")?;
@@ -855,24 +905,18 @@ fn run_pair_join_inner(
     let daemon_udp_port = u16::from_le_bytes(plain_resp[1..3].try_into().unwrap());
     let daemon_tcp_port = u16::from_le_bytes(plain_resp[3..5].try_into().unwrap());
 
-    // 5. Pin server_pub into known_hosts fail-closed (never overwrite @revoked or mismatch)
+    // 5. Under an exclusive directory lock, re-validate BOTH advertised ports against the latest
+    //    known_hosts and commit all missing pins in one atomic file replacement.
+    //    Any failure after server approval includes explicit recovery guidance.
     if let Some(kh_path) = known_hosts_path {
-        let existing = kh_path
-            .to_str()
-            .and_then(|s| read_text_bounded(s, MAX_AUTH_FILE_BYTES, "read known_hosts").ok())
-            .unwrap_or_default();
-        for p in [daemon_udp_port, daemon_tcp_port] {
-            if p == 0 {
-                continue;
-            }
-            match verify_known_hosts(&existing, &pt.host, p, &invite.server_pub) {
-                Ok(()) => {}
-                Err(crate::openssh_compat::OpenSshError::UnknownHostKey) => {
-                    append_known_host_ed25519(kh_path, &pt.host, p, &invite.server_pub)
-                        .map_err(RtErr::Owned)?;
-                }
-                Err(e) => return Err(RtErr::Ssh(e)),
-            }
+        let recovery = "(note: server already authorized this key; remove the server entry or fix local known_hosts before retrying)";
+        let ports: Vec<u16> = [daemon_udp_port, daemon_tcp_port]
+            .into_iter()
+            .filter(|&p| p != 0)
+            .collect();
+        if !ports.is_empty() {
+            append_known_hosts_ed25519_atomic(kh_path, &pt.host, &ports, &invite.server_pub)
+                .map_err(|e| RtErr::Owned(format!("{e} {recovery}")))?;
         }
     }
 
@@ -910,6 +954,20 @@ pub fn mint_ephemeral_grant(
     }
     if caps_mask == 0 {
         return Err("grant requires at least one capability".into());
+    }
+    if !allowed_cmd_prefix.is_empty()
+        && crate::mote2_crypto::authorize_capability(
+            crate::mote2_crypto::CAP_EXEC,
+            crate::mote2_crypto::CAP_EXEC,
+            allowed_cmd_prefix,
+            allowed_cmd_prefix,
+        )
+        .is_err()
+    {
+        return Err(
+            "invalid --cmd-prefix: contains disallowed shell metacharacters or control bytes"
+                .into(),
+        );
     }
     let eph_seed = Zeroizing::new(random_bytes::<32>().map_err(|e| e.to_string())?);
     let eph_id = IdentityKey::from_seed(*eph_seed);
