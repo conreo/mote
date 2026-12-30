@@ -22,7 +22,7 @@ for tape in "$here"/*.tape; do
   base=$(basename "$tape")
   work="$root_work/${base%.tape}"
   mkdir -p "$work"
-  cp "$tape" "$here/demo_env.py" "$here/loopback.py" "$work/"
+  cp "$tape" "$here/demo_env.py" "$work/"
   (
     cd "$work"
     export HOME="$work" HISTFILE=/dev/null MOTE_DEMO_STATUS="$work/$base.ok"

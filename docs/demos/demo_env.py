@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
-"""Background fixture helper for VHS demos (runs hidden; screen shows only real mote commands)."""
+"""Minimal hidden loopback daemon fixture for realistic VHS terminal demos."""
 import base64
-import json
 import os
 from pathlib import Path
-import re
-import select
 import signal
 import socket
 import subprocess
@@ -15,20 +12,26 @@ import time
 IP = "127.0.0.1"
 
 
-def free_udp():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind((IP, 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
-
-
-def free_tcp():
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind((IP, 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+def find_shared_port() -> int:
+    for _ in range(64):
+        st = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            st.bind((IP, 0))
+            port = st.getsockname()[1]
+            su = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                su.bind((IP, port))
+                su.close()
+                st.close()
+                return port
+            except OSError:
+                su.close()
+        finally:
+            try:
+                st.close()
+            except OSError:
+                pass
+    raise RuntimeError("failed to bind shared loopback UDP/TCP port")
 
 
 def pub_line(key_path: str) -> str:
@@ -36,33 +39,32 @@ def pub_line(key_path: str) -> str:
     for line in out.splitlines():
         if "Public key:" in line:
             return line.split("Public key:", 1)[1].strip()
-    raise RuntimeError(f"could not read public key for {key_path}")
+    raise RuntimeError(f"missing public key for {key_path}")
 
 
 def pub_hex(key_path: str) -> str:
-    line = pub_line(key_path)
-    b64 = line.split()[1]
+    b64 = pub_line(key_path).split()[1]
     return base64.b64decode(b64)[-32:].hex()
 
 
 def wait_tcp(port: int, timeout: float = 5.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    dl = time.monotonic() + timeout
+    while time.monotonic() < dl:
         try:
             with socket.create_connection((IP, port), timeout=0.2):
                 return
         except OSError:
             time.sleep(0.03)
-    raise RuntimeError(f"TCP port {port} did not open in time")
+    raise RuntimeError(f"port {port} did not open")
 
 
-def write_ssh_config(home: Path, alias: str, port: int, key_rel: str = ""):
-    ssh_dir = home / ".ssh"
+def write_ssh_config(work: Path, alias: str, port: int | None = None):
+    ssh_dir = work / ".ssh"
     ssh_dir.mkdir(mode=0o700, exist_ok=True)
-    cfg = [f"Host {alias}", f"  HostName {IP}", f"  Port {port}"]
-    if key_rel:
-        cfg.append(f"  IdentityFile {key_rel}")
-    (ssh_dir / "config").write_text("\n".join(cfg) + "\n")
+    lines = [f"Host {alias}", f"  HostName {IP}"]
+    if port is not None and port not in (4242, 4443):
+        lines.append(f"  Port {port}")
+    (ssh_dir / "config").write_text("\n".join(lines) + "\n")
 
 
 def start_daemon(work: Path, udp: int, tcp: int, auth_file: Path | None, ca_file: Path | None):
@@ -79,8 +81,10 @@ def start_daemon(work: Path, udp: int, tcp: int, auth_file: Path | None, ca_file
         args += ["--auth", str(auth_file)]
     if ca_file is not None:
         args += ["--trusted-ca", str(ca_file)]
+    env = {**os.environ, "PS1": "prod$ "}
     proc = subprocess.Popen(
         args,
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=open(work / "daemon.log", "w"),
         stderr=subprocess.STDOUT,
@@ -88,7 +92,6 @@ def start_daemon(work: Path, udp: int, tcp: int, auth_file: Path | None, ca_file
     )
     (work / "daemon.pid").write_text(str(proc.pid))
     wait_tcp(tcp)
-    return proc.pid
 
 
 def cmd_init(scene: str):
@@ -96,146 +99,72 @@ def cmd_init(scene: str):
     (work / ".mote").mkdir(mode=0o700, exist_ok=True)
     (work / ".ssh").mkdir(mode=0o700, exist_ok=True)
     subprocess.run(["mote", "keygen", str(work / "host.key")], check=True, stdout=subprocess.DEVNULL)
-    host_pub_line = pub_line(str(work / "host.key"))
+    host_pub = pub_line(str(work / "host.key"))
     host_hex = pub_hex(str(work / "host.key"))
-    udp = free_udp()
-    tcp = free_tcp()
 
-    (work / "app.tar").write_bytes(os.urandom(65536))
-    (work / "authorized_keys").write_text("")
-
-    if scene in ("hero", "pair"):
-        # Write SSH config alias `prod` pointing to TCP port (used for exec/cp after pairing).
-        write_ssh_config(work, "prod", tcp)
-        print(f"export MOTE_UDP={udp}")
-        print(f"export MOTE_TCP={tcp}")
-        print(f"export HOST_PUB={host_hex}")
-    elif scene == "grant":
-        subprocess.run(["mote", "keygen", str(work / "ca.key")], check=True, stdout=subprocess.DEVNULL)
-        (work / "ca.pub").write_text(pub_line(str(work / "ca.key")) + "\n")
-        (work / ".ssh" / "known_hosts").write_text(f"[{IP}]:{tcp} {host_pub_line}\n")
-        write_ssh_config(work, "prod", tcp)
-        start_daemon(work, udp, tcp, None, work / "ca.pub")
-        print(f"export MOTE_UDP={udp}")
-        print(f"export MOTE_TCP={tcp}")
-        print(f"export HOST_PUB={host_hex}")
-    elif scene == "roam":
+    if scene == "basic":
+        port = find_shared_port()
         subprocess.run(["mote", "keygen", str(work / ".mote" / "id_ed25519")], check=True, stdout=subprocess.DEVNULL)
         (work / "authorized_keys").write_text(pub_line(str(work / ".mote" / "id_ed25519")) + "\n")
-        start_daemon(work, udp, tcp, work / "authorized_keys", None)
-        relay_port = free_udp()
-        # Start hidden UDP NAT-rebind relay in background; switches upstream source port after 3.2s
-        relay_proc = subprocess.Popen(
-            [sys.executable, str(work / "demo_env.py"), "relay", str(relay_port), str(udp), str(work / "relay.json")],
+        (work / ".ssh" / "known_hosts").write_text(f"[{IP}]:{port} {host_pub}\n")
+        (work / "app.tar").write_bytes(os.urandom(131072))
+        Path("/tmp/mote-demo-app.tar").unlink(missing_ok=True)
+        write_ssh_config(work, "prod", port)
+        start_daemon(work, port, port, work / "authorized_keys", None)
+        print(f"export MOTE_PORT={port}")
+    elif scene == "pair":
+        port = find_shared_port()
+        (work / "authorized_keys").write_text("")
+        write_ssh_config(work, "prod", port)
+        watcher = subprocess.Popen(
+            [sys.executable, str(work / "demo_env.py"), "watch-pair", str(port)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-        (work / "relay.pid").write_text(str(relay_proc.pid))
-        (work / ".ssh" / "known_hosts").write_text(
-            f"[{IP}]:{relay_port} {host_pub_line}\n[{IP}]:{tcp} {host_pub_line}\n"
-        )
-        write_ssh_config(work, "prod", relay_port)
-        print(f"export MOTE_UDP={udp}")
-        print(f"export MOTE_TCP={tcp}")
-        print(f"export MOTE_RELAY={relay_port}")
+        (work / "watcher.pid").write_text(str(watcher.pid))
+        print(f"export MOTE_PORT={port}")
+    elif scene == "grant":
+        port = find_shared_port()
+        subprocess.run(["mote", "keygen", str(work / "ca.key")], check=True, stdout=subprocess.DEVNULL)
+        (work / "ca.pub").write_text(pub_line(str(work / "ca.key")) + "\n")
+        (work / ".ssh" / "known_hosts").write_text(f"[{IP}]:{port} {host_pub}\n")
+        write_ssh_config(work, "prod", port)
+        start_daemon(work, port, port, None, work / "ca.pub")
+        print(f"export MOTE_PORT={port}")
         print(f"export HOST_PUB={host_hex}")
     else:
         raise SystemExit(f"unknown scene: {scene}")
 
 
-def cmd_start_paired_daemon():
+def cmd_watch_pair(port: int):
     work = Path.cwd()
-    udp = int(os.environ["MOTE_UDP"])
-    tcp = int(os.environ["MOTE_TCP"])
-    if not (work / "authorized_keys").read_text().strip():
-        raise RuntimeError("authorized_keys empty after pairing")
-    start_daemon(work, udp, tcp, work / "authorized_keys", None)
-
-
-def cmd_pair_bg():
-    """Run mote pair visibly on stdout while writing extracted URI to pair.uri in background."""
-    work = Path.cwd()
-    udp = os.environ["MOTE_UDP"]
-    tcp = os.environ["MOTE_TCP"]
-    proc = subprocess.Popen(
-        [
-            "mote", "pair",
-            "--host-key", str(work / "host.key"),
-            "--auth", str(work / "authorized_keys"),
-            "--bind", f"{IP}:0",
-            "--udp-port", udp,
-            "--tcp-port", tcp,
-            "--yes",
-        ],
-        stderr=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        text=True,
-        encoding="utf-8",
-    )
-    (work / "pair.pid").write_text(str(proc.pid))
-    assert proc.stderr is not None
-    for line in proc.stderr:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        m = re.search(r"mote join '(mote://pair\?[^']+)'", line)
-        if m:
-            (work / "pair.uri").write_text(m.group(1))
-            # Keep pair process alive in background until join connects!
+    auth = work / "authorized_keys"
+    dl = time.monotonic() + 30.0
+    while time.monotonic() < dl:
+        if auth.exists() and "ssh-ed25519" in auth.read_text():
+            start_daemon(work, port, port, auth, None)
             return
-
-
-def cmd_relay(front_port: int, backend_udp: int, state_file: str):
-    """Transparent UDP relay that migrates upstream source port when trigger file appears."""
-    front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    front.bind((IP, front_port))
-    first = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    first.bind((IP, 0))
-    second = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    second.bind((IP, 0))
-
-    p1 = first.getsockname()[1]
-    p2 = second.getsockname()[1]
-    upstream = first
-    client = None
-    migrated = False
-    trigger = Path(state_file).parent / "pid_before"
-    Path(state_file).write_text(json.dumps({"p1": p1, "p2": p2, "migrated": False}))
-
-    while True:
-        if not migrated and trigger.exists():
-            upstream = second
-        r, _, _ = select.select([front, upstream], [], [], 0.05)
-        for sock in r:
-            data, addr = sock.recvfrom(65535)
-            if sock is front:
-                client = addr
-                upstream.sendto(data, (IP, backend_udp))
-            elif client and addr == (IP, backend_udp):
-                if upstream is second and not migrated:
-                    migrated = True
-                    Path(state_file).write_text(json.dumps({"p1": p1, "p2": p2, "migrated": True}))
-                front.sendto(data, client)
+        time.sleep(0.05)
 
 
 def cmd_verify(scene: str):
     work = Path.cwd()
-    if scene in ("hero", "pair"):
-        assert "ssh-ed25519" in (work / "authorized_keys").read_text(), "no key enrolled"
+    if scene == "basic":
+        uploaded = Path("/tmp/mote-demo-app.tar")
+        assert uploaded.is_file(), "cp upload missing"
+        uploaded.unlink(missing_ok=True)
+        assert "udp_pty_open" in (work / "audit.jsonl").read_text(), "udp shell did not open"
+    elif scene == "pair":
+        assert "ssh-ed25519" in (work / "authorized_keys").read_text(), "pairing did not write key"
+        assert '"event":"exec"' in (work / "audit.jsonl").read_text(), "post-pair exec did not run"
     elif scene == "grant":
-        txt = (work / "audit.jsonl").read_text()
-        assert "exec_denied" in txt, "expected exec_denied in audit.jsonl"
-    elif scene == "roam":
-        info = json.loads((work / "relay.json").read_text())
-        assert info.get("migrated"), "UDP relay did not migrate"
-        assert "udp_pty_open" in (work / "audit.jsonl").read_text(), "no udp_pty_open audit event"
-        assert (work / "pid_before").read_text().strip() == (work / "pid_after").read_text().strip(), "shell PID changed!"
+        assert "exec_denied" in (work / "audit.jsonl").read_text(), "grant denial missing from audit"
     marker = os.getenv("MOTE_DEMO_STATUS")
     if marker:
         Path(marker).write_text("ok\n")
-    # Clean up background processes
-    for pf in ("daemon.pid", "relay.pid", "pair.pid"):
+    for pf in ("daemon.pid", "watcher.pid"):
         p = work / pf
         if p.exists():
             try:
@@ -248,12 +177,8 @@ if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "init":
         cmd_init(sys.argv[2])
-    elif cmd == "start-paired-daemon":
-        cmd_start_paired_daemon()
-    elif cmd == "pair-bg":
-        cmd_pair_bg()
-    elif cmd == "relay":
-        cmd_relay(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4])
+    elif cmd == "watch-pair":
+        cmd_watch_pair(int(sys.argv[2]))
     elif cmd == "verify":
         cmd_verify(sys.argv[2])
     else:

@@ -24,11 +24,11 @@
 > **Early beta / experimental software.** Mote has **not** undergone an independent third-party cryptographic or security audit. Do **not** rely on it as your sole production access path. Keep OpenSSH running on TCP 22 and read [SECURITY.md](SECURITY.md) before exposing Mote to untrusted networks.
 
 <p align="center">
-  <img src="assets/mote-demo.gif" alt="Mote vs OpenSSH: 4.7 KB vs 172 KB on a 2,000-line burst (-97.3%, 14.4x faster) and live UDP roaming across a network switch" width="900" />
+  <img src="assets/mote-demo.gif" alt="Real terminal session: mote prod interactive roaming shell and mote cp verified upload" width="860" />
 </p>
 
 <p align="center">
-  <em><strong>4.7 KB vs 172 KB (-97.3%)</strong> on a 2,000-line build burst · <strong>survives Wi-Fi → 5G IP changes</strong> · real loopback capture (<a href="docs/demos/README.md">reproduce</a>)</em>
+  <em>Interactive roaming shell (<code>mote prod</code>) and SHA-256 verified file copy (<code>mote cp</code>) · real terminal capture (<a href="docs/demos/README.md">reproduce</a>)</em>
 </p>
 
 ## Try it in under a minute
@@ -67,7 +67,7 @@ The [v0.6.3-beta.1 release](https://github.com/conreo/mote/releases/tag/v0.6.3-b
 ### 2. Pair your first device
 
 <p align="center">
-  <img src="assets/mote-pairing.gif" alt="Side-by-side QR device pairing: server mote pair QR and laptop/phone mote join with visual identicon" width="900" />
+  <img src="assets/mote-pairing.gif" alt="Real terminal session: mote pair QR code, mote join enrollment with visual identicon, and immediate remote exec" width="860" />
 </p>
 
 On a fresh Debian or RPM server, the package creates a host key and installs a sandboxed service. The daemon needs at least one client key or trusted CA to start.
@@ -113,7 +113,7 @@ Press **Ctrl+]** to browse server scrollback, **PgUp** or **PgDn** to move, then
 Instead of giving a coding agent or CI job a permanent `~/.ssh/id_ed25519`, mint a short-lived capability- and command-scoped grant (`mote grant`) and verify every allowed or denied action in the daemon's Ed25519 hash-chained audit log:
 
 <p align="center">
-  <img src="assets/mote-grant.gif" alt="Side-by-side AI agent MOTE_GRANT allowing uname, blocking id and cat /etc/passwd, and live Ed25519 signed audit verification" width="900" />
+  <img src="assets/mote-grant.gif" alt="Real terminal session: scoped MOTE_GRANT allowing uname, blocking id, and verifying the Ed25519 hash-chained audit log" width="860" />
 </p>
 
 Use the ready-made [Agent Skill (`SKILL.md`)](integrations/agent-skill/SKILL.md) or zero-dependency [stdio MCP server](integrations/mote-mcp/README.md) with Claude Code, Codex, OpenCode, Cursor, or Antigravity.
