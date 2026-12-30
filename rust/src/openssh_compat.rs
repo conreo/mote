@@ -1311,9 +1311,9 @@ fn is_safe_known_host_name(host: &str) -> bool {
         })
 }
 
-const MAX_KNOWN_HOSTS_BYTES: usize = 1_048_576;
+const MAX_TRUST_FILE_BYTES: usize = 1_048_576;
 
-/// Resolve a `known_hosts` path fail-closed.
+/// Resolve a trust file path fail-closed.
 /// - Truly absent path -> `Ok((path, false))`
 /// - Regular file (<= 1 MiB) -> `Ok((path, true))`
 /// - Symlink to an existing regular file (<= 1 MiB) -> `Ok((canonical_target, true))` so atomic
@@ -1321,32 +1321,33 @@ const MAX_KNOWN_HOSTS_BYTES: usize = 1_048_576;
 /// - Dangling symlink, symlink loop, directory, non-regular file (FIFO/device), or > 1 MiB -> `Err`.
 #[cold]
 #[inline(never)]
-fn resolve_known_hosts_target(
+fn resolve_trust_target(
     path: &std::path::Path,
+    name: &str,
 ) -> Result<(std::path::PathBuf, bool), String> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((path.to_path_buf(), false)),
-        Err(e) => Err(format!("stat known_hosts: {e}")),
+        Err(e) => Err(format!("stat {name}: {e}")),
         Ok(m) if m.file_type().is_symlink() => {
             let resolved = std::fs::canonicalize(path)
-                .map_err(|e| format!("known_hosts symlink target invalid: {e}"))?;
-            let tm = std::fs::metadata(&resolved)
-                .map_err(|e| format!("stat known_hosts target: {e}"))?;
+                .map_err(|e| format!("{name} symlink target invalid: {e}"))?;
+            let tm =
+                std::fs::metadata(&resolved).map_err(|e| format!("stat {name} target: {e}"))?;
             if tm.is_dir() {
-                return Err("known_hosts path is a directory".into());
+                return Err(format!("{name} path is a directory"));
             }
             if !tm.is_file() {
-                return Err("known_hosts path is not a regular file".into());
+                return Err(format!("{name} path is not a regular file"));
             }
-            if tm.len() as usize > MAX_KNOWN_HOSTS_BYTES {
-                return Err("known_hosts exceeds 1 MiB safety limit".into());
+            if tm.len() > MAX_TRUST_FILE_BYTES as u64 {
+                return Err(format!("{name} exceeds 1 MiB safety limit"));
             }
             Ok((resolved, true))
         }
-        Ok(m) if m.is_dir() => Err("known_hosts path is a directory".into()),
-        Ok(m) if !m.is_file() => Err("known_hosts path is not a regular file".into()),
-        Ok(m) if m.len() as usize > MAX_KNOWN_HOSTS_BYTES => {
-            Err("known_hosts exceeds 1 MiB safety limit".into())
+        Ok(m) if m.is_dir() => Err(format!("{name} path is a directory")),
+        Ok(m) if !m.is_file() => Err(format!("{name} path is not a regular file")),
+        Ok(m) if m.len() > MAX_TRUST_FILE_BYTES as u64 => {
+            Err(format!("{name} exceeds 1 MiB safety limit"))
         }
         Ok(_) => Ok((path.to_path_buf(), true)),
     }
@@ -1359,20 +1360,40 @@ fn resolve_known_hosts_target(
 #[cold]
 #[inline(never)]
 pub fn read_known_hosts_strict(path: &std::path::Path) -> Result<String, String> {
-    let (target, exists) = resolve_known_hosts_target(path)?;
+    read_trust_file(path, "known_hosts")
+}
+
+fn read_trust_file(path: &std::path::Path, name: &str) -> Result<String, String> {
+    let (target, exists) = resolve_trust_target(path, name)?;
     if !exists {
         return Ok(String::new());
     }
-    let f = std::fs::File::open(&target).map_err(|e| format!("open known_hosts: {e}"))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts
+        .open(&target)
+        .map_err(|e| format!("open {name}: {e}"))?;
+    if !f
+        .metadata()
+        .map_err(|e| format!("stat {name}: {e}"))?
+        .is_file()
+    {
+        return Err(format!("{name} path is not a regular file"));
+    }
     let mut buf = Vec::new();
     use std::io::Read;
-    f.take((MAX_KNOWN_HOSTS_BYTES as u64) + 1)
+    f.take((MAX_TRUST_FILE_BYTES as u64) + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("read known_hosts: {e}"))?;
-    if buf.len() > MAX_KNOWN_HOSTS_BYTES {
-        return Err("known_hosts exceeds 1 MiB safety limit".into());
+        .map_err(|e| format!("read {name}: {e}"))?;
+    if buf.len() > MAX_TRUST_FILE_BYTES {
+        return Err(format!("{name} exceeds 1 MiB safety limit"));
     }
-    String::from_utf8(buf).map_err(|_| "known_hosts is not valid UTF-8".into())
+    String::from_utf8(buf).map_err(|_| format!("{name} is not valid UTF-8"))
 }
 
 /// Atomically append one or more `(host, port)` Ed25519 pins to `known_hosts` under an exclusive
@@ -1425,6 +1446,56 @@ pub fn append_known_hosts_ed25519_atomic_checked(
         return Ok(());
     }
 
+    edit_trust_file(path, "known_hosts", |existing| {
+        for &p in required_existing_ports {
+            verify_known_hosts_unique(existing, host, p, pub_key).map_err(|e| e.to_string())?;
+        }
+        let mut to_add: Vec<u16> = Vec::with_capacity(uniq_ports.len());
+        for &p in &uniq_ports {
+            match verify_known_hosts_unique(existing, host, p, pub_key) {
+                Ok(()) => {}
+                Err(OpenSshError::UnknownHostKey) => to_add.push(p),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        if to_add.is_empty() {
+            return Ok(None);
+        }
+
+        let host_lc = host.to_ascii_lowercase();
+        let pub_line = format_openssh_ed25519_pub(pub_key, "");
+        let mut combined = String::with_capacity(
+            existing.len() + to_add.len() * (host_lc.len() + pub_line.len() + 16),
+        );
+        combined.push_str(existing);
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        for p in to_add {
+            if p == 22 {
+                combined.push_str(&host_lc);
+            } else {
+                combined.push('[');
+                combined.push_str(&host_lc);
+                combined.push_str("]:");
+                crate::v03_ops::push_u64_str(&mut combined, p as u64);
+            }
+            combined.push(' ');
+            combined.push_str(&pub_line);
+            combined.push('\n');
+        }
+        Ok(Some(combined))
+    })?;
+    Ok(())
+}
+
+// Lock the resolved directory across the read, policy decision and atomic replacement.
+// None means the operation was idempotent and leaves the inode untouched.
+fn edit_trust_file(
+    path: &std::path::Path,
+    name: &str,
+    edit: impl FnOnce(&str) -> Result<Option<String>, String>,
+) -> Result<bool, String> {
     // Resolve target and acquire exclusive directory lock on Unix, retrying if a symlink
     // retargeted to a different parent directory between resolution and lock acquisition.
     #[cfg(unix)]
@@ -1435,21 +1506,20 @@ pub fn append_known_hosts_ed25519_atomic_checked(
         loop {
             attempts += 1;
             if attempts > 8 {
-                return Err("known_hosts target changed concurrently; retry".into());
+                return Err(format!("{name} target changed concurrently; retry"));
             }
-            let (pre_target, _) = resolve_known_hosts_target(path)?;
+            let (pre_target, _) = resolve_trust_target(path, name)?;
             if let Some(parent) = pre_target.parent() {
                 if !parent.as_os_str().is_empty() && !parent.exists() {
                     crate::v03_ops::create_dir_all_mode(parent, 0o700)
-                        .map_err(|e| format!("create known_hosts dir: {e}"))?;
+                        .map_err(|e| format!("create {name} dir: {e}"))?;
                 }
             }
             let lock_dir = match pre_target.parent() {
                 Some(p) if !p.as_os_str().is_empty() => p,
                 _ => std::path::Path::new("."),
             };
-            let df =
-                std::fs::File::open(lock_dir).map_err(|e| format!("open known_hosts dir: {e}"))?;
+            let df = std::fs::File::open(lock_dir).map_err(|e| format!("open {name} dir: {e}"))?;
             loop {
                 let rc = unsafe { libc::flock(df.as_raw_fd(), libc::LOCK_EX) };
                 if rc == 0 {
@@ -1459,20 +1529,20 @@ pub fn append_known_hosts_ed25519_atomic_checked(
                 if err.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                return Err(format!("lock known_hosts dir: {err}"));
+                return Err(format!("lock {name} dir: {err}"));
             }
             // Re-resolve while holding the lock and verify the locked fd matches the current
             // target's parent directory inode (st_dev, st_ino).
-            let (cur_target, _) = resolve_known_hosts_target(path)?;
+            let (cur_target, _) = resolve_trust_target(path, name)?;
             let cur_parent = match cur_target.parent() {
                 Some(p) if !p.as_os_str().is_empty() => p,
                 _ => std::path::Path::new("."),
             };
             let lock_meta = df
                 .metadata()
-                .map_err(|e| format!("stat known_hosts lock dir: {e}"))?;
+                .map_err(|e| format!("stat {name} lock dir: {e}"))?;
             let cur_meta = std::fs::metadata(cur_parent)
-                .map_err(|e| format!("stat known_hosts target dir: {e}"))?;
+                .map_err(|e| format!("stat {name} target dir: {e}"))?;
             if lock_meta.dev() == cur_meta.dev() && lock_meta.ino() == cur_meta.ino() {
                 break (df, cur_target);
             }
@@ -1497,11 +1567,11 @@ pub fn append_known_hosts_ed25519_atomic_checked(
             }
         }
 
-        let (pre_target, _) = resolve_known_hosts_target(path)?;
+        let (pre_target, _) = resolve_trust_target(path, name)?;
         if let Some(parent) = pre_target.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
                 crate::v03_ops::create_dir_all_mode(parent, 0o700)
-                    .map_err(|e| format!("create known_hosts dir: {e}"))?;
+                    .map_err(|e| format!("create {name} dir: {e}"))?;
             }
         }
         let lock_path = match pre_target.parent() {
@@ -1513,7 +1583,7 @@ pub fn append_known_hosts_ed25519_atomic_checked(
             .write(true)
             .create(true)
             .open(&lock_path)
-            .map_err(|e| format!("open known_hosts lock: {e}"))?;
+            .map_err(|e| format!("open {name} lock: {e}"))?;
         let ok = unsafe {
             let mut ov: OVERLAPPED = std::mem::zeroed();
             LockFileEx(
@@ -1526,81 +1596,39 @@ pub fn append_known_hosts_ed25519_atomic_checked(
             )
         };
         if ok == 0 {
-            return Err(format!(
-                "lock known_hosts: {}",
-                std::io::Error::last_os_error()
-            ));
+            return Err(format!("lock {name}: {}", std::io::Error::last_os_error()));
         }
-        let (cur_target, _) = resolve_known_hosts_target(path)?;
-        (WinFileLock(lf), cur_target)
+        let (cur_target, _) = resolve_trust_target(path, name)?;
+        let lock = WinFileLock(lf);
+        if pre_target.parent() != cur_target.parent() {
+            return Err(format!("{name} target changed concurrently; retry"));
+        }
+        (lock, cur_target)
     };
 
     #[cfg(not(any(unix, windows)))]
     let target = {
-        let (pre_target, _) = resolve_known_hosts_target(path)?;
+        let (pre_target, _) = resolve_trust_target(path, name)?;
         if let Some(parent) = pre_target.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
                 crate::v03_ops::create_dir_all_mode(parent, 0o700)
-                    .map_err(|e| format!("create known_hosts dir: {e}"))?;
+                    .map_err(|e| format!("create {name} dir: {e}"))?;
             }
         }
         pre_target
     };
 
-    // Re-read and enforce unique non-revoked trust rules under the lock.
-    let existing = read_known_hosts_strict(&target)?;
-    for &p in required_existing_ports {
-        verify_known_hosts_unique(&existing, host, p, pub_key).map_err(|e| e.to_string())?;
-    }
-    let mut to_add: Vec<u16> = Vec::with_capacity(uniq_ports.len());
-    for &p in &uniq_ports {
-        match verify_known_hosts_unique(&existing, host, p, pub_key) {
-            Ok(()) => {}
-            Err(OpenSshError::UnknownHostKey) => to_add.push(p),
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    if to_add.is_empty() {
-        return Ok(());
-    }
-
-    #[cfg(unix)]
-    let orig_mode = {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(&target)
-            .ok()
-            .map(|m| m.permissions().mode() & 0o777)
+    let existing = read_trust_file(&target, name)?;
+    let Some(combined) = edit(&existing)? else {
+        return Ok(false);
     };
-
-    let host_lc = host.to_ascii_lowercase();
-    let pub_line = format_openssh_ed25519_pub(pub_key, "");
-    let mut combined = String::with_capacity(
-        existing.len() + to_add.len() * (host_lc.len() + pub_line.len() + 16),
-    );
-    combined.push_str(&existing);
-    if !combined.is_empty() && !combined.ends_with('\n') {
-        combined.push('\n');
-    }
-    for p in to_add {
-        if p == 22 {
-            combined.push_str(&host_lc);
-        } else {
-            combined.push('[');
-            combined.push_str(&host_lc);
-            combined.push_str("]:");
-            crate::v03_ops::push_u64_str(&mut combined, p as u64);
-        }
-        combined.push(' ');
-        combined.push_str(&pub_line);
-        combined.push('\n');
-    }
-    if combined.len() > MAX_KNOWN_HOSTS_BYTES {
-        return Err("known_hosts exceeds 1 MiB safety limit".into());
+    if combined.len() > MAX_TRUST_FILE_BYTES {
+        return Err(format!("{name} exceeds 1 MiB safety limit"));
     }
 
     let fname = target
         .file_name()
-        .ok_or_else(|| "invalid known_hosts file path".to_owned())?;
+        .ok_or_else(|| format!("invalid {name} file path"))?;
     let suffix = crate::crypto::random_bytes::<8>().map_err(|e| e.to_string())?;
     let mut tmp_name = std::ffi::OsString::from(".");
     tmp_name.push(fname);
@@ -1637,24 +1665,267 @@ pub fn append_known_hosts_ed25519_atomic_checked(
     let _sigxfsz_guard = SigxfszGuard(unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) });
 
     let mut f = crate::pty_sys::create_exclusive_file_0600(&tmp_path)
-        .map_err(|e| format!("create known_hosts tmp: {e}"))?;
+        .map_err(|e| format!("create {name} tmp: {e}"))?;
     let mut guard = TmpGuard(Some(tmp_path.clone()));
 
-    #[cfg(unix)]
-    if let Some(mode) = orig_mode {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
-    }
-
     f.write_all(combined.as_bytes())
-        .map_err(|e| format!("write known_hosts: {e}"))?;
-    f.sync_all()
-        .map_err(|e| format!("sync known_hosts: {e}"))?;
+        .map_err(|e| format!("write {name}: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+        // In particular, root editing the packaged root:mote 0640 file must
+        // leave it readable by the unprivileged daemon after rename.
+        let mode = match std::fs::symlink_metadata(&target) {
+            Ok(m) if m.is_file() => {
+                let tmp = f.metadata().map_err(|e| format!("stat {name} tmp: {e}"))?;
+                if (m.uid(), m.gid()) != (tmp.uid(), tmp.gid())
+                    && unsafe { libc::fchown(f.as_raw_fd(), m.uid(), m.gid()) } != 0
+                {
+                    return Err(format!(
+                        "preserve {name} owner: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                m.mode() & 0o777
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o600,
+            _ => return Err(format!("could not preserve {name} permissions")),
+        };
+        f.set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("preserve {name} mode: {e}"))?;
+    }
+    f.sync_all().map_err(|e| format!("sync {name}: {e}"))?;
     drop(f);
 
-    std::fs::rename(&tmp_path, &target).map_err(|e| format!("replace known_hosts: {e}"))?;
+    if resolve_trust_target(path, name)?.0 != target {
+        return Err(format!("{name} target changed concurrently; retry"));
+    }
+    std::fs::rename(&tmp_path, &target).map_err(|e| format!("replace {name}: {e}"))?;
     guard.0 = None;
+    Ok(true)
+}
+
+// The daemon also accepts legacy hex public keys. Recognize those in an existing
+// file and for revocation, but never enroll a bare hex string (it could be a seed).
+struct AuthEntry<'a> {
+    fingerprint: String,
+    algorithm: &'static str,
+    application: Option<String>,
+    options: &'a str,
+    comment: &'a str,
+    body: &'a str,
+}
+
+fn parse_auth_entry(line: &str) -> Result<AuthEntry<'_>, OpenSshError> {
+    let line = line.trim();
+    let (ed, sk) = parse_authorized_keys_all(line)?;
+    let (key, algorithm, application, fingerprint) = if let Some(sk) = sk.into_iter().next() {
+        let fp = format_openssh_sk_fingerprint_sha256(&sk.pub_key, &sk.application)?;
+        (sk.pub_key, SK_ED25519_ALGO, Some(sk.application), fp)
+    } else {
+        let key = *ed.first().ok_or(OpenSshError::MalformedKey)?;
+        (
+            key,
+            "ssh-ed25519",
+            None,
+            format_openssh_fingerprint_sha256(&key),
+        )
+    };
+    if ed25519_dalek::VerifyingKey::from_bytes(&key)
+        .map_err(|_| OpenSshError::MalformedKey)?
+        .is_weak()
+    {
+        return Err(OpenSshError::MalformedKey);
+    }
+    let (options, fields) = if line.starts_with(algorithm) || line.len() == 64 {
+        ("", line)
+    } else {
+        line.split_once([' ', '\t'])
+            .ok_or(OpenSshError::MalformedKey)?
+    };
+    let fields = fields.trim_start_matches([' ', '\t']);
+    let blob = fields
+        .strip_prefix(algorithm)
+        .unwrap_or(fields)
+        .trim_start_matches([' ', '\t']);
+    let comment = blob.find([' ', '\t']).map_or("", |i| &blob[i..]);
+    let body = &line[..line.len() - comment.len()];
+    Ok(AuthEntry {
+        fingerprint,
+        algorithm,
+        application,
+        options,
+        comment: comment.trim(),
+        body,
+    })
+}
+
+fn auth_entries(text: &str) -> Result<Vec<(usize, AuthEntry<'_>)>, String> {
+    let mut entries = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if line.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(format!(
+                "control character in authorized_keys line {}",
+                index + 1
+            ));
+        }
+        let entry = parse_auth_entry(line)
+            .map_err(|e| format!("invalid authorized_keys line {}: {e}", index + 1))?;
+        entries.push((index, entry));
+    }
+    Ok(entries)
+}
+
+pub fn list_authorized_keys(path: &std::path::Path) -> Result<String, String> {
+    let text = read_trust_file(path, "authorized_keys")?;
+    let mut out = String::new();
+    for (_, entry) in auth_entries(&text)? {
+        out.push_str(&entry.fingerprint);
+        out.push(' ');
+        out.push_str(entry.algorithm);
+        if let Some(app) = entry.application {
+            out.push_str(" application=");
+            out.push_str(&app);
+        }
+        if !entry.options.is_empty() {
+            out.push_str(" options=");
+            out.push_str(entry.options);
+        }
+        if !entry.comment.is_empty() {
+            out.push_str(" comment=");
+            out.push_str(entry.comment);
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn check_public_input(value: &str) -> Result<(), String> {
+    if value.chars().any(char::is_control) || value.contains("PRIVATE KEY") {
+        return Err(
+            "expected one public key line without private material or control characters".into(),
+        );
+    }
     Ok(())
+}
+
+/// Accept one public line or a .pub file with at most one final LF/CRLF.
+pub fn add_authorized_key(
+    path: &std::path::Path,
+    input: &str,
+    comment: Option<&str>,
+) -> Result<bool, String> {
+    check_public_input(input)?;
+    let file;
+    let line = if input.ends_with(".pub")
+        && !input
+            .split_whitespace()
+            .take(2)
+            .any(|s| matches!(s, "ssh-ed25519" | SK_ED25519_ALGO))
+    {
+        file = read_trust_file(std::path::Path::new(input), "public key")?;
+        file.strip_suffix("\r\n")
+            .or_else(|| file.strip_suffix('\n'))
+            .unwrap_or(&file)
+    } else {
+        input
+    };
+    check_public_input(line)?;
+    if !line.trim().contains(' ') {
+        return Err("expected an OpenSSH Ed25519 or SK public key line or .pub file".into());
+    }
+    let entry = parse_auth_entry(line).map_err(|e| format!("invalid public key: {e}"))?;
+    let mut new_line = entry.body.to_owned();
+    let label = comment.unwrap_or(entry.comment);
+    check_public_input(label)?;
+    if !label.trim().is_empty() {
+        new_line.push(' ');
+        new_line.push_str(label.trim());
+    }
+    // An override must still parse with the daemon's quote-aware lexer.
+    parse_auth_entry(&new_line).map_err(|e| format!("invalid public key comment: {e}"))?;
+    edit_trust_file(path, "authorized_keys", |existing| {
+        if auth_entries(existing)?
+            .iter()
+            .any(|(_, k)| k.fingerprint == entry.fingerprint)
+        {
+            return Ok(None);
+        }
+        let mut updated = existing.to_owned();
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(&new_line);
+        updated.push('\n');
+        Ok(Some(updated))
+    })
+}
+
+/// Remove all copies of one distinct identity, including old duplicate lines.
+/// A prefix must identify exactly one identity even with --force.
+pub fn revoke_authorized_key(
+    path: &std::path::Path,
+    selector: &str,
+    force: bool,
+) -> Result<bool, String> {
+    check_public_input(selector)?;
+    let fp = if let Some(prefix) = selector.strip_prefix("SHA256:") {
+        if prefix.is_empty()
+            || !prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+        {
+            return Err("expected a nonempty SHA256: fingerprint prefix".into());
+        }
+        selector.to_owned()
+    } else if let Ok(entry) = parse_auth_entry(selector) {
+        entry.fingerprint
+    } else if let Ok(key) = parse_openssh_ed25519_algo_b64("ssh-ed25519", selector) {
+        // Also accept the raw base64 field copied from an OpenSSH public line.
+        format_openssh_fingerprint_sha256(&key)
+    } else {
+        let sk = base64_decode(selector)
+            .and_then(|blob| parse_openssh_sk_ed25519_blob(&blob))
+            .map_err(|_| "expected SHA256: fingerprint or public key")?;
+        format_openssh_sk_fingerprint_sha256(&sk.pub_key, &sk.application)
+            .map_err(|e| e.to_string())?
+    };
+    let mut emptied = false;
+    edit_trust_file(path, "authorized_keys", |existing| {
+        let entries = auth_entries(existing)?;
+        let mut matches = entries
+            .iter()
+            .filter(|(_, k)| k.fingerprint.starts_with(&fp))
+            .peekable();
+        let first = matches
+            .peek()
+            .ok_or("no matching authorized key")?
+            .1
+            .fingerprint
+            .as_str();
+        let mut updated = String::new();
+        let mut removed = 0;
+        for (index, line) in existing.split_inclusive('\n').enumerate() {
+            if let Some((_, key)) = matches.next_if(|(n, _)| *n == index) {
+                if key.fingerprint != first {
+                    return Err("ambiguous fingerprint prefix; use the full fingerprint".into());
+                }
+                removed += 1;
+            } else {
+                updated.push_str(line);
+            }
+        }
+        emptied = entries.len() == removed;
+        if emptied && !force {
+            return Err("refusing to remove the last key without --force".into());
+        }
+        Ok(Some(updated))
+    })?;
+    Ok(emptied)
 }
 
 /// Append a trusted Ed25519 host key entry to `known_hosts` (0600 file, 0700 parent dir on Unix).

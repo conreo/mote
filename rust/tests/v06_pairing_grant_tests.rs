@@ -1065,6 +1065,7 @@ fn cli_modern_ux_help_version_id_and_default_key_beats_agent() {
         .arg("id")
         .env("HOME", &tmp)
         .env("NO_COLOR", "1")
+        .env_remove("MOTE_GRANT")
         .output()
         .unwrap();
     assert!(out_id.status.success());
@@ -1311,4 +1312,254 @@ fn coherence_known_hosts_symlink_lock_toctou_and_tcp_tofu_port() {
     }
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+fn auth_cli(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_mote"))
+        .env("HOME", dir)
+        .env_remove("MOTE_AUTH_KEYS")
+        .env("NO_COLOR", "1")
+        .current_dir(dir)
+        .arg("auth")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn auth_add_list_and_last_key_guard() {
+    let dir = std::env::temp_dir().join(format!("mote-auth-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let auth = dir.join(".mote/authorized_keys");
+    let key = IdentityKey::generate().unwrap().public;
+    let public = format_openssh_ed25519_pub(&key, "old name");
+    let fp = mote::openssh_compat::format_openssh_fingerprint_sha256(&key);
+    fs::write(dir.join("device key.pub"), format!("{public}\r\n")).unwrap();
+    let out = auth_cli(&dir, &["add", "device key.pub", "--comment", "test device"]);
+    assert!(out.status.success(), "{out:?}");
+    let saved = fs::read_to_string(&auth).unwrap();
+    assert_eq!(
+        saved,
+        format!("{}\n", format_openssh_ed25519_pub(&key, "test device"))
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&auth).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert!(auth_cli(&dir, &["add", &public]).status.success());
+    assert_eq!(fs::read_to_string(&auth).unwrap(), saved);
+    let list = auth_cli(&dir, &["list"]);
+    assert!(list.status.success());
+    let text = String::from_utf8(list.stdout).unwrap();
+    assert!(text.contains(&fp) && text.contains("ssh-ed25519") && text.contains("test device"));
+    let out = auth_cli(&dir, &["revoke", &fp]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--force"));
+    assert_eq!(fs::read_to_string(&auth).unwrap(), saved);
+    assert!(auth_cli(&dir, &["revoke", &fp, "--force"]).status.success());
+    assert_eq!(fs::read_to_string(&auth).unwrap(), "");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn auth_sk_options_prefix_raw_revoke_and_path_precedence() {
+    use mote::openssh_compat::{
+        format_openssh_fingerprint_sha256, format_openssh_sk_ed25519_pub,
+        format_openssh_sk_fingerprint_sha256,
+    };
+    let dir = std::env::temp_dir().join(format!("mote-auth-sk-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let auth = dir.join("keys");
+    let key = IdentityKey::generate().unwrap().public;
+    let sk = format_openssh_sk_ed25519_pub(&key, "ssh:mote", "hardware key").unwrap();
+    let fp = format_openssh_sk_fingerprint_sha256(&key, "ssh:mote").unwrap();
+    let restricted = format!("restrict,verify-required {sk}");
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_mote"))
+            .env("MOTE_AUTH_KEYS", &auth)
+            .current_dir(&dir)
+            .arg("auth")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["add", &restricted]).status.success());
+    assert!(run(&["add", &sk]).status.success());
+    assert_eq!(
+        fs::read_to_string(&auth).unwrap(),
+        format!("{restricted}\n")
+    );
+    let list = String::from_utf8(run(&["list"]).stdout).unwrap();
+    for field in [
+        &fp[..],
+        "sk-ssh-ed25519@openssh.com",
+        "ssh:mote",
+        "restrict,verify-required",
+        "hardware key",
+    ] {
+        assert!(list.contains(field), "{list}");
+    }
+    let plain = format_openssh_ed25519_pub(&key, "plain");
+    assert!(run(&["add", &plain, "--auth", "other"]).status.success());
+    assert!(dir.join("other").is_file());
+    assert!(run(&["add", &plain]).status.success());
+    assert!(run(&["revoke", &sk]).status.success());
+    assert_eq!(fs::read_to_string(&auth).unwrap(), format!("{plain}\n"));
+
+    // Pigeonhole principle: two of 65 distinct fingerprints share the first base64 digit.
+    let mut seen = std::collections::HashMap::new();
+    let (first, second) = (1..=65u8)
+        .find_map(|n| {
+            let pk = IdentityKey::from_seed([n; 32]).public;
+            let digest = format_openssh_fingerprint_sha256(&pk);
+            seen.insert(digest.as_bytes()[7], pk).map(|old| (old, pk))
+        })
+        .unwrap();
+    let first_line = format_openssh_ed25519_pub(&first, "one");
+    let second_line = format_openssh_ed25519_pub(&second, "two");
+    let before = format!("# keep\r\n{first_line}\n{first_line}\n\n{second_line}");
+    fs::write(&auth, &before).unwrap();
+    let digest = format_openssh_fingerprint_sha256(&first);
+    let out = run(&["revoke", &digest[..8], "--force"]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("ambiguous"));
+    assert!(!run(&["revoke", &fp, "--force"]).status.success());
+    assert_eq!(fs::read_to_string(&auth).unwrap(), before);
+    assert!(run(&["revoke", &digest[..24]]).status.success());
+    assert_eq!(
+        fs::read_to_string(&auth).unwrap(),
+        format!("# keep\r\n\n{second_line}")
+    );
+    let blob = second_line.split_whitespace().nth(1).unwrap();
+    assert!(run(&["revoke", blob, "--force"]).status.success());
+    assert_eq!(fs::read_to_string(&auth).unwrap(), "# keep\r\n\n");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn auth_malformed_untrusted_inputs_and_oversize_are_non_destructive() {
+    let dir = std::env::temp_dir().join(format!("mote-auth-invalid-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let auth = dir.join("keys");
+    let pk = IdentityKey::generate().unwrap().public;
+    let line = format_openssh_ed25519_pub(&pk, "test");
+    let add = |arg: &str| auth_cli(&dir, &["add", arg, "--auth", "keys"]);
+    let private = "-----BEGIN OPENSSH PRIVATE KEY-----\nsecret\n-----END OPENSSH PRIVATE KEY-----";
+    fs::write(dir.join("private.pub"), private).unwrap();
+    fs::write(dir.join("multi.pub"), format!("{line}\n{line}\n")).unwrap();
+    for value in [
+        private,
+        "private.pub",
+        "multi.pub",
+        "missing.pub",
+        "ssh-ed25519 AAAA",
+        "ssh-rsa AAAA",
+        &"a".repeat(64),
+        &format!("{line}\n{line}"),
+        &format!("command=\"exec\" {line}"),
+        &format!("{line}\x1b[2J"),
+        &format!("{line}\t"),
+    ] {
+        let out = add(value);
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("secret"));
+    }
+    for label in ["ok\r\nx", "escape\x1b", "broken\""] {
+        assert!(
+            !auth_cli(&dir, &["add", &line, "--auth", "keys", "--comment", label])
+                .status
+                .success()
+        );
+    }
+    assert!(!auth_cli(&dir, &["add", &line, "--auth", "--force"])
+        .status
+        .success());
+    assert!(!dir.join("--force").exists());
+    assert!(!auth.exists());
+    for bad in [
+        b"ssh-ed25519 !!!!".to_vec(),
+        vec![0xff],
+        vec![b'#'; 1_048_577],
+    ] {
+        fs::write(&auth, &bad).unwrap();
+        assert!(!add(&line).status.success());
+        assert!(!auth_cli(&dir, &["list", "--auth", "keys"]).status.success());
+        assert!(
+            !auth_cli(&dir, &["revoke", &line, "--force", "--auth", "keys"])
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(&auth).unwrap(), bad);
+    }
+    let full = vec![b'#'; 1_048_576];
+    fs::write(&auth, &full).unwrap();
+    assert!(!add(&line).status.success());
+    assert_eq!(fs::read(&auth).unwrap(), full);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn auth_atomic_symlink_mode_and_concurrent_writers() {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("mote-auth-links-{}", std::process::id()));
+    fs::create_dir_all(dir.join("real")).unwrap();
+    let auth = dir.join("real/keys");
+    let link = dir.join("linked");
+    symlink("real/keys", &link).unwrap();
+    let keys: Vec<_> = (1..=6)
+        .map(|n| format_openssh_ed25519_pub(&IdentityKey::from_seed([n; 32]).public, "client"))
+        .collect();
+    assert!(!auth_cli(&dir, &["add", &keys[0], "--auth", "linked"])
+        .status
+        .success());
+    assert!(!auth.exists());
+    fs::write(&auth, "# original").unwrap();
+    fs::set_permissions(&auth, fs::Permissions::from_mode(0o640)).unwrap();
+    let old = fs::File::open(&auth).unwrap();
+    for action in ["add", "revoke"] {
+        let results = std::thread::scope(|scope| {
+            let writers: Vec<_> = keys
+                .iter()
+                .enumerate()
+                .map(|(n, key)| {
+                    let path = if n % 2 == 0 { "linked" } else { "real/keys" };
+                    let dir = &dir;
+                    scope.spawn(move || auth_cli(dir, &[action, key, "--auth", path]))
+                })
+                .collect();
+            writers
+                .into_iter()
+                .filter_map(|h| {
+                    let out = h.join().unwrap();
+                    if out.status.success() {
+                        None
+                    } else {
+                        Some(out.stderr)
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        let text = fs::read_to_string(&auth).unwrap();
+        assert!(text.starts_with("# original\n"));
+        let count = parse_authorized_keys_all(&text).unwrap().0.len();
+        if action == "add" {
+            assert!(results.is_empty(), "{results:?}");
+            assert_eq!(count, keys.len());
+        } else {
+            assert_eq!(results.len(), 1);
+            assert!(String::from_utf8_lossy(&results[0]).contains("--force"));
+            assert_eq!(count, 1);
+        }
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            std::path::Path::new("real/keys")
+        );
+        let meta = fs::metadata(&auth).unwrap();
+        assert_ne!(meta.ino(), old.metadata().unwrap().ino());
+        assert_eq!(meta.mode() & 0o777, 0o640);
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

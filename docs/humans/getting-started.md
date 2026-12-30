@@ -4,9 +4,9 @@
   <img src="../../assets/icon.svg" alt="Mote icon" width="48" />
 </p>
 
-This guide walks through installing `mote`, enrolling your first client via QR pairing (or `--tofu`), running the multi-session daemon alongside OpenSSH, and using daily shell, `exec`, `cp`, forwarding, CA delegation, and audit commands.
+**First time here?** [Run a local benchmark](../../README.md#try-it-in-under-a-minute), [pair a phone](../guides/termux-android.md) or [watch a real session roam](../demos/README.md). If you already have a server, jump to [key management](#manage-authorized-keys) or [agent grants](#delegation).
 
----
+> **Early beta.** Mote has had no independent third-party security or cryptographic audit. Keep OpenSSH available for recovery. Mote uses its own protocol, so install it on both ends. You can reuse OpenSSH Ed25519 keys, `known_hosts`, `config` and `ssh-agent`.
 
 ## 1. Install or Build
 
@@ -14,17 +14,18 @@ This guide walks through installing `mote`, enrolling your first client via QR p
 
 - **Debian / Ubuntu (`amd64` / `arm64`, static musl binary):**
   ```bash
-  curl -fsSLO https://github.com/conreo/mote/releases/download/v0.6.2-beta.1/mote_0.6.2-beta.1_amd64.deb
-  sudo apt install ./mote_0.6.2-beta.1_amd64.deb
+  curl -fsSLO https://github.com/conreo/mote/releases/download/v0.6.3-beta.1/mote_0.6.3-beta.1_amd64.deb
+  sudo apt install ./mote_0.6.3-beta.1_amd64.deb
   ```
 - **Fedora / RHEL / Rocky / Alma (`x86_64` / `aarch64`, static musl binary):**
   ```bash
-  sudo dnf install https://github.com/conreo/mote/releases/download/v0.6.2-beta.1/mote-0.6.2-beta.1-1.x86_64.rpm
+  sudo dnf install https://github.com/conreo/mote/releases/download/v0.6.3-beta.1/mote-0.6.3-beta.1-1.x86_64.rpm
   ```
   Debian and RPM packages create the unprivileged `mote` system user, generate `/etc/mote/host_ed25519` (`0600 mote:mote`) on first install, preserve `/etc/mote/authorized_keys` across upgrades, and install `moted.service` running with **`--sandbox`** (`ProtectSystem=strict`, `PrivateTmp=yes`, `ReadWritePaths=/var/log/mote /var/lib/mote`).
-- **Arch Linux (`PKGBUILD` — builds from source):**
+- **Arch, CachyOS and Omarchy.** From a checkout, choose [prebuilt mote-bin](../../packaging/aur-bin/PKGBUILD) or the [source package](../../packaging/arch/PKGBUILD). Both need a one-time host key setup on a fresh server.
   ```bash
-  cd packaging/arch && makepkg -si
+  (cd packaging/aur-bin && makepkg -si)
+  # For a source build instead, use (cd packaging/arch && makepkg -si)
   sudo mote keygen /etc/mote/host_ed25519
   sudo chown mote:mote /etc/mote/host_ed25519 && sudo chmod 600 /etc/mote/host_ed25519
   sudo chgrp mote /etc/mote/authorized_keys && sudo chmod 640 /etc/mote/authorized_keys
@@ -35,71 +36,75 @@ This guide walks through installing `mote`, enrolling your first client via QR p
 
 - **Linux, macOS & Android Termux:**
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/conreo/mote/main/packaging/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/conreo/mote/v0.6.3-beta.1/packaging/install.sh -o install-mote.sh
+  bash install-mote.sh --version v0.6.3-beta.1
   ```
   Verifies `SHA256SUMS.txt` fail-closed and installs the `mote` binary only (no server config or systemd unit) into `/usr/local/bin` (falling back to `~/.local/bin` if not writable, or `$PREFIX/bin` on Termux). Supports `--dir`, `--version`, and `--static`.
-- **Homebrew:** [`packaging/mote.rb`](../../packaging/mote.rb)
+- **Homebrew** — [tap formula](../../packaging/homebrew/mote.rb) for macOS and Linux on Intel and ARM64. Use `brew install conreo/tap/mote` once the tap publishes it. The pinned installer works independently.
 - **Windows:** Download `mote-windows-x86_64.exe` from **[GitHub Releases](https://github.com/conreo/mote/releases)**.
 - **From source (Rust 1.89+, pure-Rust crypto & compression — no OpenSSL or C `libzstd`):**
   ```bash
   git clone https://github.com/conreo/mote.git
   cd mote/rust
-  cargo build --release
+  cargo build --release --locked
   ./target/release/mote --version
   ```
 
 ---
 
-## 2. Recommended First-Run Setup (Debian / RPM Service + QR Pairing)
+## 2. Pair your first device on a Debian or RPM server
 
-`moted` refuses to start until at least one client key or trusted CA is configured. Enroll your first device first:
+`moted` needs at least one client key or trusted CA to start. The pairing command opens its own temporary listener, so you can enroll a device before starting the service.
 
-**Server:**
+**On the server**, run
+
 ```bash
 sudo mote pair \
   --key /etc/mote/host_ed25519 \
   --auth /etc/mote/authorized_keys
 ```
-*(Ensure the temporary pairing port printed in the URI is reachable, or pass `--bind 0.0.0.0:4449 --host <server-ip>:4449`. Confirm the joining device's fingerprint when prompted.)*
 
-**Client** (laptop, desktop, or Android Termux):
-```bash
-mote join 'mote://pair?h=...&p=...&c=...&e=...' --name laptop
-mote id
-```
-`mote join` generates `~/.mote/id_ed25519` (`0600`) if you don't have one yet (private key never leaves your device) and pins **both** UDP `4242` and TCP `4443` server host keys in `~/.ssh/known_hosts`.
+Allow the client to reach the temporary TCP port shown in the invitation. To choose a fixed port, append `--bind 0.0.0.0:4449 --host SERVER_IP:4449`. Replace `SERVER_IP` with an address the client can reach.
 
-**Server — enable and start `moted`:**
+**On your laptop, desktop or phone**, read the entire printed `mote join` command and check the server address. Run that command within 60 seconds. You can append `--name laptop` to label the device. For the default client identity, use `mote id` in a second terminal to check its fingerprint.
+
+`mote join` can reuse an existing Ed25519 key. Otherwise it generates `~/.mote/id_ed25519` (`0600`). The private key stays on the device. Pairing pins **both** UDP `4242` and TCP `4443` server host keys in `~/.ssh/known_hosts`.
+
+**Back on the server**, approve the device only if the fingerprint matches. Once pairing succeeds, close the temporary pairing port and start the service.
+
 ```bash
 sudo systemctl enable --now moted
-# Whenever you pair additional devices later:
-sudo systemctl reload moted
 ```
 
-**Client — verify shell, exec, and copy:**
+After pairing additional devices, run `sudo systemctl reload moted`.
+
+**On the client**, replace `SERVER` with the address from the invitation. Test a command and a file transfer, then open a named shell.
+
 ```bash
-mote -s work SERVER
 mote SERVER -- 'uname -a'
+printf 'Hello from Mote\n' >example.txt
 mote cp ./example.txt SERVER:/var/lib/mote/example.txt
+mote -s work SERVER
 ```
 
 > **Note on accounts:** Mote connects as the OS user running `moted` (e.g., `mote` under systemd). Any `user@` prefix is parsed for compatibility but does not switch remote OS accounts.
 
 ---
 
-## 3. Manual Daemon Setup (Without systemd) & Daemon Modes
+## 3. Manual Daemon Setup (Without systemd)
 
 ```bash
 # On the CLIENT (if you don't already have an Ed25519 key):
 mote keygen
-mote id | awk '/Public key:/ { sub(/^.*Public key:[[:space:]]*/, ""); print }'
-# Copy the printed `ssh-ed25519 ...` line to the server!
+mote id | awk '/Public key:/ { sub(/^.*Public key:[[:space:]]*/, ""); print }' > laptop.pub
+# Transfer only laptop.pub to the server via your existing trusted channel.
 
 # On the SERVER:
 mkdir -p ~/.mote && chmod 700 ~/.mote
 mote keygen ~/.mote/host_ed25519
-printf '%s\n' '<paste-client-ssh-ed25519-public-key-line>' >> ~/.mote/authorized_keys
-chmod 600 ~/.mote/authorized_keys
+# Check laptop.pub before adding it, then enroll atomically with mote auth add:
+cat ./laptop.pub
+mote auth add ./laptop.pub --auth ~/.mote/authorized_keys
 
 # Start the interactive daemon (--sandbox allows interactive PTYs)
 mote daemon \
@@ -110,6 +115,31 @@ mote daemon \
   --tcp 0.0.0.0:4443 \
   --sandbox
 ```
+
+### Manage authorized keys
+
+`mote auth` (`v0.6.3-beta.1+`) manages `authorized_keys` atomically with deduplication, symlink preservation, and lockout protection. Check `mote help auth` to verify all three subcommands (`list`, `add`, `revoke`).
+
+**Add a device.** Transfer only the client's public `.pub` file to the server. Check the fingerprint with the device owner. From the server, run
+
+```sh
+sudo mote auth add ./laptop.pub --comment "Travel laptop" --auth /etc/mote/authorized_keys
+sudo mote auth list --auth /etc/mote/authorized_keys
+sudo systemctl reload moted
+```
+
+For a manual daemon using the default file, omit `--auth` and `sudo`. The CLI uses `--auth` first, then `MOTE_AUTH_KEYS`, then `~/.mote/authorized_keys`. Start the daemon with the **same path** via `--auth`. A new file is mode `0600` on Unix. When creating a file for a different service user, check that the user can read it.
+
+A quoted public line also works, for example `mote auth add "$(cat laptop.pub)"`. Supply one OpenSSH Ed25519 or FIDO2 SK Ed25519 line. Adding the same key again keeps its original label and options. List shows the SHA-256 fingerprint, key type, SK application, options and comment when present. Changes are locked and atomic. Existing Unix ownership and mode are preserved. Symlinks must resolve to regular files up to 1 MiB.
+
+**Remove a device.** Copy its fingerprint from the list and replace the placeholder below. You can also use a unique `SHA256:` prefix or a quoted public key. The raw base64 field from the public line also works. A missing or ambiguous match leaves the file untouched.
+
+```sh
+sudo mote auth revoke 'SHA256:REPLACE_WITH_FINGERPRINT' --auth /etc/mote/authorized_keys
+sudo systemctl reload moted
+```
+
+**Keep a recovery path.** Test another key in a second session before removing your last working key. Only `--force` permits an empty key file. If there is no trusted CA, an empty reload **keeps the previous keys active**. Stop the service to cut access or add a replacement key and reload. Existing sessions survive a reload. Review the daemon logs for the result.
 
 ### Daemon Modes Matrix
 
@@ -137,7 +167,7 @@ Mote uses Ed25519 exclusively (permanently dropping RSA-SHA1, DSA, ECDSA, and pa
 7. `SSH_AUTH_SOCK` (`ssh-agent`, supporting `ssh-ed25519` and `sk-ssh-ed25519@openssh.com`)
 8. Interactive TTY first-run prompt to generate `~/.mote/id_ed25519` (`0600`)
 
-Run `mote id [host]` at any time to verify which identity Mote will present.
+Run `mote id` to check the default identity. Current source builds also support `mote id HOST` for host-specific settings.
 
 > **Important when reusing OpenSSH `authorized_keys`:** Only copy public keys you intentionally authorize for Mote. OpenSSH option flags like `restrict` or `command="..."` are **not** translated into Mote capability policies (use `mote cert` or `mote grant` for scoped command restrictions). For FIDO2 keys, Mote enforces `UP` touch by default, optional `verify-required`, and `no-touch-required`.
 
@@ -175,6 +205,8 @@ mote cp -r SERVER:/var/lib/mote/dist ./dist-back
 
 ---
 
+<a id="delegation"></a>
+
 ## 6. Scoped CA Delegation (`grant` / `cert`), Observation, & Audit
 
 To accept `mote grant` or `mote cert` credentials, configure the daemon with `--ca <ca_pub_file>` (canonical alias `--trusted-ca` in newer builds):
@@ -187,7 +219,9 @@ mote id -i ~/.mote/ca.key | awk '/Public key:/ { sub(/^.*Public key:[[:space:]]*
 # Restart daemon with --ca ~/.mote/ca.pub (can be used with or without --auth)
 ```
 
-**Ephemeral bearer grants (`mote grant`):**
+**Ephemeral bearer grants (`mote grant`)**
+
+Keep the CA key on the operator's machine. Install only the public file on the server. A command prefix permits extra arguments. Choose a command safe for that scope. [Agent instructions](../../integrations/agent-skill/SKILL.md) and the [MCP server](../../integrations/mote-mcp/README.md) show how to keep long-lived keys outside the agent's environment.
 ```bash
 # Treat grant tokens as bearer secrets (they embed the ephemeral private seed)
 grant=$(mote grant --ca ~/.mote/ca.key --ttl 900 --caps exec --cmd-prefix 'git status') || exit 1
@@ -213,6 +247,8 @@ mote --cert /tmp/agent.cert -i ~/.mote/agent.key SERVER -- 'git status -sb'
 ```bash
 # Live structured JSONL screen + exit_code stream (read-only CLI observer)
 mote attach -s work --read-only --json SERVER
+# Current source build only, one agent JSON snapshot
+mote attach -s work --agent --json --once SERVER
 
 # Experimental protocol controls (two-client CLI write-attach is not yet exposed):
 mote handoff -s work --to agent SERVER

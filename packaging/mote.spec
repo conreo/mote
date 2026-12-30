@@ -79,6 +79,8 @@ fi
 %license %{_datadir}/licenses/mote/LICENSE
 
 %changelog
+* Wed Dec 30 2026 Mote Contributors <https://github.com/conreo/mote> - 0.6.3~beta.1-1
+- Add mote auth list/add/revoke with atomic locking & lockout protection, mote attach --agent/--once, locked atomic known_hosts updates across Unix and Windows (LockFileEx), WAN exec stdin timeout fix, privsep SIGHUP forwarding, AI agent skill + zero-dependency stdio MCP server, Homebrew/AUR packaging, and recorded terminal demos.
 * Wed Dec 30 2026 Mote Contributors <https://github.com/conreo/mote> - 0.6.2~beta.1-1
 - Modern TTY-aware CLI UI (grouped help, per-command --help, --version, mote id, visual key identicons, OS CSPRNG keygen feedback animation, actionable error hints), zero-flag default key precedence (~/.mote/id_ed25519 before ssh-agent), and readable remote mote cp error frames.
 * Wed Dec 30 2026 Mote Contributors <https://github.com/conreo/mote> - 0.6.1~beta.1-1

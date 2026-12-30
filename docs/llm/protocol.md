@@ -1,4 +1,4 @@
-# Mote Production Wire Protocol Reference (`rust/src/`, `v0.6.2-beta.1`)
+# Mote Production Wire Protocol Reference (`rust/src/`, `v0.6.3-beta.1`)
 
 > **Authority:** This document tracks the **production Rust implementation** under [rust/src/](../../rust/src/).
 > The historical Blood prototype under [src/](../../src/) retains earlier MOTE/1 + zstd dictionary framing (`1,200 B` TCP max) and is **not** wire-identical to `v0.6.x` Rust.

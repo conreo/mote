@@ -990,12 +990,14 @@ fn cmd_collab_ctl(args: &[String], is_handoff: bool) -> Result<ExitCode, CliErr>
     let mut to_owner: Option<&str> = None;
     let mut json_mode = false;
     let mut read_only = false;
+    let mut agent = false;
+    let mut once = false;
     let mut host_arg: Option<&str> = None;
     let mut i = 0;
     let usage = if is_handoff {
         "usage: mote handoff -s <name> --to human|agent|shared [opts] <host[:port]>"
     } else {
-        "usage: mote attach -s <name> [--read-only] [--json] [opts] <host[:port]>"
+        "usage: mote attach -s <name> [--read-only|--agent] [--json [--once]] [opts] <host[:port]>"
     };
     while i < args.len() {
         if opts.try_consume(args, &mut i)? {
@@ -1004,6 +1006,15 @@ fn cmd_collab_ctl(args: &[String], is_handoff: bool) -> Result<ExitCode, CliErr>
         match args[i].as_str() {
             "-s" | "--session" => session = Some(next_opt(args, &mut i)?),
             "--to" if is_handoff => to_owner = Some(next_opt(args, &mut i)?),
+            "--agent" if !is_handoff => {
+                agent = true;
+                json_mode = true;
+                i += 1;
+            }
+            "--once" if !is_handoff => {
+                once = true;
+                i += 1;
+            }
             "--json" if !is_handoff => {
                 json_mode = true;
                 i += 1;
@@ -1018,6 +1029,9 @@ fn cmd_collab_ctl(args: &[String], is_handoff: bool) -> Result<ExitCode, CliErr>
             }
             _ => return Err(CliErr::Msg(usage)),
         }
+    }
+    if (agent && read_only) || (once && !json_mode) {
+        return Err(usage.into());
     }
     let (Some(sess), Some(host)) = (session, host_arg) else {
         return Err(CliErr::Msg(usage));
@@ -1035,7 +1049,7 @@ fn cmd_collab_ctl(args: &[String], is_handoff: bool) -> Result<ExitCode, CliErr>
         )?;
         println!("mote handoff: session={sess} owner={} gen={gen}", owner_name(new_o));
     } else {
-        let _ = run_attach_client(
+        let records = run_attach_client(
             &target,
             &r.key_or_agent,
             r.server_pub,
@@ -1043,9 +1057,12 @@ fn cmd_collab_ctl(args: &[String], is_handoff: bool) -> Result<ExitCode, CliErr>
             sess,
             json_mode,
             read_only || !json_mode,
-            None,
-            None,
+            once.then_some(1),
+            once.then_some(std::time::Duration::from_secs(5)),
         )?;
+        if once {
+            println!("{}", records.first().ok_or("no initial session snapshot")?);
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1520,6 +1537,82 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
         )?
     };
     Ok(ExitCode::from(code))
+}
+
+#[cold]
+fn cmd_auth(args: &[String]) -> Result<ExitCode, CliErr> {
+    use mote::openssh_compat::{add_authorized_key, list_authorized_keys, revoke_authorized_key};
+    let usage = "usage: mote auth list|add|revoke [options] (see mote help auth)";
+    let action = args.first().ok_or(usage)?.as_str();
+    let mut path = None;
+    let mut value = None;
+    let mut comment = None;
+    let mut force = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--auth" if path.is_none() => {
+                let p = next_opt(args, &mut i)?;
+                if p.starts_with('-') || p.chars().any(char::is_control) {
+                    return Err("expected a file path after --auth".into());
+                }
+                path = Some(p);
+            }
+            "--comment" if action == "add" && comment.is_none() => {
+                comment = Some(next_opt(args, &mut i)?);
+            }
+            "--force" if action == "revoke" && !force => {
+                force = true;
+                i += 1;
+            }
+            v if value.is_none() && !v.starts_with('-') => {
+                value = Some(v);
+                i += 1;
+            }
+            _ => return Err(usage.into()),
+        }
+    }
+    let path = match path {
+        Some(p) => PathBuf::from(expand_tilde(p)),
+        None => match std::env::var_os("MOTE_AUTH_KEYS") {
+            Some(p) => PathBuf::from(p),
+            None => PathBuf::from(home_dir().ok_or("no home directory; pass --auth")?)
+                .join(".mote/authorized_keys"),
+        },
+    };
+    if path.as_os_str().is_empty() {
+        return Err("empty authorized_keys path".into());
+    }
+    match (action, value) {
+        ("list", None) => {
+            let list = list_authorized_keys(&path)?;
+            if list.is_empty() && io::stdout().is_terminal() {
+                println!("No authorized keys. Add a device with `mote auth add <file.pub>`.");
+            } else {
+                print!("{list}");
+            }
+        }
+        ("add", Some(key)) => {
+            if add_authorized_key(&path, &expand_tilde(key), comment)? {
+                println!("Key added. Reload the daemon if running.");
+            } else {
+                println!("Key already authorized. Existing options and comment unchanged.");
+            }
+        }
+        ("revoke", Some(selector)) => {
+            if revoke_authorized_key(&path, selector, force)? {
+                println!("Last key removed from file.");
+                eprintln!(
+                    "Without a trusted CA, a reload keeps the previous keys active. \
+                     Stop the daemon or add a replacement before reloading."
+                );
+            } else {
+                println!("Key removed from file. Reload the daemon to apply to new connections.");
+            }
+        }
+        _ => return Err(usage.into()),
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cold]
@@ -2106,6 +2199,7 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
         "attach" => cmd_collab_ctl(&args[1..], false),
         "handoff" => cmd_collab_ctl(&args[1..], true),
         "blob" => cmd_blob(&args[1..]),
+        "auth" => cmd_auth(&args[1..]),
         "pair" => cmd_pair(&args[1..]),
         "join" => cmd_join(&args[1..]),
         "grant" => cmd_grant(&args[1..]),

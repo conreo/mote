@@ -1,4 +1,4 @@
-.TH MOTE 1 "December 2026" "Mote 0.6.2-beta.1" "User Commands"
+.TH MOTE 1 "December 2026" "Mote 0.6.3-beta.1" "User Commands"
 .SH NAME
 mote \- low-bandwidth post-quantum roaming remote shell
 .SH SYNOPSIS
@@ -10,6 +10,9 @@ mote \- low-bandwidth post-quantum roaming remote shell
 .br
 .B mote keygen
 [\fIKEY_FILE\fR]
+.br
+.B mote auth
+list|add|revoke [\fIOPTIONS\fR]
 .br
 .B mote pair
 \-\-host\-key \fIFILE\fR \-\-auth \fIFILE\fR [\fIOPTIONS\fR]
@@ -35,7 +38,7 @@ mote \- low-bandwidth post-quantum roaming remote shell
 issue|inspect [\fIOPTIONS\fR]
 .br
 .B mote attach
-\-s \fINAME\fR [\-\-read\-only] [\-\-json] [\fIOPTIONS\fR] \fIHOST\fR[:\fIPORT\fR]
+\-s \fINAME\fR [\-\-read\-only|\-\-agent] [\-\-json [\-\-once]] [\fIOPTIONS\fR] \fIHOST\fR[:\fIPORT\fR]
 .br
 .B mote handoff
 \-s \fINAME\fR \-\-to human|agent|shared [\fIOPTIONS\fR] \fIHOST\fR[:\fIPORT\fR]
@@ -147,6 +150,29 @@ default \fI~/.mote/id_ed25519\fR). Non-TTY stdout outputs \fBpublic=<64-hex>\fR.
 Display the active identity, visual identicon, SHA-256 fingerprint, and
 OpenSSH public-key line (alias: \fBwhoami\fR).
 .TP
+.BR "mote auth list" " [\-\-auth " \fIFILE\fR "]"
+List SHA256 fingerprints, public key types, SK applications, options and
+comments. The file defaults to \fBMOTE_AUTH_KEYS\fR or
+\fI~/.mote/authorized_keys\fR. For the packaged service pass
+\fB\-\-auth /etc/mote/authorized_keys\fR.
+.TP
+.BR "mote auth add " \fILINE\fR "|\fIFILE.pub\fR [\-\-auth " \fIFILE\fR "] [\-\-comment " \fILABEL\fR "]"
+Add one quoted OpenSSH Ed25519 or SK Ed25519 public key or read a
+single public key from a .pub file. Private keys and control characters
+are rejected. Duplicate keys retain the existing options and label.
+Edits lock the target directory, preserve existing symlinks to regular
+files and Unix permissions, and atomically replace the file. The size
+limit is 1 MiB. New Unix files use mode 0600.
+.TP
+.BR "mote auth revoke " \fISELECTOR\fR " [\-\-auth " \fIFILE\fR "] [\-\-force]"
+Use a SHA256: fingerprint, unique SHA256: prefix, quoted public key
+or its raw base64 field.
+Removes every copy of the matched key. Missing and ambiguous matches fail.
+Removing the last key requires \fB\-\-force\fR.
+Reload the daemon after changes. Active sessions continue. Without a
+trusted CA, reloading an empty file retains the old keys. Stop the daemon
+or authorize a replacement before reloading.
+.TP
 .BR "mote pair" " \-k|\-\-host\-key " \fIFILE\fR " \-a|\-\-auth " \fIFILE\fR
 Open a temporary single-use PQ pairing listener (default \fI0.0.0.0:0\fR, TTL
 10\(en300s default 60s, max 3 attempts) and display a Unicode QR code +
@@ -166,7 +192,10 @@ TTL 10\(en86400s, default cap \fBread\-only\fR). Capabilities:
 admission and actively disconnects established observer streams when
 \fInow >= valid_before\fR. Inspect with \fBmote grant inspect\fR.
 .TP
-.BR "mote attach" " \-s " \fINAME\fR " [\-\-read\-only] [\-\-json] " \fIHOST\fR
+.BR "mote attach" " \-s " \fINAME\fR " [\-\-read\-only|\-\-agent] [\-\-json [\-\-once]] " \fIHOST\fR
+Use \fB\-\-agent\fR to request agent JSON observation or
+\fB\-\-read\-only\fR to request read-only capability.
+With \fB\-\-json\fR, \fB\-\-once\fR prints one snapshot and exits.
 Stream live read-only screen updates (plain or JSONL with \fBexit_code\fR).
 .TP
 .BR "mote handoff" " / " "mote blob fetch" " [experimental]"
@@ -222,6 +251,10 @@ Override login shell for PTY sessions.
 .B MOTE_GRANT
 Ephemeral bearer grant token (\fBmote\-grant\-v1:...\fR). Treat as a secret;
 prefer command-scoped assignment rather than exporting globally.
+.TP
+.B MOTE_AUTH_KEYS
+Default authorization file for \fBmote auth\fR only. The daemon and
+pairing listener still need their own explicit \fB\-\-auth\fR path.
 .TP
 .B MOTE_KNOWN_HOSTS
 Override path to \fIknown_hosts\fR (default \fI~/.ssh/known_hosts\fR).

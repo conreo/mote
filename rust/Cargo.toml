@@ -1,8 +1,15 @@
 [package]
 name = "mote"
-version = "0.6.2-beta.1"
+version = "0.6.3-beta.1"
 edition = "2021"
-description = "Mote: Post-quantum, ultra-low-bandwidth roaming remote shell (reuses ~/.ssh Ed25519 keys & config)"
+description = "Roaming remote shell with terminal state sync, hybrid ML-KEM + X25519 and OpenSSH Ed25519 key reuse"
+repository = "https://github.com/conreo/mote"
+homepage = "https://github.com/conreo/mote#readme"
+documentation = "https://github.com/conreo/mote/blob/main/docs/humans/getting-started.md"
+readme = "../README.md"
+keywords = ["terminal", "remote-shell", "roaming", "post-quantum", "udp"]
+categories = ["command-line-utilities", "network-programming"]
+exclude = ["/fuzz/", "/.cargo/"]
 license = "MIT OR Apache-2.0"
 
 [[bin]]

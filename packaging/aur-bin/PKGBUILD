@@ -1,0 +1,42 @@
+# Maintainer: Mote Contributors <https://github.com/conreo/mote>
+pkgname=mote-bin
+pkgver=0.6.2beta1
+_tag=0.6.2-beta.1
+pkgrel=1
+pkgdesc='Roaming remote shell with terminal state sync (prebuilt static binary)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/conreo/mote'
+license=('MIT' 'Apache-2.0')
+provides=("mote=$pkgver")
+conflicts=('mote')
+backup=('etc/mote/authorized_keys')
+options=('!strip')
+_raw="https://raw.githubusercontent.com/conreo/mote/v$_tag"
+_bin="$url/releases/download/v$_tag"
+source=("mote-$_tag.1::$_raw/packaging/mote.1"
+        "moted-$_tag.service::$_raw/packaging/moted.service"
+        "mote-$_tag.sysusers::$_raw/packaging/systemd/mote.sysusers"
+        "mote-$_tag.tmpfiles::$_raw/packaging/systemd/mote.tmpfiles"
+        "mote-$_tag.LICENSE::$_raw/LICENSE")
+sha256sums=('6e263b65030ae384b0ef7f739ffccfe0120dc4276726f9d98862d67324321324'
+            'c61effd5179cb2d54713f40b8859754382cc0dbbdd7e0873fb3a53e624db40ae'
+            '0683f139694badfcd6e3d7112bbb09742dc980e2eca7137d612e06254c5837af'
+            '91b5d52fae6710f2701c44687318d8abc20e5093d5a9cb3350e91469ec643824'
+            '0cd64db5e79eab01bf5f4ff46a52079af7cb78716e904400e2cd1a802e21c072')
+source_x86_64=("mote-$_tag-x86_64::$_bin/mote-linux-x86_64-static")
+sha256sums_x86_64=('6f75003fb661d0030bde594203e05329fc658147d14ff7ce4808e4a90b17ef99')
+source_aarch64=("mote-$_tag-aarch64::$_bin/mote-linux-aarch64-static")
+sha256sums_aarch64=('caad30cbf7e37a654160701a109b07e362785a0b6a4999746a50d0337bfcbb8f')
+
+package() {
+  cd "$srcdir"
+  install -Dm755 "mote-$_tag-$CARCH" "$pkgdir/usr/bin/mote"
+  install -Dm644 "mote-$_tag.1" "$pkgdir/usr/share/man/man1/mote.1"
+  install -Dm644 "moted-$_tag.service" "$pkgdir/usr/lib/systemd/system/moted.service"
+  install -Dm644 "mote-$_tag.sysusers" "$pkgdir/usr/lib/sysusers.d/mote.conf"
+  install -Dm644 "mote-$_tag.tmpfiles" "$pkgdir/usr/lib/tmpfiles.d/mote.conf"
+  install -Dm644 "mote-$_tag.LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -dm750 "$pkgdir/etc/mote"
+  printf '# Add one Ed25519 client public key per line\n' > "$pkgdir/etc/mote/authorized_keys"
+  chmod 640 "$pkgdir/etc/mote/authorized_keys"
+}

@@ -1,4 +1,4 @@
-# Mote (`v0.6.2-beta.1`)
+# Mote (`v0.6.3-beta.1`)
 
 > Mote is a low-bandwidth post-quantum (`ML-KEM-768 + X25519 + Ed25519 + ChaCha20-Poly1305`) roaming remote shell written in pure Rust (no OpenSSL or C compression libraries). It synchronizes the visible terminal over roaming UDP (`4242`) with automatic encrypted TCP fallback (`4443`), uses its own wire protocol (requiring `mote` on both client and server), and reuses Ed25519 / FIDO2 `sk-ssh-ed25519@openssh.com` identities from OpenSSH.
 >

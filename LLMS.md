@@ -1,4 +1,6 @@
-# Mote — Engineering & Agent Operations Guide (`v0.6.2-beta.1`)
+# Mote — Engineering & Agent Operations Guide
+
+This guide tracks `v0.6.3-beta.1` and `main` (including `auth`, `attach --agent`, and `attach --once`). Mote runs its own wire protocol on both ends and can reuse OpenSSH Ed25519 keys, `known_hosts`, `config` and `ssh-agent`. For delegated operations use the [agent skill](integrations/agent-skill/SKILL.md) or [stdio MCP server](integrations/mote-mcp/README.md).
 
 > **Audience:** Coding agents, LLMs, operators, and contributors working on `conreo/mote`.
 > **Human docs:** [README.md](README.md) · [docs/humans/getting-started.md](docs/humans/getting-started.md) · [docs/humans/concepts.md](docs/humans/concepts.md)
@@ -28,6 +30,9 @@ mote [CLIENT_OPTS] <host[:port]> -- <cmd...>       # Bounded binary exec (<=16 M
 # Identity & Enrollment
 mote id [host] [-i <key|agent>]                    # Active identity, visual identicon & fingerprint (alias: whoami)
 mote keygen [path]                                 # 256-bit OS-CSPRNG Ed25519 key, 0600 (default ~/.mote/id_ed25519)
+mote auth list [--auth <path>]
+mote auth add <public-line|file.pub> [--auth <path>] [--comment <label>]
+mote auth revoke <SHA256:fingerprint-or-prefix|public-line> [--auth <path>] [--force]
 mote pair -k|--host-key <f> -a|--auth <f> [--bind ip:p] [--host addr] [--ttl 60] [--udp-port 4242] [--tcp-port 4443] [--yes] [--no-qr]
 mote join <mote://pair?...> [-i <f>] [--known-hosts <f>] [--name <label>]
 
@@ -48,7 +53,7 @@ mote cert inspect <cert_file>
 mote audit verify <jsonl_file> --server-pub <64-hex>
 
 # Live Observation & Experimental Collaboration
-mote attach -s <name> [--read-only] [--json] [CLIENT_OPTS] <host>
+mote attach -s <name> [--read-only|--agent] [--json [--once]] [CLIENT_OPTS] <host>
 mote handoff -s <name> --to human|agent|shared [CLIENT_OPTS] <host>   # [experimental]
 mote blob fetch <sha256> [--offset N] [--len M] [CLIENT_OPTS] <host>  # [experimental]
 
@@ -61,6 +66,10 @@ mote help [command] | mote --version | mote bench
 ---
 
 ## 3. Precedence Rules & Hard Operational Limits
+
+### Authorization file edits
+
+Operator-only `mote auth` commands use `--auth` → `MOTE_AUTH_KEYS` → `~/.mote/authorized_keys`. The packaged service needs `--auth /etc/mote/authorized_keys`. Add one OpenSSH Ed25519 or SK public key. A duplicate retains its original options and comment. Revoke matches one distinct key, removes all its copies and refuses the last key unless forced. A unique SHA256: prefix is required even with `--force`. Changes affect the file only. Reload for new connections. Without a CA, an empty reload retains previous credentials. Stop the daemon to disable access or add a replacement before reloading.
 
 ### Identity Resolution Order
 1. `MOTE_GRANT` (when neither `-i` nor `--cert` is passed; bearer secret containing ephemeral seed + cert)
@@ -119,4 +128,7 @@ mote help [command] | mote --version | mote bench
 
 # Installer shell syntax check
 bash -n packaging/install.sh
+bash -n packaging/update-homebrew.sh
+bash -n docs/demos/record-all.sh
+python3 -m unittest discover -s integrations/mote-mcp -v
 ```

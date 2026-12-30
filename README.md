@@ -1,161 +1,130 @@
 <p align="center">
-  <img src="assets/mote-banner.svg" alt="Mote — Low-bandwidth post-quantum roaming remote shell" width="880" />
+  <img src="assets/mote-logo.svg" alt="" width="84" />
 </p>
+<h1 align="center">Mote</h1>
+<p align="center"><strong>Switch networks mid-build. Keep the same shell.</strong></p>
 
 <p align="center">
+  <a href="#try-it-in-under-a-minute"><strong>Try it</strong></a> ·
+  <a href="docs/demos/README.md"><strong>Watch demos</strong></a> ·
   <a href="https://github.com/conreo/mote/releases"><strong>Releases</strong></a> ·
   <a href="docs/humans/getting-started.md"><strong>Get Started</strong></a> ·
   <a href="docs/humans/concepts.md"><strong>How It Works</strong></a> ·
   <a href="benchmarks/RESULTS.md"><strong>Benchmarks</strong></a> ·
-  <a href="SECURITY.md"><strong>Security</strong></a> ·
-  <a href="llms.txt"><code>llms.txt</code></a>
+  <a href="SECURITY.md"><strong>Security</strong></a>
 </p>
 
 ---
 
-**Mote** is a low-bandwidth remote shell for unreliable networks. It synchronizes the visible terminal over roaming UDP (`4242`), supports encrypted TCP fallback (`4443`), secures every connection with a hybrid post-quantum handshake (**ML-KEM-768 + X25519 + Ed25519 + ChaCha20-Poly1305**), and reuses Ed25519 identities from OpenSSH. It uses **its own wire protocol** (`mote` is required on both client and server — not wire-compatible with `sshd`) and runs cleanly alongside OpenSSH.
+**Mote is a roaming remote shell written in Rust.** When a build prints thousands of lines, Mote runs the terminal on the server and sends changes to the visible screen. Older lines stay on the server until you scroll back. The shell can follow you onto another network over UDP, with encrypted TCP fallback at connection time.
+
+**Install Mote on both ends.** It uses its own wire protocol and cannot connect to `sshd`. It can reuse your OpenSSH Ed25519 keys, `~/.ssh/known_hosts`, `~/.ssh/config` and `ssh-agent`.
 
 > [!WARNING]
-> **Early Beta / Experimental Software:** Mote has **not** undergone an independent third-party cryptographic or security audit. Do **not** rely on it as your sole remote access path on production hosts — run it alongside OpenSSH (`sshd` on `TCP/22`) and review [`SECURITY.md`](SECURITY.md) before exposing it to untrusted networks.
+> **Early beta / experimental software.** Mote has **not** undergone an independent third-party cryptographic or security audit. Do **not** rely on it as your sole production access path. Keep OpenSSH running on TCP 22 and read [SECURITY.md](SECURITY.md) before exposing Mote to untrusted networks.
 
----
+## Try it in under a minute
 
-## Why Mote
+On Linux, macOS or ARM64 Termux, download the pinned installer, review it and run the local benchmark. No server, keys or root privileges required.
 
-- **Tiny steady-state wire footprint:** On a 2,000-line build log (`160,660 B` raw), Mote's server virtual terminal coalesces intermediate output and settles in **`354 B`** steady-state (`-99.8%` vs raw SSH, `-96.2%` vs DEFLATE `-C`). Scrollback stays on the server and loads lazily (`Ctrl+]`, `PgUp`/`PgDn`, `Esc`).
-- **Roaming shells + automatic TCP fallback:** Interactive sessions run over authenticated UDP (`4242`) with Connection IDs (`cid`) and optional in-memory detached named sessions (`-s work`, retained up to 1 hour until daemon restart). If UDP is blocked on initial connect, Mote automatically falls back to encrypted TCP (`4443`) after 1.5s.
-- **No OpenSSL or C compression libraries:** Pure-Rust crypto (`ml-kem`, `x25519-dalek`, `ed25519-dalek`, `chacha20poly1305`) and pure-Rust `miniz_oxide` DEFLATE (with a hard 1 MiB decompression ceiling). Static musl packages have zero runtime shared-library dependencies; dynamic GNU builds link only system `libc`/`libgcc`.
-- **Single-use PQ QR pairing (`pair` / `join`):** Authorize a phone (Termux) or laptop in seconds over `ML-KEM-768 + X25519` — private keys never leave the device, and both UDP (`4242`) and TCP (`4443`) host pins are written to `known_hosts`.
-- **Cohabits with OpenSSH + FIDO2 / YubiKey hardware keys:** Runs side-by-side with `sshd` (`UDP/4242` + `TCP/4443`) and reads `~/.ssh/config` (`HostName`, `IdentityFile`, `Port`), plaintext or passphrase-encrypted `id_ed25519`, FIDO2 `sk-ssh-ed25519@openssh.com` (`SSH_AUTH_SOCK` / `id_ed25519_sk`), and `known_hosts` (honoring `@revoked`), while permanently dropping RSA-SHA1, DSA, ECDSA, CBC, RC4, SHA-1 MACs, and password auth.
-- **Daily remote ops in one binary:** Bounded binary-clean `exec` (`<=16 MiB` buffered stdin/stdout/stderr), encrypted SHA-256 verified `mote cp` / `mote cp -r` (`<=256 MiB`), `-L`/`-R`/`-D` SOCKS5/Unix forwarding, `-J` ProxyJump, opt-in `--raw` TCP PTY passthrough, short-lived capability certs (`mote cert`), ephemeral bearer grants (`mote grant`), and signed JSONL event logs (`mote audit verify`).
-- **Live session observation & experimental collaboration:** Stream read-only live screen updates as structured JSONL (`mote attach -s work --read-only --json`). Control handoff (`mote handoff`) and lazy output blob retrieval (`mote blob fetch`) are shipped as experimental primitives.
+```sh
+curl -fsSL https://raw.githubusercontent.com/conreo/mote/v0.6.3-beta.1/packaging/install.sh -o install-mote.sh
+bash install-mote.sh --version v0.6.3-beta.1 --dir "$HOME/.local/bin"
+export PATH="$HOME/.local/bin:$PATH"
+mote --version
+mote bench
+```
 
----
+Look for **All 24 viewport rows exact?** The included 2,000-line burst produces 160,660 raw bytes. The last screen takes **354 bytes** to update and acknowledge on an established connection. That 99.8% reduction excludes the handshake and any scrollback you request. [See full-session measurements](#benchmarks-vs-openssh-102p1).
+
+<details>
+<summary><strong>Watch the shell survive a UDP port change</strong> · 13 seconds</summary>
+
+![The same shell PID before and after a 2,000-line burst and UDP source port change](assets/mote-roaming.gif)
+
+A loopback relay changes the client's apparent source port. The final `mote bench` is a separate benchmark. [Reproduce the recording, pair a device or test a grant](docs/demos/README.md).
+
+</details>
+
+## Quick start
+
+### 1. Choose an install
+
+The [v0.6.3-beta.1 release](https://github.com/conreo/mote/releases/tag/v0.6.3-beta.1) includes binaries and `SHA256SUMS.txt`. The installer checks the binary against that manifest. Use a native Linux package on the server if you want the service configured for you.
+
+| Platform | How to install | Included |
+| --- | --- | --- |
+| Linux or macOS · x86_64 / ARM64 | [Installer above](#try-it-in-under-a-minute) | Binary only |
+| Debian / Ubuntu · amd64 / arm64 | [Install the .deb](docs/humans/getting-started.md#1-install-or-build) | Binary, manpage, systemd service and host key |
+| Fedora / RHEL family · x86_64 / aarch64 | [Install the .rpm](docs/humans/getting-started.md#1-install-or-build) | Same service setup |
+| Arch / CachyOS / Omarchy | From a checkout, `(cd packaging/aur-bin && makepkg -si)` for [mote-bin](packaging/aur-bin/PKGBUILD), or [build from source](packaging/arch/PKGBUILD) | [Manual host key setup](docs/humans/getting-started.md#1-install-or-build). The AUR recipe is staged here. |
+| Homebrew · macOS / Linux, Intel / ARM64 | [Formula for the tap](packaging/homebrew/mote.rb). Once published, `brew install conreo/tap/mote`. Use the installer today. | Binary and manpage |
+| Android · ARM64 | [Termux install and QR pairing](docs/guides/termux-android.md) | Native Android binary |
+| Windows · x86_64 | Download [mote-windows-x86_64.exe](https://github.com/conreo/mote/releases/download/v0.6.3-beta.1/mote-windows-x86_64.exe) and verify its [checksum](https://github.com/conreo/mote/releases/download/v0.6.3-beta.1/SHA256SUMS.txt) | Rename to `mote.exe` |
+| Current source · Rust 1.89+ | From the repo root, `(cd rust && cargo build --release --locked)` | `rust/target/release/mote` |
+
+`v0.6.3-beta.1` includes [`mote auth`](docs/humans/getting-started.md#manage-authorized-keys) (`list` / `add` / `revoke`), `mote attach --agent` / `--once`, locked atomic `known_hosts` updates across Unix and Windows, and the WAN `exec` stdin fix.
+
+### 2. Pair your first device
+
+On a fresh Debian or RPM server, the package creates a host key and installs a sandboxed service. The daemon needs at least one client key or trusted CA to start.
+
+**On the server**, open a temporary pairing listener. For a private route use the [Tailscale guide](docs/guides/tailscale.md).
+
+```sh
+sudo mote pair --key /etc/mote/host_ed25519 --auth /etc/mote/authorized_keys
+```
+
+**On the client**, scan the QR as text or copy the exact `mote join '…'` command it prints. Check the server address and run it within 60 seconds. Keep the invitation private. Confirm the device on the server. Pairing saves the host pins for UDP 4242 and TCP 4443.
+
+**Back on the server**, start the service. For later changes to a running service, use `sudo systemctl reload moted`.
+
+```sh
+sudo systemctl enable --now moted
+```
+
+[No systemd? Run the daemon manually.](docs/humans/getting-started.md#3-manual-daemon-setup-without-systemd)
+
+### 3. Open a shell
+
+Replace `SERVER` with the address from the invitation. Commands run as the daemon's OS account, usually `mote` under systemd. A `user@` prefix does not change accounts.
+
+```sh
+mote id
+mote SERVER -- 'uname -s'
+mote -s work SERVER
+```
+
+Press **Ctrl+]** to browse server scrollback, **PgUp** or **PgDn** to move, then **Esc** to return. After a disconnect, repeat `mote -s work SERVER` with the same key. Detached named sessions stay in memory for up to an hour and are lost on daemon restart.
+
+| Next task | Where to go |
+| --- | --- |
+| Copy a file, forward a port or use a bastion | [Daily commands and limits](docs/humans/getting-started.md#5-daily-commands--limits) |
+| Use graphics, mouse events or the clipboard | [Ghostty, Kitty, WezTerm and Alacritty](docs/guides/modern-terminals.md) |
+| Add a laptop or remove a lost phone | [Manage authorized keys](docs/humans/getting-started.md#manage-authorized-keys) |
+| Let a coding agent run one kind of command | [Agent skill](integrations/agent-skill/SKILL.md) · [MCP server](integrations/mote-mcp/README.md) |
+| Inspect a running shell or verify the event log | [Delegation and audit](docs/humans/getting-started.md#delegation) |
+
+## What ships in the binary
+
+- **Transport.** Roaming UDP on 4242, with encrypted TCP on 4443 if the initial UDP handshake gets no response after 1.5 seconds. Hybrid ML-KEM-768 + X25519 key establishment, Ed25519 authentication and ChaCha20-Poly1305 encryption.
+- **Identity.** Plain or passphrase-encrypted Ed25519 keys, FIDO2 SK keys via `ssh-agent`, single-use QR pairing, and `known_hosts` revocation checks. The OpenSSH config reader supports `HostName`, `IdentityFile` and `Port`.
+- **Remote operations.** Binary-clean exec buffers up to 16 MiB per stream. `mote cp` and `cp -r` verify SHA-256 receipts for files or archives up to 256 MiB. Forward TCP or Unix sockets, run a SOCKS5 proxy, or use a Mote bastion.
+- **Delegation.** Short-lived grants carry an ephemeral private seed. Treat them as bearer secrets. Command prefixes allow extra arguments. Live JSON observation and signed audit logs are available. Control handoff and blob retrieval remain experimental.
+- **Build.** Pure-Rust crypto and DEFLATE, without OpenSSL or C compression libraries. Static Linux musl builds have no runtime shared-library dependencies.
 
 ## Benchmarks vs OpenSSH 10.2p1
 
-Historical head-to-head loopback measurements from [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) (`v0.4.0-beta.1` vs `OpenSSH 10.2p1` with `mlkem768x25519-sha256` on LAN loopback; reproduce with [`benchmarks/bench_vs_ssh.py`](benchmarks/bench_vs_ssh.py)):
+These [historical loopback measurements](benchmarks/RESULTS.md) compare Mote `v0.4.0-beta.1` with OpenSSH 10.2p1 using `mlkem768x25519-sha256`. [Run the harness](benchmarks/bench_vs_ssh.py) to compare on your machine. The steady-state example above comes from `mote bench` and excludes setup.
 
 | Workload | **Mote (`v0.4.0-beta.1`)** | **OpenSSH `10.2p1` (LAN loopback)** | Result |
 | :--- | ---: | ---: | :--- |
-| **2,000-line burst (steady-state diff + ACK)** | **`354 B`** | `160,660 B` raw / `9,301 B` DEFLATE | **`-99.8%` wire** (`-96.2%` vs `-C`) |
 | **2,000-line live PTY session (incl. PQ handshake)** | **`4,734 B`** (`13.9 ms`) | `172,028 B` (`199.5 ms`) · `-C`: `17,812 B` | **`-97.25%` wire**, **14.4× faster** |
 | **2,000-line live PTY (15% loss / 400 ms RTT)** | **`16,587 B`** (`2,164.2 ms`, 8 drops) | *(not run under loss; LAN baseline above)* | **`-90.36%` wire vs OpenSSH LAN raw** |
 | **Short PQ `exec` (`printf ok`, 5-run median)** | **`2,934 B`** (**`46.1 ms`**) | `7,528 B` (`171.5 ms`) | **`-61.0%` wire**, **3.7× faster** |
 | **1 MiB random binary PQ `exec` (`stdout`+`stderr`)** | **`1,054,646 B`** (**`73.4 ms`**) | `1,057,584 B` (`139.1 ms`) | **`+0.58%` vs `+0.86%` overhead**, **1.9× faster** |
 
-Current `v0.6.2-beta.1` `mote bench` confirms the same **`354 B`** steady-state diff (`302 B` diff + `52 B` ACK) and **`2,737 B`** core PQ handshake; stripped release binary size varies by target (~`1.09 MiB` Linux GNU, ~`1.20 MiB` Linux static musl, ~`914 KiB` macOS arm64, ~`939 KiB` Android arm64, ~`955 KiB` Windows x86_64 — see exact per-asset sizes on [Releases](https://github.com/conreo/mote/releases)).
-
----
-
-## Quick Start
-
-### 1. Install
-
-**Debian / Ubuntu (`amd64` & `arm64`, static musl binary + `moted.service` + `man 1 mote`):**
-```bash
-curl -fsSLO https://github.com/conreo/mote/releases/download/v0.6.2-beta.1/mote_0.6.2-beta.1_amd64.deb
-sudo apt install ./mote_0.6.2-beta.1_amd64.deb
-```
-
-**Fedora / RHEL / Rocky / Alma (`x86_64` & `aarch64`):**
-```bash
-sudo dnf install https://github.com/conreo/mote/releases/download/v0.6.2-beta.1/mote-0.6.2-beta.1-1.x86_64.rpm
-```
-
-**Arch Linux (builds from source; generate `/etc/mote/host_ed25519` manually before starting `moted`):**
-```bash
-cd packaging/arch && makepkg -si
-```
-
-**Linux / macOS / Android Termux (checksum-verified binary installer):**
-```bash
-curl -fsSL https://raw.githubusercontent.com/conreo/mote/main/packaging/install.sh | bash
-```
-
-**Windows / Homebrew / Build from source (Rust 1.89+):**
-Download prebuilt binaries and `SHA256SUMS.txt` from **[Releases](https://github.com/conreo/mote/releases)**, use [`packaging/mote.rb`](packaging/mote.rb), or build from source:
-
-```bash
-git clone https://github.com/conreo/mote.git
-cd mote/rust
-cargo build --release
-./target/release/mote --version
-```
-
-### 2. Enroll Your First Device & Start `moted`
-
-On a fresh Debian/RPM install, `/etc/mote/host_ed25519` is generated automatically and `moted.service` runs as unprivileged user `mote` with **`--sandbox`** (required for interactive shells). The daemon fails closed until at least one client key or CA is authorized.
-
-**On the server** — print a single-use 60s PQ QR code + join command:
-```bash
-sudo mote pair \
-  --key /etc/mote/host_ed25519 \
-  --auth /etc/mote/authorized_keys
-```
-
-**On the client** (laptop, desktop, or Termux phone) — scan the QR or paste the printed command:
-```bash
-mote join 'mote://pair?h=...&p=...&c=...&e=...' --name laptop
-mote id
-```
-
-**Back on the server** — enable & start `moted` (or reload if already running):
-```bash
-sudo systemctl enable --now moted
-# For subsequent devices after pairing:
-sudo systemctl reload moted
-```
-
-*(Prefer manual execution without systemd? See [Getting Started](docs/humans/getting-started.md#3-manual-daemon-setup-without-systemd) for `--sandbox` vs non-PTY `--privsep`.)*
-
-### 3. Connect, Execute, Copy, & Forward
-
-`mote` connects as the OS account running `moted` (e.g., `mote` under systemd) and automatically selects `~/.mote/id_ed25519` (created by `mote join`) before `~/.ssh/id_ed25519` or `ssh-agent`:
-
-```bash
-# Interactive roaming shell & persistent named session (1h in-memory detach TTL)
-mote SERVER
-mote -s work SERVER
-mote --raw SERVER                                # Raw TCP PTY passthrough (Kitty/Sixel, OSC 52, mouse)
-
-# Alternative first-connect trust without QR pairing (probes TCP 4443, pins both 4242 & 4443)
-mote --tofu SERVER
-
-# Non-interactive bounded binary exec (<=16 MiB stdin/stdout/stderr) + optional ProxyJump (-J)
-printf 'hello world\n' | mote SERVER -- 'wc -c'
-mote -J bastion SERVER -- 'uname -a'
-
-# Encrypted SHA-256 verified file & recursive directory copy (<=256 MiB)
-# Note: packaged systemd moted uses ProtectSystem=strict + ReadWritePaths=/var/lib/mote
-mote cp ./example.txt SERVER:/var/lib/mote/example.txt
-mote cp -r ./dist SERVER:/var/lib/mote/dist
-
-# TCP, Unix socket, and SOCKS5 forwarding
-mote -L 8080:127.0.0.1:80 SERVER
-mote -L /tmp/remote-docker.sock:/var/run/docker.sock SERVER
-mote -R 9000:127.0.0.1:3000 SERVER               # Single-connection reverse forward (120s accept timeout)
-mote -D 1080 SERVER                              # RFC 1928 SOCKS5 proxy
-```
-
-### 4. Scoped Delegation, Observation, & Audit
-
-To use ephemeral grants (`mote grant`) or certificates (`mote cert`), start the daemon with `--ca <ca_pub_file>` (alias `--trusted-ca`). Treat `MOTE_GRANT` as a **bearer secret** (it embeds the ephemeral private seed) and pass it command-scoped rather than exporting it globally:
-
-```bash
-# Mint a 15-minute least-privilege grant restricted to `git status`
-grant=$(mote grant --ca ~/.mote/ca.key --ttl 900 --caps exec --cmd-prefix 'git status') || exit 1
-MOTE_GRANT="$grant" mote SERVER -- 'git status -sb'
-unset grant
-
-# Live read-only session observation as structured JSONL
-mote attach -s work --read-only --json SERVER
-
-# Verify an append-only Ed25519 hash-chained event log offline (<=16 MiB per file)
-mote audit verify /var/log/mote/audit.jsonl --server-pub <64-hex-server-pub>
-```
-
----
+The pinned Linux x86_64 binaries are 1,109,328 bytes (GNU) and 1,254,280 bytes (static musl). These sizes vary by target and build. The release's local `mote bench` reports a 2,737-byte core handshake and a 354-byte steady-state update (302-byte diff plus 52-byte ACK).
 
 ## Terminal Support
 
@@ -166,13 +135,14 @@ mote audit verify /var/log/mote/audit.jsonl --server-pub <64-hex-server-pub>
 
 ## Maturity & Roadmap
 
-- **Current release:** Early beta (`v0.6.2-beta.1`). Core protocol invariants are checked by **37 axiom-audited Lean 4.35.0 theorems** (`0 sorryAx`) in [`proofs/MoteProtocol.lean`](proofs/MoteProtocol.lean), and the Rust workspace passes its full release test suite natively on Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x86_64`) in CI (Android `aarch64` is cross-compiled with Android NDK).
+- **Current release:** Early beta (`v0.6.3-beta.1`). The [protocol model](docs/launch/lean4-deep-dive.md) has **37 axiom-audited Lean 4.35.0 theorems** (`0 sorryAx`). This covers the model only. CI runs the Rust release suite natively on Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x86_64`). Android `aarch64` is cross-compiled with Android NDK.
 - **Known limits & path to `v1.0`:** No multi-user PAM/setuid login switching yet; `mote handoff` and `mote blob fetch` remain experimental; signed APT/RPM/AUR repositories, continuous fuzzing, and an independent third-party cryptographic audit are required before `v1.0`.
 
 ---
 
 ## Documentation
 
+- **Demos and launch materials** · [Record the demos](docs/demos/README.md) · [Show HN draft and FAQ](docs/launch/show-hn.md) · [Lean walkthrough](docs/launch/lean4-deep-dive.md)
 - **Humans:** [Getting Started](docs/humans/getting-started.md) · [How It Works](docs/humans/concepts.md) · [Benchmarks](benchmarks/RESULTS.md) · [Security](SECURITY.md)
 - **Engineering & LLMs:** [`llms.txt`](llms.txt) · [`LLMS.md`](LLMS.md) · [Wire Protocol](docs/llm/protocol.md) · [Architecture](docs/llm/architecture.md) · [Lean 4 Proofs](proofs/MoteProtocol.lean)
 

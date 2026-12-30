@@ -19,8 +19,8 @@
 //!    - Encodes as a single portable `mote-grant-v1:<base64url>` bundle (`MOTE_GRANT`) that
 //!      auto-expires and never exposes the human's CA private key or permanent credentials.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs;
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,12 +38,11 @@ use crate::mote2_crypto::{
     Mote2CryptoError, MoteCert, SealV2Flags, SessionKeysV2, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
 };
 use crate::mote2_runtime::{
-    fmt_rt_err, load_identity_any, read_text_bounded, wall_unix_seconds, write_tcp_frame, RtErr,
-    MAX_AUTH_FILE_BYTES,
+    fmt_rt_err, load_identity_any, wall_unix_seconds, write_tcp_frame, RtErr,
 };
 use crate::openssh_compat::{
     append_known_hosts_ed25519_atomic, base64_decode, base64_encode, format_openssh_ed25519_pub,
-    format_openssh_fingerprint_sha256, parse_authorized_keys_all, parse_target_spec,
+    format_openssh_fingerprint_sha256, parse_target_spec,
     read_known_hosts_strict, resolve_host_addr,
 };
 use crate::qr::QrCode;
@@ -292,54 +291,8 @@ fn append_authorized_ed25519_key(
             return Err(RtErr::Msg("refusing to write non-regular/symlink authorized_keys"));
         }
     }
-    if let Ok(existing) = read_text_bounded(
-        auth_path.to_str().ok_or("non-UTF-8 auth path")?,
-        MAX_AUTH_FILE_BYTES,
-        "read auth keys",
-    ) {
-        if let Ok((eds, _)) = parse_authorized_keys_all(&existing) {
-            if eds.iter().any(|k| ct_eq_32(k, client_pub)) {
-                return Ok(false); // already authorized
-            }
-        }
-    }
-    if let Some(parent) = auth_path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            crate::v03_ops::create_dir_all_mode(parent, 0o700)
-                .map_err(|e| RtErr::Io("create auth dir", e))?;
-        }
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true).create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(auth_path)
-        .map_err(|e| RtErr::Io("open authorized_keys", e))?;
-    let mut need_nl = false;
-    if let Ok(len) = f.seek(SeekFrom::End(0)) {
-        if len > 0 && f.seek(SeekFrom::End(-1)).is_ok() {
-            let mut last = [0u8; 1];
-            if f.read_exact(&mut last).is_ok() && last[0] != b'\n' {
-                need_nl = true;
-            }
-        }
-    }
     let line = format_openssh_ed25519_pub(client_pub, label);
-    let mut out = String::with_capacity(line.len() + 2);
-    if need_nl {
-        out.push('\n');
-    }
-    out.push_str(&line);
-    out.push('\n');
-    f.write_all(out.as_bytes())
-        .map_err(|e| RtErr::Io("write authorized_keys", e))?;
-    f.sync_all()
-        .map_err(|e| RtErr::Io("sync authorized_keys", e))?;
-    Ok(true)
+    crate::openssh_compat::add_authorized_key(auth_path, &line, None).map_err(RtErr::Owned)
 }
 
 pub struct PairServerOptions {

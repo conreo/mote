@@ -308,6 +308,7 @@ pub fn print_main_help() {
   {c}mote --tofu <host>{r}            Verify fingerprint & pin UDP + TCP host keys to known_hosts
 
 {b}PAIR & IDENTITY{r}
+  {c}auth{r} list|add|revoke          Manage the daemon’s authorized public keys
   {c}pair{r}                          Show a single-use PQ QR code to authorize a device
   {c}join{r} <uri>                    Pair this device from a `mote://pair?...` URI
   {c}id{r} [host] {d}(alias: whoami){r}     Show the active identity & fingerprint
@@ -366,6 +367,20 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
     let r = t.reset();
 
     let text: Option<String> = match cmd {
+        "auth" => Some(format!(
+            "\
+{b}mote auth{r} — Manage public keys for the daemon
+
+{b}USAGE{r}
+  {c}mote auth list{r} [--auth <path>]
+  {c}mote auth add{r} <public-key-line|file.pub> [--auth <path>] [--comment <label>]
+  {c}mote auth revoke{r} <SHA256:fingerprint-or-prefix|public-key-line> [--auth <path>] [--force]
+
+  Defaults to $MOTE_AUTH_KEYS or ~/.mote/authorized_keys. For the packaged service,
+  pass --auth /etc/mote/authorized_keys and reload moted after changing the file.
+  Only Ed25519 and FIDO2 SK Ed25519 keys are supported. Quote literal public lines.
+  --force allows removing the last key. Without a CA, an empty reload retains old keys."
+        )),
         "pair" => Some(format!(
             "\
 {b}mote pair{r} — Authorize a new device over ML-KEM-768 + X25519 via QR code
@@ -502,11 +517,12 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
 {b}mote {cmd}{r} — Live session observation and experimental control handoff
 
 {b}USAGE{r}
-  {c}mote attach{r} -s <session> [--read-only] [--json] [opts] <host[:port]>
+  {c}mote attach{r} -s <session> [--read-only|--agent] [--json [--once]] [opts] <host[:port]>
   {c}mote handoff{r} -s <session> --to human|agent|shared [opts] <host[:port]>
 
 {b}NOTES{r}
   • `mote attach` streams live screen updates (read-only CLI observer).
+  • --agent requests agent JSON observation. --once returns the first JSON snapshot.
   • `mote handoff` is experimental: it updates the session control owner metadata, while interactive two-client agent write-attach is not yet exposed in the CLI."
         )),
         "blob" => Some(format!(
