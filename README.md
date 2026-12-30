@@ -24,12 +24,11 @@
 > **Early beta / experimental software.** Mote has **not** undergone an independent third-party cryptographic or security audit. Do **not** rely on it as your sole production access path. Keep OpenSSH running on TCP 22 and read [SECURITY.md](SECURITY.md) before exposing Mote to untrusted networks.
 
 <p align="center">
-  <img src="assets/mote-demo.gif" alt="Mote live demo: QR device pairing, zero-flag PQ connect and encrypted file copy, and 2,000-line build burst benchmark" width="920" />
+  <img src="assets/mote-demo.gif" alt="Mote vs OpenSSH: 4.7 KB vs 172 KB on a 2,000-line burst (-97.3%, 14.4x faster) and live UDP roaming across a network switch" width="900" />
 </p>
 
 <p align="center">
-  <em>Real recording of <code>mote v0.6.3-beta.1</code>: single-use QR pairing, zero-flag PQ exec &amp; SHA-256 <code>mote cp</code>, and the built-in 2,000-line burst benchmark.</em><br />
-  <a href="docs/demos/README.md">All 4 demos (QR pairing · Roaming shell · Scoped AI grants)</a>
+  <em><strong>4.7 KB vs 172 KB (-97.3%)</strong> on a 2,000-line build burst · <strong>survives Wi-Fi → 5G IP changes</strong> · real loopback capture (<a href="docs/demos/README.md">reproduce</a>)</em>
 </p>
 
 ## Try it in under a minute
@@ -66,6 +65,10 @@ The [v0.6.3-beta.1 release](https://github.com/conreo/mote/releases/tag/v0.6.3-b
 `v0.6.3-beta.1` includes [`mote auth`](docs/humans/getting-started.md#manage-authorized-keys) (`list` / `add` / `revoke`), `mote attach --agent` / `--once`, locked atomic `known_hosts` updates across Unix and Windows, and the WAN `exec` stdin fix.
 
 ### 2. Pair your first device
+
+<p align="center">
+  <img src="assets/mote-pairing.gif" alt="Side-by-side QR device pairing: server mote pair QR and laptop/phone mote join with visual identicon" width="900" />
+</p>
 
 On a fresh Debian or RPM server, the package creates a host key and installs a sandboxed service. The daemon needs at least one client key or trusted CA to start.
 
@@ -110,7 +113,7 @@ Press **Ctrl+]** to browse server scrollback, **PgUp** or **PgDn** to move, then
 Instead of giving a coding agent or CI job a permanent `~/.ssh/id_ed25519`, mint a short-lived capability- and command-scoped grant (`mote grant`) and verify every allowed or denied action in the daemon's Ed25519 hash-chained audit log:
 
 <p align="center">
-  <img src="assets/mote-grant.gif" alt="Scoped ephemeral Mote grant allowing uname, blocking id, and verifying the Ed25519 signed audit log" width="920" />
+  <img src="assets/mote-grant.gif" alt="Side-by-side AI agent MOTE_GRANT allowing uname, blocking id and cat /etc/passwd, and live Ed25519 signed audit verification" width="900" />
 </p>
 
 Use the ready-made [Agent Skill (`SKILL.md`)](integrations/agent-skill/SKILL.md) or zero-dependency [stdio MCP server](integrations/mote-mcp/README.md) with Claude Code, Codex, OpenCode, Cursor, or Antigravity.
