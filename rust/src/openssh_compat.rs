@@ -1479,7 +1479,63 @@ pub fn append_known_hosts_ed25519_atomic_checked(
         }
     };
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let (_win_lock, target) = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        struct WinFileLock(std::fs::File);
+        impl Drop for WinFileLock {
+            fn drop(&mut self) {
+                unsafe {
+                    let mut ov: OVERLAPPED = std::mem::zeroed();
+                    let _ = UnlockFileEx(self.0.as_raw_handle(), 0, 1, 0, &mut ov);
+                }
+            }
+        }
+
+        let (pre_target, _) = resolve_known_hosts_target(path)?;
+        if let Some(parent) = pre_target.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                crate::v03_ops::create_dir_all_mode(parent, 0o700)
+                    .map_err(|e| format!("create known_hosts dir: {e}"))?;
+            }
+        }
+        let lock_path = match pre_target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join(".mote_known_hosts.lock"),
+            _ => std::path::PathBuf::from(".mote_known_hosts.lock"),
+        };
+        let lf = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock_path)
+            .map_err(|e| format!("open known_hosts lock: {e}"))?;
+        let ok = unsafe {
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            LockFileEx(
+                lf.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                1,
+                0,
+                &mut ov,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "lock known_hosts: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let (cur_target, _) = resolve_known_hosts_target(path)?;
+        (WinFileLock(lf), cur_target)
+    };
+
+    #[cfg(not(any(unix, windows)))]
     let target = {
         let (pre_target, _) = resolve_known_hosts_target(path)?;
         if let Some(parent) = pre_target.parent() {
