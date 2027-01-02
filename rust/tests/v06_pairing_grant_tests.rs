@@ -1492,7 +1492,7 @@ fn auth_malformed_untrusted_inputs_and_oversize_are_non_destructive() {
         "ssh-rsa AAAA",
         &"a".repeat(64),
         &format!("{line}\n{line}"),
-        &format!("command=\"exec\" {line}"),
+        &format!("environment=\"FOO=1\" {line}"),
         &format!("{line}\x1b[2J"),
         &format!("{line}\t"),
     ] {

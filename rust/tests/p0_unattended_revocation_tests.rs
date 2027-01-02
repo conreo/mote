@@ -269,6 +269,7 @@ fn session_auth_identity_fast_path_and_revocation_matrix() {
         auth_path: Some(auth_path.clone()),
         ca_path: Some(ca_path.clone()),
         reloaded_epoch: init_ep,
+        ..AuthStore::default()
     }));
 
     let id_a = SessionAuthIdentity::Ed25519(k_a);

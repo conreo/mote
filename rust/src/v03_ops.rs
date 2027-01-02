@@ -47,8 +47,9 @@ use crate::mote2_runtime::{
     TcpV2Channel, MAX_AUTH_FILE_BYTES,
 };
 use crate::openssh_compat::{
-    format_openssh_fingerprint_sha256, parse_target_spec, resolve_host_addr, KeyUserBinding,
-    OpenSshError, SkAuthorizedKey,
+    format_openssh_fingerprint_sha256, parse_authorized_keys_with_users, parse_target_spec,
+    resolve_host_addr, KeyPolicy, KeyPolicyBinding, KeyUserBinding, OpenSshError,
+    ParsedAuthorizedKeys, SkAuthorizedKey,
 };
 use crate::privsep::{ExecBrokerClient, HostSigner, ManagedPty};
 use crate::pty_sys::{read_stdin_nonblocking, LocalTty};
@@ -340,20 +341,616 @@ fn apply_process_hardening_inner(sandbox: bool) -> Result<(), RtErr> {
     Ok(())
 }
 
-/// Live authorization store shared by UDP & TCP daemon loops for atomic `SIGHUP` hot-reload.
+/// Configuration for dynamic `--authorized-keys-command <path>` execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthCmdConfig {
+    pub command: PathBuf,
+    pub user: Option<String>,
+}
+
+pub const AUTH_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+pub const MAX_AUTH_CMD_STDOUT: usize = 256 * 1024;
+pub const AUTH_CMD_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_AUTH_CMD_CACHE_ENTRIES: usize = 256;
+
 #[derive(Clone)]
+pub struct CachedAuthCmdEntry {
+    pub parsed: ParsedAuthorizedKeys,
+    pub fetched_at: Instant,
+    pub reload_epoch: u64,
+}
+
+pub type SharedAuthCmdCache = Arc<Mutex<HashMap<[u8; 32], CachedAuthCmdEntry>>>;
+
+/// Strictly validate `--authorized-keys-command` before EVERY execution:
+/// - Must be an absolute path
+/// - Must be a regular file (not a symlink; verified with `lstat` + `O_NOFOLLOW` + `fstat` on Unix)
+/// - Must NOT be world-writable (and on Unix, not group-writable if owned by root)
+/// - Executable bit must be set (on Unix)
+#[cold]
+#[inline(never)]
+pub fn validate_authorized_keys_command(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        return Err("authorized-keys-command must be an absolute path".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let lmeta = fs::symlink_metadata(path)
+            .map_err(|e| format!("authorized-keys-command lstat: {e}"))?;
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            return Err(
+                "authorized-keys-command must be a regular file (symlinks rejected)".to_owned(),
+            );
+        }
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| format!("authorized-keys-command open (O_NOFOLLOW): {e}"))?;
+        let fmeta = f
+            .metadata()
+            .map_err(|e| format!("authorized-keys-command fstat: {e}"))?;
+        if !fmeta.is_file() || lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return Err("authorized-keys-command failed regular-file identity check".to_owned());
+        }
+        let mode = fmeta.permissions().mode();
+        if (mode & 0o002) != 0 {
+            return Err("authorized-keys-command must not be world-writable".to_owned());
+        }
+        if fmeta.uid() == 0 && (mode & 0o020) != 0 {
+            return Err(
+                "root-owned authorized-keys-command must not be group-writable".to_owned(),
+            );
+        }
+        if (mode & 0o111) == 0 {
+            return Err("authorized-keys-command must have executable bit set".to_owned());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let lmeta = fs::symlink_metadata(path)
+            .map_err(|e| format!("authorized-keys-command stat: {e}"))?;
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            return Err(
+                "authorized-keys-command must be a regular file (symlinks rejected)".to_owned(),
+            );
+        }
+        let f = File::open(path).map_err(|e| format!("authorized-keys-command open: {e}"))?;
+        let fmeta = f
+            .metadata()
+            .map_err(|e| format!("authorized-keys-command fstat: {e}"))?;
+        if !fmeta.is_file() {
+            return Err("authorized-keys-command must be a regular file".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// Execute `--authorized-keys-command <path> <client_pubkey_hex>` directly (NO shell),
+/// with strict pre-execution security validation, clean minimal env (`MOTE_AUTH_FINGERPRINT`),
+/// hard 5-second timeout, and bounded stdout (`<= 256 KiB`). Fails closed on non-zero exit.
+#[cold]
+#[inline(never)]
+pub fn execute_authorized_keys_command(
+    cfg: &AuthCmdConfig,
+    client_pub: &[u8; 32],
+    allow_root_users: bool,
+) -> Result<Vec<u8>, String> {
+    validate_authorized_keys_command(&cfg.command)?;
+    let pub_hex = crate::varint::hex_encode(client_pub);
+    let fp = format_openssh_fingerprint_sha256(client_pub);
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let user_creds = match cfg.user {
+            Some(ref u) => Some(
+                crate::pty_sys::resolve_target_user_creds(u, allow_root_users)
+                    .map_err(|e| format!("authorized-keys-command-user: {e}"))?,
+            ),
+            None => None,
+        };
+
+        let cmd_c = CString::new(cfg.command.as_os_str().as_bytes())
+            .map_err(|_| "invalid NUL in authorized-keys-command path".to_owned())?;
+        let arg1_c = CString::new(pub_hex.as_str())
+            .map_err(|_| "invalid pubkey hex".to_owned())?;
+        let mut envs: Vec<CString> = Vec::with_capacity(6);
+        envs.push(
+            CString::new("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+                .unwrap(),
+        );
+        envs.push(
+            CString::new(format!("MOTE_AUTH_FINGERPRINT={fp}"))
+                .map_err(|_| "invalid fingerprint env".to_owned())?,
+        );
+        if let Some(ref creds) = user_creds {
+            let mut home_kv = b"HOME=".to_vec();
+            home_kv.extend_from_slice(creds.home.as_bytes());
+            if let Ok(c) = CString::new(home_kv) {
+                envs.push(c);
+            }
+            let mut user_kv = b"USER=".to_vec();
+            user_kv.extend_from_slice(creds.name.as_bytes());
+            if let Ok(c) = CString::new(user_kv) {
+                envs.push(c);
+            }
+            let mut log_kv = b"LOGNAME=".to_vec();
+            log_kv.extend_from_slice(creds.name.as_bytes());
+            if let Ok(c) = CString::new(log_kv) {
+                envs.push(c);
+            }
+        }
+        let argv_ptrs: [*const libc::c_char; 3] =
+            [cmd_c.as_ptr(), arg1_c.as_ptr(), core::ptr::null()];
+        let mut env_ptrs: Vec<*const libc::c_char> = Vec::with_capacity(envs.len() + 1);
+        for e in &envs {
+            env_ptrs.push(e.as_ptr());
+        }
+        env_ptrs.push(core::ptr::null());
+
+        let set_cloexec = |fd: libc::c_int| unsafe {
+            let fl = libc::fcntl(fd, libc::F_GETFD);
+            if fl >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+            }
+        };
+        let make_pipe = || -> Result<[libc::c_int; 2], String> {
+            let mut p = [-1 as libc::c_int; 2];
+            if unsafe { libc::pipe(p.as_mut_ptr()) } != 0 {
+                return Err(format!("pipe: {}", io::Error::last_os_error()));
+            }
+            set_cloexec(p[0]);
+            set_cloexec(p[1]);
+            Ok(p)
+        };
+        let out_p = make_pipe()?;
+        let exec_p = match make_pipe() {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe {
+                    libc::close(out_p[0]);
+                    libc::close(out_p[1]);
+                }
+                return Err(e);
+            }
+        };
+
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::close(out_p[0]);
+                libc::close(out_p[1]);
+                libc::close(exec_p[0]);
+                libc::close(exec_p[1]);
+            }
+            return Err(format!("authorized-keys-command fork: {err}"));
+        }
+
+        if pid == 0 {
+            unsafe {
+                let _ = libc::setpgid(0, 0);
+                libc::close(out_p[0]);
+                libc::close(exec_p[0]);
+
+                let ensure_above_stdio = |fd: libc::c_int| -> libc::c_int {
+                    if fd < 3 {
+                        let nfd = libc::fcntl(fd, libc::F_DUPFD, 3);
+                        if nfd >= 0 {
+                            libc::close(fd);
+                            return nfd;
+                        }
+                    }
+                    fd
+                };
+                let ow = ensure_above_stdio(out_p[1]);
+                let xw = ensure_above_stdio(exec_p[1]);
+                set_cloexec(xw);
+
+                let dn_r = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                if dn_r > 0 {
+                    let _ = libc::dup2(dn_r, 0);
+                    libc::close(dn_r);
+                }
+                let _ = libc::dup2(ow, 1);
+                libc::close(ow);
+                let dn_w = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
+                if dn_w >= 0 && dn_w != 2 {
+                    let _ = libc::dup2(dn_w, 2);
+                    libc::close(dn_w);
+                }
+
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                if let Some(ref creds) = user_creds {
+                    if let Err(errno) = crate::pty_sys::apply_target_user_in_child(creds) {
+                        let code = errno.to_ne_bytes();
+                        let _ = libc::write(xw, code.as_ptr().cast(), code.len());
+                        libc::close(xw);
+                        libc::_exit(126);
+                    }
+                }
+                libc::execve(cmd_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                let code = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::ENOENT)
+                    .to_ne_bytes();
+                let _ = libc::write(xw, code.as_ptr().cast(), code.len());
+                libc::close(xw);
+                libc::_exit(127);
+            }
+        }
+
+        unsafe {
+            libc::close(out_p[1]);
+            libc::close(exec_p[1]);
+        }
+
+        let reap_blocking = |cpid: libc::pid_t| -> i32 {
+            let mut st: libc::c_int = 0;
+            loop {
+                let r = unsafe { libc::waitpid(cpid, &mut st, 0) };
+                if r == cpid {
+                    return st;
+                }
+                if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return 1;
+            }
+        };
+        let kill_and_reap = |cpid: libc::pid_t| {
+            unsafe {
+                let _ = libc::kill(-cpid, libc::SIGKILL);
+                let _ = libc::kill(cpid, libc::SIGKILL);
+            }
+            let _ = reap_blocking(cpid);
+        };
+
+        // Check for immediate child execve/setuid failure
+        let mut errno_b = [0u8; 4];
+        let mut got_errno = 0usize;
+        while got_errno < 4 {
+            let n = unsafe {
+                libc::read(
+                    exec_p[0],
+                    errno_b[got_errno..].as_mut_ptr().cast(),
+                    4 - got_errno,
+                )
+            };
+            if n > 0 {
+                got_errno += n as usize;
+            } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        unsafe { libc::close(exec_p[0]) };
+
+        if got_errno == 4 {
+            unsafe { libc::close(out_p[0]) };
+            let _ = reap_blocking(pid);
+            let child_err = io::Error::from_raw_os_error(i32::from_ne_bytes(errno_b));
+            return Err(format!("authorized-keys-command exec failed: {child_err}"));
+        }
+
+        unsafe {
+            let fl = libc::fcntl(out_p[0], libc::F_GETFL);
+            if fl >= 0 {
+                let _ = libc::fcntl(out_p[0], libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
+        }
+
+        let deadline = Instant::now() + AUTH_CMD_TIMEOUT;
+        let mut out_buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 8192];
+        let mut fail_msg: Option<&'static str> = None;
+
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                fail_msg = Some("authorized-keys-command timed out");
+                break;
+            }
+            let rem_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 50) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: out_p[0],
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+            if rc < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                fail_msg = Some("authorized-keys-command poll failed");
+                break;
+            }
+            if rc == 0 {
+                continue;
+            }
+            let mut eof = false;
+            loop {
+                let n = unsafe { libc::read(out_p[0], chunk.as_mut_ptr().cast(), chunk.len()) };
+                if n > 0 {
+                    let n = n as usize;
+                    if out_buf.len().saturating_add(n) > MAX_AUTH_CMD_STDOUT {
+                        fail_msg = Some("authorized-keys-command stdout exceeded 256 KiB limit");
+                        break;
+                    }
+                    out_buf.extend_from_slice(&chunk[..n]);
+                } else if n == 0 {
+                    eof = true;
+                    break;
+                } else {
+                    match io::Error::last_os_error().kind() {
+                        io::ErrorKind::WouldBlock => break,
+                        io::ErrorKind::Interrupted => continue,
+                        _ => {
+                            fail_msg = Some("authorized-keys-command read failed");
+                            break;
+                        }
+                    }
+                }
+            }
+            if fail_msg.is_some() || eof {
+                break;
+            }
+        }
+        unsafe { libc::close(out_p[0]) };
+
+        if let Some(msg) = fail_msg {
+            kill_and_reap(pid);
+            return Err(msg.to_owned());
+        }
+
+        // Wait for child exit bounded by the same 5-second deadline
+        let mut status: libc::c_int = 0;
+        let exited = loop {
+            let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if r == pid {
+                break true;
+            }
+            if r < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break false;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        if !exited {
+            kill_and_reap(pid);
+            return Err("authorized-keys-command timed out waiting for exit".to_owned());
+        }
+        if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
+            return Err("authorized-keys-command exited non-zero".to_owned());
+        }
+        Ok(out_buf)
+    }
+
+    #[cfg(not(unix))]
+    {
+        use std::process::{Command, Stdio};
+        if let Some(ref u) = cfg.user {
+            crate::pty_sys::validate_target_user_access(u, allow_root_users)
+                .map_err(|e| format!("authorized-keys-command-user: {e}"))?;
+        }
+        let mut cmd = Command::new(&cfg.command);
+        cmd.arg(&pub_hex)
+            .env_clear()
+            .env("MOTE_AUTH_FINGERPRINT", &fp)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for var in ["SystemRoot", "PATHEXT", "PATH"] {
+            if let Ok(v) = std::env::var(var) {
+                cmd.env(var, v);
+            }
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("authorized-keys-command spawn: {e}"))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "authorized-keys-command missing stdout".to_owned())?;
+        let reader_h = std::thread::spawn(move || -> Result<Vec<u8>, &'static str> {
+            let mut out = Vec::with_capacity(4096);
+            let mut buf = [0u8; 8192];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => return Ok(out),
+                    Ok(n) => {
+                        if out.len().saturating_add(n) > MAX_AUTH_CMD_STDOUT {
+                            return Err("authorized-keys-command stdout exceeded 256 KiB limit");
+                        }
+                        out.extend_from_slice(&buf[..n]);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return Err("authorized-keys-command read failed"),
+                }
+            }
+        });
+        let deadline = Instant::now() + AUTH_CMD_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = reader_h.join();
+                        return Err("authorized-keys-command timed out".to_owned());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader_h.join();
+                    return Err(format!("authorized-keys-command wait: {e}"));
+                }
+            }
+        };
+        let out = reader_h
+            .join()
+            .map_err(|_| "authorized-keys-command reader panicked".to_owned())?
+            .map_err(str::to_owned)?;
+        if !status.success() {
+            return Err("authorized-keys-command exited non-zero".to_owned());
+        }
+        Ok(out)
+    }
+}
+
+/// Live authorization store shared by UDP & TCP daemon loops for atomic `SIGHUP` hot-reload.
+#[derive(Clone, Default)]
 pub struct AuthStore {
     pub authorized_clients: Vec<[u8; 32]>,
     pub authorized_sk_clients: Vec<SkAuthorizedKey>,
     pub key_users: Vec<KeyUserBinding>,
+    pub key_policies: Vec<KeyPolicyBinding>,
     pub trusted_cas: Vec<[u8; 32]>,
     pub auth_path: Option<PathBuf>,
     pub ca_path: Option<PathBuf>,
+    pub auth_cmd: Option<AuthCmdConfig>,
+    pub auth_cmd_broker: Option<ExecBrokerClient>,
+    pub auth_cmd_cache: SharedAuthCmdCache,
+    pub strict_worker_sandbox: bool,
     pub allow_root_users: bool,
     pub reloaded_epoch: u64,
 }
 
 pub type SharedAuthStore = Arc<RwLock<AuthStore>>;
+
+/// Look up dynamic `--authorized-keys-command` output for `client_pub` using a 30s TTL cache
+/// automatically invalidated on `SIGHUP`. Routes through Monitor `MAK1` IPC under `--privsep`.
+#[cold]
+#[inline(never)]
+pub fn resolve_dynamic_auth_for_key(
+    store: &SharedAuthStore,
+    client_pub: &[u8; 32],
+) -> Result<ParsedAuthorizedKeys, String> {
+    let (auth_cmd, broker, cache, strict_worker, allow_root) = {
+        let g = store.read().map_err(|_| "auth store poisoned".to_owned())?;
+        (
+            g.auth_cmd.clone(),
+            g.auth_cmd_broker.clone(),
+            g.auth_cmd_cache.clone(),
+            g.strict_worker_sandbox,
+            g.allow_root_users,
+        )
+    };
+    let Some(cfg) = auth_cmd else {
+        return Err("no authorized-keys-command configured".to_owned());
+    };
+    let epoch_before = current_reload_epoch();
+    if let Ok(map) = cache.lock() {
+        if let Some(entry) = map.get(client_pub) {
+            if entry.reload_epoch == epoch_before
+                && entry.fetched_at.elapsed() < AUTH_CMD_CACHE_TTL
+            {
+                return Ok(entry.parsed.clone());
+            }
+        }
+    }
+
+    let stdout_bytes = if strict_worker {
+        let b = broker.as_ref().ok_or_else(|| {
+            "authorized-keys-command requires Monitor broker in --privsep worker".to_owned()
+        })?;
+        b.run_authorized_keys_command(client_pub)?
+    } else if let Some(ref b) = broker {
+        b.run_authorized_keys_command(client_pub)?
+    } else {
+        execute_authorized_keys_command(&cfg, client_pub, allow_root)?
+    };
+
+    let stdout_text = String::from_utf8(stdout_bytes)
+        .map_err(|_| "authorized-keys-command output is not valid UTF-8".to_owned())?;
+    let parsed = parse_authorized_keys_with_users(&stdout_text, allow_root)
+        .map_err(|e| format!("authorized-keys-command parse error: {e}"))?;
+
+    if current_reload_epoch() == epoch_before {
+        if let Ok(mut map) = cache.lock() {
+            if map.len() >= MAX_AUTH_CMD_CACHE_ENTRIES {
+                map.retain(|_, v| {
+                    v.reload_epoch == epoch_before && v.fetched_at.elapsed() < AUTH_CMD_CACHE_TTL
+                });
+            }
+            if map.len() >= MAX_AUTH_CMD_CACHE_ENTRIES {
+                if let Some(oldest_k) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.fetched_at)
+                    .map(|(k, _)| *k)
+                {
+                    map.remove(&oldest_k);
+                }
+            }
+            map.insert(
+                *client_pub,
+                CachedAuthCmdEntry {
+                    parsed: parsed.clone(),
+                    fetched_at: Instant::now(),
+                    reload_epoch: epoch_before,
+                },
+            );
+        }
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn find_key_policy<'a>(
+    policies: &'a [KeyPolicyBinding],
+    id: &SessionAuthIdentity,
+) -> Option<&'a KeyPolicy> {
+    match id {
+        SessionAuthIdentity::Ed25519(pk) => policies
+            .iter()
+            .find(|b| ct_eq_32(&b.pub_key, pk) && b.sk_application.is_none())
+            .map(|b| &b.policy),
+        SessionAuthIdentity::SkEd25519 {
+            pub_key,
+            application,
+            ..
+        } => policies
+            .iter()
+            .find(|b| {
+                ct_eq_32(&b.pub_key, pub_key)
+                    && b.sk_application.as_deref() == Some(application.as_str())
+            })
+            .map(|b| &b.policy),
+        SessionAuthIdentity::CaCert { .. } => None,
+    }
+}
+
+pub(crate) fn policy_allows_active_session(
+    policy: Option<&KeyPolicy>,
+    required_cap: u32,
+    fwd_target: Option<(&str, u16)>,
+) -> bool {
+    if let Some(p) = policy {
+        if (required_cap & p.cap_deny_mask()) != 0 {
+            return false;
+        }
+        if let Some((host, port)) = fwd_target {
+            if !p.allows_forward_target(host, port) {
+                return false;
+            }
+        }
+    }
+    true
+}
 
 /// Authorization identity recorded at handshake time so established sessions can be
 /// revoked immediately when `SIGHUP` reloads `authorized_keys` or `trusted_ca`.
@@ -420,10 +1017,21 @@ pub fn is_session_still_authorized(
     id: &SessionAuthIdentity,
     last_epoch: &mut u64,
 ) -> bool {
+    is_session_still_authorized_with_policy(store, id, 0, None, last_epoch)
+}
+
+#[inline]
+pub(crate) fn is_session_still_authorized_with_policy(
+    store: &SharedAuthStore,
+    id: &SessionAuthIdentity,
+    required_cap: u32,
+    fwd_target: Option<(&str, u16)>,
+    last_epoch: &mut u64,
+) -> bool {
     if current_reload_epoch() == *last_epoch {
         return true;
     }
-    is_session_still_authorized_slow(store, id, last_epoch)
+    is_session_still_authorized_slow(store, id, required_cap, fwd_target, last_epoch)
 }
 
 #[cold]
@@ -431,13 +1039,54 @@ pub fn is_session_still_authorized(
 fn is_session_still_authorized_slow(
     store: &SharedAuthStore,
     id: &SessionAuthIdentity,
+    required_cap: u32,
+    fwd_target: Option<(&str, u16)>,
     last_epoch: &mut u64,
 ) -> bool {
-    let Ok(g) = store.read() else {
-        return false;
+    let (static_ok, policy_ok, has_auth_cmd, store_epoch) = {
+        let Ok(g) = store.read() else {
+            return false;
+        };
+        let s_ok = auth_store_allows_identity(&g, id);
+        let p_ok = if s_ok {
+            policy_allows_active_session(
+                find_key_policy(&g.key_policies, id),
+                required_cap,
+                fwd_target,
+            )
+        } else {
+            false
+        };
+        (s_ok, p_ok, g.auth_cmd.is_some(), g.reloaded_epoch)
     };
-    let ok = auth_store_allows_identity(&g, id);
-    *last_epoch = g.reloaded_epoch;
+    if static_ok {
+        *last_epoch = store_epoch;
+        return policy_ok;
+    }
+    if !has_auth_cmd {
+        *last_epoch = store_epoch;
+        return false;
+    }
+    let client_pub = match id {
+        SessionAuthIdentity::Ed25519(pk) => *pk,
+        SessionAuthIdentity::SkEd25519 { pub_key, .. } => *pub_key,
+        SessionAuthIdentity::CaCert { .. } => {
+            *last_epoch = store_epoch;
+            return false;
+        }
+    };
+    let ok = match resolve_dynamic_auth_for_key(store, &client_pub) {
+        Ok(parsed) => {
+            auth_slices_allow_identity(&parsed.ed_keys, &parsed.sk_keys, &[], id)
+                && policy_allows_active_session(
+                    find_key_policy(&parsed.key_policies, id),
+                    required_cap,
+                    fwd_target,
+                )
+        }
+        Err(_) => false,
+    };
+    *last_epoch = store_epoch;
     ok
 }
 
@@ -452,6 +1101,8 @@ pub(crate) struct SessionRevocationGuard<'a> {
     pub cid: u64,
     pub actor: &'a str,
     pub detail: String,
+    required_cap: u32,
+    fwd_target: Option<(String, u16)>,
     revoked_logged: bool,
 }
 
@@ -476,6 +1127,8 @@ impl<'a> SessionRevocationGuard<'a> {
             cid,
             actor,
             detail,
+            required_cap: 0,
+            fwd_target: None,
             revoked_logged: false,
         }
     }
@@ -484,13 +1137,27 @@ impl<'a> SessionRevocationGuard<'a> {
         self.detail = detail;
     }
 
+    pub fn set_required_cap(&mut self, cap: u32) {
+        self.required_cap = cap;
+    }
+
+    pub fn set_fwd_target(&mut self, host: String, port: u16) {
+        self.fwd_target = Some((host, port));
+    }
+
     #[inline]
     pub fn is_revoked(&mut self) -> bool {
         if self.revoked_logged {
             return true;
         }
-        if is_session_still_authorized(self.auth_store, self.identity, &mut self.last_checked_epoch)
-        {
+        let fwd_ref = self.fwd_target.as_ref().map(|(h, p)| (h.as_str(), *p));
+        if is_session_still_authorized_with_policy(
+            self.auth_store,
+            self.identity,
+            self.required_cap,
+            fwd_ref,
+            &mut self.last_checked_epoch,
+        ) {
             return false;
         }
         self.record_revoked();
@@ -546,28 +1213,48 @@ pub fn request_auth_reload() {
 }
 
 /// Reload `auth_path` and `ca_path` into `SharedAuthStore` atomically (fail-closed: keeps
-/// previous keys intact if the edited file is unreadable, malformed, or empty).
+/// previous keys intact if the edited file is unreadable, malformed, or empty) and flush the
+/// dynamic `--authorized-keys-command` cache.
 #[inline(never)]
 pub fn reload_auth_store_now(store: &SharedAuthStore) -> Result<(usize, usize), String> {
-    let (auth_path, ca_path, allow_root_users, cur_auth, cur_sk, cur_users, cur_cas) = {
+    let (
+        auth_path,
+        ca_path,
+        has_auth_cmd,
+        allow_root_users,
+        cur_auth,
+        cur_sk,
+        cur_users,
+        cur_policies,
+        cur_cas,
+        cache,
+    ) = {
         let g = store.read().map_err(|_| "auth store poisoned".to_owned())?;
         (
             g.auth_path.clone(),
             g.ca_path.clone(),
+            g.auth_cmd.is_some(),
             g.allow_root_users,
             g.authorized_clients.clone(),
             g.authorized_sk_clients.clone(),
             g.key_users.clone(),
+            g.key_policies.clone(),
             g.trusted_cas.clone(),
+            g.auth_cmd_cache.clone(),
         )
     };
-    let (new_auth, new_sk, new_users) = match &auth_path {
+    let (new_auth, new_sk, new_users, new_policies) = match &auth_path {
         Some(p) => {
             let s = p.to_str().ok_or("non-UTF-8 auth path")?;
             let parsed = load_authorized_keys_with_users(s, allow_root_users)?;
-            (parsed.ed_keys, parsed.sk_keys, parsed.key_users)
+            (
+                parsed.ed_keys,
+                parsed.sk_keys,
+                parsed.key_users,
+                parsed.key_policies,
+            )
         }
-        None => (cur_auth, cur_sk, cur_users),
+        None => (cur_auth, cur_sk, cur_users, cur_policies),
     };
     let new_cas = match &ca_path {
         Some(p) => {
@@ -576,7 +1263,7 @@ pub fn reload_auth_store_now(store: &SharedAuthStore) -> Result<(usize, usize), 
         }
         None => cur_cas,
     };
-    if new_auth.is_empty() && new_sk.is_empty() && new_cas.is_empty() {
+    if new_auth.is_empty() && new_sk.is_empty() && new_cas.is_empty() && !has_auth_cmd {
         return Err("refusing to reload empty authorization set".into());
     }
     let counts = (new_auth.len() + new_sk.len(), new_cas.len());
@@ -590,8 +1277,13 @@ pub fn reload_auth_store_now(store: &SharedAuthStore) -> Result<(usize, usize), 
     g.authorized_clients = new_auth;
     g.authorized_sk_clients = new_sk;
     g.key_users = new_users;
+    g.key_policies = new_policies;
     g.trusted_cas = new_cas;
     g.reloaded_epoch = target_epoch;
+    drop(g);
+    if let Ok(mut map) = cache.lock() {
+        map.clear();
+    }
     Ok(counts)
 }
 
@@ -607,6 +1299,9 @@ pub fn poll_sighup_reload(store: &SharedAuthStore) -> Option<Result<(usize, usiz
     if res.is_err() {
         if let Ok(mut g) = store.write() {
             g.reloaded_epoch = target;
+            if let Ok(mut map) = g.auth_cmd_cache.lock() {
+                map.clear();
+            }
         }
     }
     Some(res)
@@ -655,6 +1350,37 @@ pub fn snapshot_auth_with_users(
 }
 
 #[allow(clippy::type_complexity)]
+pub fn snapshot_auth_with_policies_and_epoch(
+    store: &SharedAuthStore,
+) -> (
+    Vec<[u8; 32]>,
+    Vec<SkAuthorizedKey>,
+    Vec<KeyUserBinding>,
+    Vec<KeyPolicyBinding>,
+    Vec<[u8; 32]>,
+    u64,
+) {
+    match store.read() {
+        Ok(g) => (
+            g.authorized_clients.clone(),
+            g.authorized_sk_clients.clone(),
+            g.key_users.clone(),
+            g.key_policies.clone(),
+            g.trusted_cas.clone(),
+            g.reloaded_epoch,
+        ),
+        Err(_) => (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            current_reload_epoch(),
+        ),
+    }
+}
+
+#[allow(clippy::type_complexity)]
 pub fn snapshot_auth_with_users_and_epoch(
     store: &SharedAuthStore,
 ) -> (
@@ -664,22 +1390,8 @@ pub fn snapshot_auth_with_users_and_epoch(
     Vec<[u8; 32]>,
     u64,
 ) {
-    match store.read() {
-        Ok(g) => (
-            g.authorized_clients.clone(),
-            g.authorized_sk_clients.clone(),
-            g.key_users.clone(),
-            g.trusted_cas.clone(),
-            g.reloaded_epoch,
-        ),
-        Err(_) => (
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            current_reload_epoch(),
-        ),
-    }
+    let (a, sk, ku, _, c, ep) = snapshot_auth_with_policies_and_epoch(store);
+    (a, sk, ku, c, ep)
 }
 
 // ============================================================================

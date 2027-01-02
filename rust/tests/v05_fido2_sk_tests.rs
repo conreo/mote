@@ -105,7 +105,7 @@ fn fido2_sk_ed25519_format_parsing_options_and_protocol_u2f_signature() {
 
     // Unsupported option must fail closed
     assert_eq!(
-        parse_openssh_sk_ed25519_pub(&format!("command=\"id\" {line_default}")),
+        parse_openssh_sk_ed25519_pub(&format!("environment=\"FOO=bar\" {line_default}")),
         Err(OpenSshError::UnsupportedAuthorizedKeyOption)
     );
 
