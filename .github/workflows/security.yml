@@ -26,7 +26,7 @@ jobs:
       - name: RustSec vulnerability advisory audit
         uses: rustsec/audit-check@v2
         with:
-          cargo-lock: rust/Cargo.lock
+          path: rust/Cargo.lock
           token: ${{ secrets.GITHUB_TOKEN }}
       - name: Python MCP server unit tests
         run: python3 -m unittest discover -s integrations/mote-mcp -v

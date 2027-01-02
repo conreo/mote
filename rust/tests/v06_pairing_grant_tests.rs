@@ -727,27 +727,35 @@ fn coherence_proxyjump_env_kh_missing_attach_and_active_cert_expiry() {
         let obs_key = tmp.join("obs.key");
         let obs_pub = mote::runtime::generate_identity_file(obs_key.to_str().unwrap()).unwrap();
         let short_cert_path = tmp.join("short.cert");
-        mote::v03_ops::issue_cert_to_file(
-            &ca_id,
-            obs_pub,
-            99,
-            2, // 2-second TTL
-            CAP_READ_ONLY,
-            "",
-            &short_cert_path,
-        )
-        .unwrap();
 
-        // Spawn a live named TCP PTY session ("exp_work") on dest_tcp via Python pty helper
+        // Spawn a live named TCP PTY session ("exp_work") on dest_tcp via Python pty helper.
+        // Wait until the PTY master actually emits initial screen bytes (proving the daemon
+        // registered "exp_work" and pushed its first snapshot) before issuing the 2s cert so
+        // slower CI runners (e.g. macOS) never race session startup against cert expiry.
         let mut pty_holder = Command::new("python3")
             .args([
                 "-c",
-                "import os, pty, subprocess, sys, time; \
-                 m, s = pty.openpty(); \
-                 p = subprocess.Popen(sys.argv[1:], stdin=s, stdout=s, stderr=s, close_fds=True); \
-                 os.close(s); \
-                 time.sleep(5); \
-                 p.terminate(); p.wait()",
+                concat!(
+                    "import os, pty, select, subprocess, sys, time\n",
+                    "m, s = pty.openpty()\n",
+                    "p = subprocess.Popen(sys.argv[1:], stdin=s, stdout=s, stderr=s, close_fds=True)\n",
+                    "os.close(s)\n",
+                    "r, _, _ = select.select([m], [], [], 5.0)\n",
+                    "if r:\n",
+                    "    os.read(m, 4096)\n",
+                    "sys.stdout.write('READY\\n')\n",
+                    "sys.stdout.flush()\n",
+                    "end = time.time() + 6.0\n",
+                    "while time.time() < end:\n",
+                    "    rr, _, _ = select.select([m], [], [], 0.2)\n",
+                    "    if rr:\n",
+                    "        try:\n",
+                    "            os.read(m, 4096)\n",
+                    "        except OSError:\n",
+                    "            break\n",
+                    "p.terminate()\n",
+                    "p.wait()\n",
+                ),
                 bin,
                 "--tcp",
                 "-s",
@@ -758,11 +766,29 @@ fn coherence_proxyjump_env_kh_missing_attach_and_active_cert_expiry() {
             .env("MOTE_KNOWN_HOSTS", &custom_kh)
             .env("NO_COLOR", "1")
             .env_remove("MOTE_GRANT")
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .expect("spawn pty holder");
 
-        // Wait briefly for "exp_work" to register its first snapshot in the daemon hub
-        std::thread::sleep(Duration::from_millis(450));
+        {
+            use std::io::{BufRead, BufReader};
+            let stdout = pty_holder.stdout.take().expect("pty holder stdout");
+            let mut line = String::new();
+            let _ = BufReader::new(stdout).read_line(&mut line);
+        }
+        // Small grace for hub registration if initial output was early banner
+        std::thread::sleep(Duration::from_millis(150));
+
+        mote::v03_ops::issue_cert_to_file(
+            &ca_id,
+            obs_pub,
+            99,
+            2, // 2-second TTL
+            CAP_READ_ONLY,
+            "",
+            &short_cert_path,
+        )
+        .unwrap();
 
         let obs_out = Command::new(bin)
             .args([
