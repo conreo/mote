@@ -751,12 +751,19 @@ mod exec_sys {
     impl StreamingExecProcess {
         #[cold]
         #[inline(never)]
-        pub(crate) fn spawn(
+        pub(crate) fn spawn_with_env(
             command: &str,
             restricted: bool,
             target_user: Option<&str>,
             allow_root: bool,
+            agent_sock: Option<&str>,
         ) -> Result<Self, RtErr> {
+            let agent_sock_c = match agent_sock {
+                Some(s) => Some(
+                    CString::new(s).map_err(|_| RtErr::Msg("invalid NUL in agent socket path"))?,
+                ),
+                None => None,
+            };
             let user_creds = match target_user {
                 Some(u) => Some(
                     crate::pty_sys::resolve_target_user_creds(u, allow_root)
@@ -846,6 +853,9 @@ mod exec_sys {
                             libc::close(xw);
                             libc::_exit(126);
                         }
+                    }
+                    if let Some(ref sock_c) = agent_sock_c {
+                        let _ = libc::setenv(c"SSH_AUTH_SOCK".as_ptr(), sock_c.as_ptr(), 1);
                     }
                     libc::execvp(ptrs[0], ptrs.as_ptr());
                     let code = io::Error::last_os_error()
@@ -1187,11 +1197,12 @@ mod exec_sys {
     impl StreamingExecProcess {
         #[cold]
         #[inline(never)]
-        pub(crate) fn spawn(
+        pub(crate) fn spawn_with_env(
             command: &str,
             restricted: bool,
             target_user: Option<&str>,
             allow_root: bool,
+            agent_sock: Option<&str>,
         ) -> Result<Self, RtErr> {
             if let Some(u) = target_user {
                 crate::pty_sys::validate_target_user_access(u, allow_root)
@@ -1209,6 +1220,9 @@ mod exec_sys {
                 c.arg("/C").arg(command);
                 c
             };
+            if let Some(sock) = agent_sock {
+                cmd.env("SSH_AUTH_SOCK", sock);
+            }
             let mut child = cmd
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -2213,77 +2227,94 @@ pub(crate) fn graceful_drain_after_exit(conn: &mut TcpStream) {
     }
 }
 
-enum ExecBackend {
+pub(crate) enum ExecBackend {
     Local(StreamingExecProcess),
     Broker(crate::privsep::BrokerExecStream),
 }
 
 impl ExecBackend {
-    fn spawn(
+    pub(crate) fn spawn(
         command: &str,
         restricted: bool,
         broker: Option<&crate::privsep::ExecBrokerClient>,
         target_user: Option<&str>,
         allow_root: bool,
     ) -> Result<Self, RtErr> {
+        Self::spawn_with_env(command, restricted, broker, target_user, allow_root, None)
+    }
+
+    pub(crate) fn spawn_with_env(
+        command: &str,
+        restricted: bool,
+        broker: Option<&crate::privsep::ExecBrokerClient>,
+        target_user: Option<&str>,
+        allow_root: bool,
+        agent_sock: Option<&str>,
+    ) -> Result<Self, RtErr> {
         match broker {
             Some(b) => b
-                .spawn_exec_stream_inner(command, restricted, target_user)
+                .spawn_exec_stream_with_env_inner(command, restricted, target_user, agent_sock)
                 .map(Self::Broker),
-            None => StreamingExecProcess::spawn(command, restricted, target_user, allow_root)
-                .map(Self::Local),
+            None => StreamingExecProcess::spawn_with_env(
+                command,
+                restricted,
+                target_user,
+                allow_root,
+                agent_sock,
+            )
+            .map(Self::Local),
         }
     }
 
-    fn pump(&mut self) {
+    pub(crate) fn pump(&mut self) {
         if let Self::Broker(b) = self {
             b.pump_io();
         }
     }
 
-    fn write_stdin_nonblocking(&mut self, data: &[u8]) -> io::Result<usize> {
+    pub(crate) fn write_stdin_nonblocking(&mut self, data: &[u8]) -> io::Result<usize> {
         match self {
             Self::Local(p) => p.write_stdin_nonblocking(data),
             Self::Broker(b) => b.write_stdin_nonblocking(data),
         }
     }
 
-    fn close_stdin(&mut self) {
+    pub(crate) fn close_stdin(&mut self) {
         match self {
             Self::Local(p) => p.close_stdin(),
             Self::Broker(b) => b.send_stdin_eof(),
         }
     }
 
-    fn read_stdout_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    pub(crate) fn read_stdout_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Local(p) => p.read_stdout_nonblocking(buf),
             Self::Broker(b) => b.read_stdout_nonblocking(buf),
         }
     }
 
-    fn read_stderr_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    pub(crate) fn read_stderr_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Local(p) => p.read_stderr_nonblocking(buf),
             Self::Broker(b) => b.read_stderr_nonblocking(buf),
         }
     }
 
-    fn try_wait(&mut self) -> Option<u32> {
+    pub(crate) fn try_wait(&mut self) -> Option<u32> {
         match self {
             Self::Local(p) => p.try_wait(),
             Self::Broker(b) => b.try_wait(),
         }
     }
 
-    fn is_aborted(&self) -> bool {
+    pub(crate) fn is_aborted(&self) -> bool {
         match self {
             Self::Local(_) => false,
             Self::Broker(b) => b.is_aborted(),
         }
     }
 
-    fn has_buffered_output(&self) -> bool {
+    pub(crate) fn has_buffered_output(&self) -> bool {
         match self {
             Self::Local(_) => false,
             Self::Broker(b) => b.has_buffered_output(),

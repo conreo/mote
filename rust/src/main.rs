@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::{Duration, Instant};
 
+use mote::agent_fwd::run_exec_with_agent_forward;
 use mote::cli_ui::{
     animate_os_csprng_keygen, format_bytes_human, print_error_with_hints, print_keygen_card,
     print_main_help, print_subcommand_help, render_key_identicon, Theme,
@@ -33,13 +34,21 @@ use mote::mote2_runtime::{
     set_client_batch_mode, set_client_connect_timeout, set_client_quiet_mode,
     set_client_stdin_null, sort_u64_small, LogicalKnownHostsGuard,
 };
+#[cfg(unix)]
+use mote::mux::ensure_control_master_running;
+use mote::mux::{
+    expand_control_path, mux_check, mux_exec_streaming, mux_exit, mux_run_local_port_forward,
+    parse_control_command, parse_control_master, parse_control_persist,
+    run_control_master_foreground, run_detached_master_from_stdin, ControlCommand,
+    ControlMasterConfig, ControlMasterMode, ControlPersist,
+};
 use mote::openssh_compat::{
     append_known_hosts_ed25519_atomic_checked, format_openssh_ed25519_pub,
     format_openssh_fingerprint_sha256, format_openssh_sk_ed25519_pub,
-    format_openssh_sk_fingerprint_sha256, lookup_known_host_ed25519,
+    format_openssh_sk_fingerprint_sha256, lookup_known_host_ed25519, lookup_ssh_config,
     parse_openssh_sk_ed25519_key_handle_pub, parse_target_spec, read_known_hosts_strict,
-    resolve_ssh_config, ssh_agent_list_identities, verify_known_hosts_unique, AgentIdentity,
-    OpenSshError,
+    ssh_agent_list_identities, verify_known_hosts_unique, AgentIdentity, OpenSshError,
+    SshHostConfig,
 };
 use mote::privsep::{
     read_privsep_bootstrap_from_stdin, spawn_privsep_broker_with_options, spawn_privsep_worker,
@@ -57,8 +66,6 @@ use mote::v03_ops::{
 };
 use mote::varint::{hex_encode, CodecError};
 use mote::vt::VirtualTerminal;
-
-const MAX_CONFIG_FILE_BYTES: usize = 1_048_576;
 
 enum CliErr {
     Msg(&'static str),
@@ -276,12 +283,19 @@ struct CommonSshOpts {
     cert: Option<String>,
     jump: Option<String>,
     jump_pub: Option<String>,
-    strict_host_key: StrictHostKeyMode,
+    strict_host_key: Option<StrictHostKeyMode>,
     explicit_tofu: bool,
-    batch_mode: bool,
+    batch_mode: Option<bool>,
     connect_timeout_secs: Option<u64>,
     stdin_null: bool,
     quiet: bool,
+    forward_agent: Option<bool>,
+    explicit_forward_agent: bool,
+    agent_max_signs: Option<u32>,
+    control_master: Option<ControlMasterMode>,
+    control_path: Option<String>,
+    control_persist: Option<ControlPersist>,
+    control_cmd: Option<ControlCommand>,
 }
 
 #[cold]
@@ -296,6 +310,22 @@ fn parse_connect_timeout(s: &str) -> Result<u64, CliErr> {
         ));
     }
     Ok(secs)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_strict_host_key_val(raw_val: &str) -> Result<StrictHostKeyMode, CliErr> {
+    match raw_val.trim().to_ascii_lowercase().as_str() {
+        "yes" => Ok(StrictHostKeyMode::Yes),
+        "accept-new" => Ok(StrictHostKeyMode::AcceptNew),
+        "ask" => Ok(StrictHostKeyMode::Ask),
+        "no" | "off" | "false" => Err(CliErr::Msg(
+            "StrictHostKeyChecking=no is not supported: Mote never disables host-key verification (use yes, accept-new, or ask, or pass --server-pub <64-hex>)",
+        )),
+        _ => Err(CliErr::Owned(format!(
+            "invalid StrictHostKeyChecking value '{raw_val}' (expected yes|accept-new|ask; 'no' is never allowed)"
+        ))),
+    }
 }
 
 #[cold]
@@ -333,8 +363,7 @@ impl CommonSshOpts {
     #[cold]
     #[inline(never)]
     fn apply_ssh_option(&mut self, spec: &str) -> Result<(), CliErr> {
-        const SUPPORTED: &str =
-            "BatchMode, ConnectTimeout, StrictHostKeyChecking, IdentityFile, Port";
+        const SUPPORTED: &str = "BatchMode, ConnectTimeout, StrictHostKeyChecking, IdentityFile, Port, ForwardAgent, ControlMaster, ControlPath, ControlPersist";
         let (raw_key, raw_val) = if let Some((k, v)) = spec.split_once('=') {
             (k.trim(), v.trim())
         } else if let Some(idx) = spec.find(|c: char| c.is_ascii_whitespace()) {
@@ -351,8 +380,8 @@ impl CommonSshOpts {
         }
         match raw_key.to_ascii_lowercase().as_str() {
             "batchmode" => match raw_val.to_ascii_lowercase().as_str() {
-                "yes" | "true" => self.batch_mode = true,
-                "no" | "false" => self.batch_mode = false,
+                "yes" | "true" => self.batch_mode = Some(true),
+                "no" | "false" => self.batch_mode = Some(false),
                 _ => {
                     return Err(CliErr::Owned(format!(
                         "invalid BatchMode value '{raw_val}' (expected yes|no|true|false)"
@@ -362,34 +391,42 @@ impl CommonSshOpts {
             "connecttimeout" => {
                 self.connect_timeout_secs = Some(parse_connect_timeout(raw_val)?);
             }
-            "stricthostkeychecking" => match raw_val.to_ascii_lowercase().as_str() {
-                "yes" => {
-                    self.strict_host_key = StrictHostKeyMode::Yes;
+            "stricthostkeychecking" => {
+                let mode = parse_strict_host_key_val(raw_val)?;
+                if mode != StrictHostKeyMode::Ask {
                     self.explicit_tofu = false;
                 }
-                "accept-new" => {
-                    self.strict_host_key = StrictHostKeyMode::AcceptNew;
-                    self.explicit_tofu = false;
-                }
-                "ask" => {
-                    self.strict_host_key = StrictHostKeyMode::Ask;
-                }
-                "no" | "off" | "false" => {
-                    return Err(CliErr::Msg(
-                        "StrictHostKeyChecking=no is not supported: Mote never disables host-key verification (use yes, accept-new, or ask, or pass --server-pub <64-hex>)",
-                    ));
-                }
-                _ => {
-                    return Err(CliErr::Owned(format!(
-                        "invalid StrictHostKeyChecking value '{raw_val}' (expected yes|accept-new|ask; 'no' is never allowed)"
-                    )));
-                }
-            },
+                self.strict_host_key = Some(mode);
+            }
             "identityfile" => {
                 self.key = Some(raw_val.to_owned());
             }
             "port" => {
                 self.port = Some(parse_nonzero_port(raw_val)?);
+            }
+            "forwardagent" => match raw_val.to_ascii_lowercase().as_str() {
+                "yes" | "true" => {
+                    self.forward_agent = Some(true);
+                    self.explicit_forward_agent = true;
+                }
+                "no" | "false" => {
+                    self.forward_agent = Some(false);
+                    self.explicit_forward_agent = false;
+                }
+                _ => {
+                    return Err(CliErr::Owned(format!(
+                        "invalid ForwardAgent value '{raw_val}' (expected yes|no)"
+                    )));
+                }
+            },
+            "controlmaster" => {
+                self.control_master = Some(parse_control_master(raw_val)?);
+            }
+            "controlpath" => {
+                self.control_path = Some(raw_val.to_owned());
+            }
+            "controlpersist" => {
+                self.control_persist = Some(parse_control_persist(raw_val)?);
             }
             _ => {
                 return Err(CliErr::Owned(format!(
@@ -403,12 +440,13 @@ impl CommonSshOpts {
     #[cold]
     #[inline(never)]
     fn validate_and_activate(&self) -> Result<(), CliErr> {
-        if self.batch_mode && self.explicit_tofu {
+        let batch = self.batch_mode.unwrap_or(false);
+        if batch && self.explicit_tofu {
             return Err(CliErr::Msg(
                 "--batch / BatchMode=yes cannot be combined with interactive --tofu (pin host keys in known_hosts, pass --server-pub, or use -o StrictHostKeyChecking=accept-new)",
             ));
         }
-        set_client_batch_mode(self.batch_mode);
+        set_client_batch_mode(batch);
         set_client_quiet_mode(self.quiet);
         set_client_stdin_null(self.stdin_null);
         set_client_connect_timeout(self.connect_timeout_secs.map(Duration::from_secs));
@@ -425,12 +463,12 @@ impl CommonSshOpts {
         match a {
             "--tofu" => {
                 self.explicit_tofu = true;
-                self.strict_host_key = StrictHostKeyMode::Ask;
+                self.strict_host_key = Some(StrictHostKeyMode::Ask);
                 *i += 1;
                 return Ok(true);
             }
             "--batch" => {
-                self.batch_mode = true;
+                self.batch_mode = Some(true);
                 *i += 1;
                 return Ok(true);
             }
@@ -442,6 +480,33 @@ impl CommonSshOpts {
             "-q" | "--quiet" => {
                 self.quiet = true;
                 *i += 1;
+                return Ok(true);
+            }
+            "-A" | "--forward-agent" => {
+                self.forward_agent = Some(true);
+                self.explicit_forward_agent = true;
+                *i += 1;
+                return Ok(true);
+            }
+            "--agent-max-signs" => {
+                let raw = next_opt(args, i)?;
+                let n = raw
+                    .parse::<u32>()
+                    .map_err(|_| CliErr::Msg("invalid --agent-max-signs (expected integer)"))?;
+                self.agent_max_signs = Some(n);
+                return Ok(true);
+            }
+            "-M" => {
+                self.control_master = Some(ControlMasterMode::Yes);
+                *i += 1;
+                return Ok(true);
+            }
+            "-S" => {
+                self.control_path = Some(next_opt(args, i)?.to_owned());
+                return Ok(true);
+            }
+            "-O" => {
+                self.control_cmd = Some(parse_control_command(next_opt(args, i)?)?);
                 return Ok(true);
             }
             "--connect-timeout" => {
@@ -465,6 +530,14 @@ impl CommonSshOpts {
                     *i += 1;
                     return Ok(true);
                 }
+                if let Some(val) = a.strip_prefix("--agent-max-signs=") {
+                    let n = val
+                        .parse::<u32>()
+                        .map_err(|_| CliErr::Msg("invalid --agent-max-signs (expected integer)"))?;
+                    self.agent_max_signs = Some(n);
+                    *i += 1;
+                    return Ok(true);
+                }
                 if let Some(opt_spec) = a.strip_prefix("-o") {
                     if !opt_spec.is_empty() {
                         self.apply_ssh_option(opt_spec)?;
@@ -479,36 +552,47 @@ impl CommonSshOpts {
     }
 }
 
-struct ResolvedCliTarget {
+struct SshConfigPreview {
+    cfg: Option<SshHostConfig>,
     host: String,
     port: u16,
-    key_or_agent: String,
-    server_pub: [u8; 32],
-    cert_bytes: Vec<u8>,
+    batch_mode: bool,
+    connect_timeout_secs: Option<u64>,
+    strict_host_key: StrictHostKeyMode,
+    forward_agent: bool,
+    control_master: ControlMasterMode,
+    control_persist: ControlPersist,
+    control_path: Option<String>,
+    jump: Option<String>,
 }
 
 #[cold]
 #[inline(never)]
-fn resolve_ssh_style_target(
+fn preview_ssh_config(
     raw_target: &str,
     default_port: u16,
     opts: &CommonSshOpts,
-) -> Result<ResolvedCliTarget, CliErr> {
-    opts.validate_and_activate()?;
+    enforce_strict_host_key: bool,
+) -> Result<SshConfigPreview, CliErr> {
     let parsed = parse_target_spec(raw_target, default_port)?;
     let has_explicit_port = raw_target.contains(':') && !raw_target.ends_with(']');
     let home = home_dir();
 
-    let cfg = home
-        .as_ref()
-        .and_then(|h| {
-            read_text_file_bounded(&Path::new(h).join(".ssh").join("config"), MAX_CONFIG_FILE_BYTES)
-        })
-        .map(|txt| resolve_ssh_config(&txt, &parsed.host));
+    let cfg = home.as_ref().and_then(|h| {
+        let p = Path::new(h).join(".ssh").join("config");
+        p.exists().then(|| lookup_ssh_config(&p, &parsed.host))
+    });
 
     let host = match &cfg {
         Some(c) if !c.hostname.is_empty() => c.hostname.clone(),
         _ => parsed.host.clone(),
+    };
+    let user = if !parsed.user.is_empty() {
+        parsed.user.clone()
+    } else if let Some(c) = cfg.as_ref().filter(|c| !c.user.is_empty()) {
+        c.user.clone()
+    } else {
+        String::new()
     };
 
     let port = if let Some(p) = opts.port {
@@ -525,6 +609,112 @@ fn resolve_ssh_style_target(
     } else {
         default_port
     };
+
+    let batch_mode = opts
+        .batch_mode
+        .or_else(|| cfg.as_ref().and_then(|c| c.batch_mode))
+        .unwrap_or(false);
+    let connect_timeout_secs = match opts.connect_timeout_secs {
+        Some(s) => Some(s),
+        None => cfg
+            .as_ref()
+            .and_then(|c| c.connect_timeout)
+            .map(|s| s.clamp(1, 3600)),
+    };
+    let strict_host_key = if let Some(m) = opts.strict_host_key {
+        m
+    } else if let Some(s) = cfg
+        .as_ref()
+        .and_then(|c| c.strict_host_key_checking.as_ref())
+    {
+        if enforce_strict_host_key {
+            parse_strict_host_key_val(s)?
+        } else {
+            StrictHostKeyMode::Yes
+        }
+    } else {
+        StrictHostKeyMode::Yes
+    };
+    let forward_agent = opts
+        .forward_agent
+        .or_else(|| cfg.as_ref().and_then(|c| c.forward_agent))
+        .unwrap_or(false);
+    let control_master = match opts.control_master {
+        Some(m) => m,
+        None => match cfg.as_ref().and_then(|c| c.control_master.as_deref()) {
+            Some(s) => parse_control_master(s)?,
+            None => ControlMasterMode::No,
+        },
+    };
+    let control_persist = match opts.control_persist {
+        Some(p) => p,
+        None => match cfg.as_ref().and_then(|c| c.control_persist.as_deref()) {
+            Some(s) => parse_control_persist(s)?,
+            None => ControlPersist::No,
+        },
+    };
+    let control_path_tpl = opts
+        .control_path
+        .clone()
+        .or_else(|| cfg.as_ref().and_then(|c| c.control_path.clone()));
+    let control_path = match control_path_tpl {
+        Some(ref tpl) => expand_control_path(tpl, &user, &host, port, &parsed.host)?,
+        None => None,
+    };
+    let jump = opts.jump.clone().or_else(|| {
+        cfg.as_ref()
+            .filter(|c| !c.proxy_jump.is_empty() && !c.proxy_jump.eq_ignore_ascii_case("none"))
+            .map(|c| c.proxy_jump.clone())
+    });
+
+    Ok(SshConfigPreview {
+        cfg,
+        host,
+        port,
+        batch_mode,
+        connect_timeout_secs,
+        strict_host_key,
+        forward_agent,
+        control_master,
+        control_persist,
+        control_path,
+        jump,
+    })
+}
+
+struct ResolvedCliTarget {
+    host: String,
+    port: u16,
+    key_or_agent: String,
+    server_pub: [u8; 32],
+    cert_bytes: Vec<u8>,
+    jump: Option<String>,
+    control_persist: ControlPersist,
+    control_path: Option<String>,
+    connect_timeout_secs: Option<u64>,
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_ssh_style_target(
+    raw_target: &str,
+    default_port: u16,
+    opts: &CommonSshOpts,
+) -> Result<ResolvedCliTarget, CliErr> {
+    opts.validate_and_activate()?;
+    let home = home_dir();
+    let prev = preview_ssh_config(raw_target, default_port, opts, true)?;
+    if prev.batch_mode && opts.explicit_tofu {
+        return Err(CliErr::Msg(
+            "--batch / BatchMode=yes cannot be combined with interactive --tofu (pin host keys in known_hosts, pass --server-pub, or use -o StrictHostKeyChecking=accept-new)",
+        ));
+    }
+    set_client_batch_mode(prev.batch_mode);
+    set_client_connect_timeout(prev.connect_timeout_secs.map(Duration::from_secs));
+
+    let host = prev.host;
+    let port = prev.port;
+    let cfg = prev.cfg;
 
     let (key_or_agent, cert_bytes) = if opts.key.is_none()
         && opts.cert.is_none()
@@ -545,7 +735,7 @@ fn resolve_ssh_style_target(
         } else if let Some(c) = cfg.as_ref().filter(|c| !c.identity_file.is_empty()) {
             expand_tilde(&c.identity_file)
         } else {
-            select_default_identity(!opts.batch_mode && !opts.stdin_null)?
+            select_default_identity(!prev.batch_mode && !opts.stdin_null)?
         };
         let cb = match opts.cert {
             Some(ref p) => load_cert_file(&expand_tilde(p))?,
@@ -579,7 +769,7 @@ fn resolve_ssh_style_target(
                     match verify_known_hosts_unique(&kh_text, &host, companion_tcp_port, &pk) {
                         Ok(()) => {}
                         Err(OpenSshError::UnknownHostKey) => {
-                            if opts.strict_host_key != StrictHostKeyMode::Yes {
+                            if prev.strict_host_key != StrictHostKeyMode::Yes {
                                 // Require the existing UDP pin to STILL be present and match `pk`
                                 // under the directory lock before silently repairing TCP trust
                                 // (fails closed on concurrent deletion, truncation, revocation, or replacement).
@@ -597,10 +787,10 @@ fn resolve_ssh_style_target(
                 }
                 pk
             }
-            None if opts.strict_host_key != StrictHostKeyMode::Yes => {
-                let auto_accept = opts.strict_host_key == StrictHostKeyMode::AcceptNew;
+            None if prev.strict_host_key != StrictHostKeyMode::Yes => {
+                let auto_accept = prev.strict_host_key == StrictHostKeyMode::AcceptNew;
                 if !auto_accept {
-                    if opts.batch_mode {
+                    if prev.batch_mode {
                         return Err(CliErr::Msg(
                             "unknown host key cannot prompt for TOFU confirmation in batch mode (pin host key in known_hosts, pass --server-pub, or use -o StrictHostKeyChecking=accept-new)",
                         ));
@@ -674,6 +864,10 @@ fn resolve_ssh_style_target(
         key_or_agent,
         server_pub,
         cert_bytes,
+        jump: prev.jump,
+        control_persist: prev.control_persist,
+        control_path: prev.control_path,
+        connect_timeout_secs: prev.connect_timeout_secs,
     })
 }
 
@@ -701,7 +895,7 @@ fn resolve_jump_target(
     opts: &CommonSshOpts,
     r: &ResolvedCliTarget,
 ) -> Result<(String, JumpGuard), CliErr> {
-    let Some(ref jump_spec) = opts.jump else {
+    let Some(ref jump_spec) = r.jump else {
         return Ok((format_host_port(&r.host, r.port), JumpGuard(None)));
     };
     let jump_opts = CommonSshOpts {
@@ -718,6 +912,13 @@ fn resolve_jump_target(
         connect_timeout_secs: opts.connect_timeout_secs,
         stdin_null: opts.stdin_null,
         quiet: opts.quiet,
+        forward_agent: None,
+        explicit_forward_agent: false,
+        agent_max_signs: None,
+        control_master: None,
+        control_path: None,
+        control_persist: None,
+        control_cmd: None,
     };
     let jr = resolve_ssh_style_target(jump_spec, 4443, &jump_opts)?;
     let jt = format_host_port(&jr.host, jr.port);
@@ -1019,6 +1220,22 @@ fn run_forward_resolved(
     host_arg: &str,
     opts: &CommonSshOpts,
 ) -> Result<ExitCode, CliErr> {
+    // Fast-path local TCP forward over an existing live ControlMaster Unix socket.
+    if let Some(ls) = local_spec {
+        if split_unix_fwd_spec(ls).is_none() {
+            if let Ok(prev) = preview_ssh_config(host_arg, 4443, opts, true) {
+                if let Some(ref cp) = prev.control_path {
+                    if mux_check(cp).is_ok() {
+                        let (bip, bp, dh, dp) = parse_fwd_spec(ls)?;
+                        let bind_addr = parse_sock_addr(&format_host_port(&bip, bp))?;
+                        let stop = Arc::new(AtomicBool::new(false));
+                        mux_run_local_port_forward(cp, bind_addr, &dh, dp, stop)?;
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                }
+            }
+        }
+    }
     let (r, target, _jump) = resolve_with_jump(host_arg, 4443, opts)?;
     let stop = Arc::new(AtomicBool::new(false));
     if let Some(ds) = socks_spec {
@@ -1746,22 +1963,85 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
         }
     }
 
+    // Handle `-O check|exit` before requiring host_arg (works with `-S <sock>` alone or with `<host>`).
+    if let Some(ctrl_cmd) = opts.control_cmd {
+        opts.validate_and_activate()?;
+        let cp = if let Some(harg) = host_arg {
+            let prev = preview_ssh_config(harg, 4443, &opts, false)?;
+            prev.control_path
+        } else if let Some(ref tpl) = opts.control_path {
+            expand_control_path(tpl, "", "", 4443, "")?
+        } else {
+            None
+        };
+        let cp = cp.ok_or("ControlPath not specified (pass -S <path> or configure ControlPath)")?;
+        match ctrl_cmd {
+            ControlCommand::Check => {
+                let (pid, tgt) = mux_check(&cp)?;
+                if !opts.quiet {
+                    println!("Master running (pid={pid}, target={tgt})");
+                }
+            }
+            ControlCommand::Exit => {
+                let pid = mux_exit(&cp)?;
+                if !opts.quiet {
+                    println!("Exit request sent (pid={pid}).");
+                }
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let Some(harg) = host_arg else {
         print_usage();
         return Ok(ExitCode::from(2));
     };
-    let has_fwd = local_fwd.is_some() || remote_fwd.is_some() || socks_fwd.is_some();
     let is_exec = !cmd_parts.is_empty();
     let has_explicit_session = session_opt.is_some();
     let session = session_opt.unwrap_or("main");
+    let preview_default_port =
+        if is_exec || force_tcp || opts.jump.is_some() || opts.control_master.is_some() || opts.control_path.is_some() {
+            4443
+        } else {
+            4242
+        };
+    let prev = preview_ssh_config(harg, preview_default_port, &opts, true)?;
+
+    // If `-N` was passed without CLI `-L/-R/-D` and NOT `-M`, allow ~/.ssh/config forwards.
+    let cfg_local_owned: Option<String>;
+    let cfg_remote_owned: Option<String>;
+    let cfg_dyn_owned: Option<String>;
+    if no_remote_cmd
+        && local_fwd.is_none()
+        && remote_fwd.is_none()
+        && socks_fwd.is_none()
+        && prev.control_master != ControlMasterMode::Yes
+    {
+        if let Some(ref c) = prev.cfg {
+            if let Some(f) = c.local_forwards.first() {
+                cfg_local_owned = Some(f.clone());
+                local_fwd = cfg_local_owned.as_deref();
+            } else if let Some(f) = c.remote_forwards.first() {
+                cfg_remote_owned = Some(f.clone());
+                remote_fwd = cfg_remote_owned.as_deref();
+            } else if let Some(f) = c.dynamic_forwards.first() {
+                cfg_dyn_owned = Some(f.clone());
+                socks_fwd = cfg_dyn_owned.as_deref();
+            }
+        }
+    }
+
+    let has_fwd = local_fwd.is_some() || remote_fwd.is_some() || socks_fwd.is_some();
+    let is_master_only = !is_exec && !has_fwd && !raw_pty && prev.control_master == ControlMasterMode::Yes;
+
     if no_remote_cmd && is_exec {
         return Err(CliErr::Msg(
             "-N (tunnel-only mode) cannot be combined with a remote command",
         ));
     }
-    if no_remote_cmd && !has_fwd {
+    if no_remote_cmd && !has_fwd && !is_master_only {
         return Err(CliErr::Msg(
-            "-N (tunnel-only mode) requires a port forward flag (-L, -R, or -D)",
+            "-N (tunnel-only mode) requires a port forward flag (-L, -R, or -D) or -M",
         ));
     }
     if has_fwd && is_exec {
@@ -1799,11 +2079,47 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
         return run_forward_resolved(local_fwd, remote_fwd, socks_fwd, harg, &opts);
     }
 
-    let use_tcp = is_exec || force_tcp || opts.jump.is_some();
-    let default_port = if use_tcp { 4443 } else { 4242 };
-    let (r, target, _jump) = resolve_with_jump(harg, default_port, &opts)?;
+    // Foreground ControlMaster (`mote -M [-N] -S <sock> <host>`).
+    if is_master_only {
+        let (r, target, _jump) = resolve_with_jump(harg, 4443, &opts)?;
+        let cp = r
+            .control_path
+            .ok_or("ControlMaster (-M) requires -S <path> or ControlPath (not 'none')")?;
+        run_control_master_foreground(ControlMasterConfig {
+            target_spec: target,
+            key_or_agent: r.key_or_agent,
+            expected_server_pub: r.server_pub,
+            cert_bytes: r.cert_bytes,
+            control_path: cp,
+            persist: r.control_persist,
+            connect_timeout: r.connect_timeout_secs.map(Duration::from_secs),
+        })?;
+        return Ok(ExitCode::SUCCESS);
+    }
 
-    let code = if is_exec {
+    // Resolve optional `-A` / `ForwardAgent` local SSH_AUTH_SOCK.
+    let resolve_agent_sock = |want_agent: bool, explicit: bool| -> Result<Option<String>, CliErr> {
+        if !want_agent {
+            return Ok(None);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = explicit;
+            return Err(CliErr::Msg("SSH agent forwarding (-A) requires Unix"));
+        }
+        #[cfg(unix)]
+        {
+            match std::env::var("SSH_AUTH_SOCK") {
+                Ok(s) if !s.trim().is_empty() => Ok(Some(s)),
+                _ if explicit => Err(CliErr::Msg(
+                    "agent forwarding (-A) requires SSH_AUTH_SOCK to be set",
+                )),
+                _ => Ok(None),
+            }
+        }
+    };
+
+    if is_exec {
         let mut cmd = String::new();
         for (idx, part) in cmd_parts.iter().enumerate() {
             if idx > 0 {
@@ -1811,14 +2127,139 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
             }
             cmd.push_str(part);
         }
-        run_cli_exec_streaming(
-            &target,
-            &r.key_or_agent,
-            r.server_pub,
-            &cmd,
-            &r.cert_bytes,
-        )?
-    } else if raw_pty {
+        let agent_sock = resolve_agent_sock(prev.forward_agent, opts.explicit_forward_agent)?;
+
+        let run_mux_exec_now = |cp: &str| -> Result<u8, String> {
+            let stdout = io::stdout().lock();
+            let stderr = io::stderr().lock();
+            if client_stdin_null() || io::stdin().is_terminal() {
+                mux_exec_streaming::<io::Empty, _, _>(
+                    cp,
+                    &cmd,
+                    agent_sock.as_deref(),
+                    opts.agent_max_signs,
+                    None,
+                    stdout,
+                    stderr,
+                )
+            } else {
+                mux_exec_streaming(
+                    cp,
+                    &cmd,
+                    agent_sock.as_deref(),
+                    opts.agent_max_signs,
+                    Some(io::stdin()),
+                    stdout,
+                    stderr,
+                )
+            }
+        };
+
+        // 1. Fast-path reuse of an existing live ControlMaster Unix socket (<2 ms, zero PQ handshake).
+        #[cfg(unix)]
+        if let Some(ref cp) = prev.control_path {
+            if prev.control_master != ControlMasterMode::Yes
+                && Path::new(cp).symlink_metadata().is_ok()
+            {
+                // Fail closed immediately on symlink/world-writable/wrong-owner/non-0600 sockets!
+                mote::mux::validate_control_socket_path(cp)?;
+                match run_mux_exec_now(cp) {
+                    Ok(code) => return Ok(ExitCode::from(code)),
+                    Err(e) if e.starts_with("failed to connect to ControlPath") => {
+                        // Stale socket; fall through to auto-start or direct connection.
+                    }
+                    Err(e) => return Err(CliErr::Owned(e)),
+                }
+            }
+        }
+
+        // 2. Auto-spawn detached background master under ControlMaster=auto|autoask|yes + ControlPersist.
+        let want_auto_master = prev.control_path.is_some()
+            && matches!(
+                prev.control_master,
+                ControlMasterMode::Auto | ControlMasterMode::AutoAsk | ControlMasterMode::Yes
+            )
+            && prev.control_persist != ControlPersist::No;
+
+        let (r, target, _jump) = resolve_with_jump(harg, 4443, &opts)?;
+
+        #[cfg(unix)]
+        if want_auto_master && r.jump.is_none() {
+            if prev.control_master == ControlMasterMode::AutoAsk
+                && (prev.batch_mode || opts.stdin_null || !io::stdin().is_terminal())
+            {
+                return Err(CliErr::Msg(
+                    "ControlMaster=autoask cannot prompt without an interactive TTY",
+                ));
+            }
+            if let Some(ref cp) = r.control_path {
+                ensure_control_master_running(
+                    &ControlMasterConfig {
+                        target_spec: target.clone(),
+                        key_or_agent: r.key_or_agent.clone(),
+                        expected_server_pub: r.server_pub,
+                        cert_bytes: r.cert_bytes.clone(),
+                        control_path: cp.clone(),
+                        persist: r.control_persist,
+                        connect_timeout: r.connect_timeout_secs.map(Duration::from_secs),
+                    },
+                    Duration::from_secs(2),
+                )?;
+                let code = run_mux_exec_now(cp)?;
+                return Ok(ExitCode::from(code));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (want_auto_master, &run_mux_exec_now);
+
+        // 3. Direct single-session execution (with or without `-A` constrained agent forwarding).
+        let code = if let Some(ref sock) = agent_sock {
+            let stdout = io::stdout().lock();
+            let stderr = io::stderr().lock();
+            if client_stdin_null() || io::stdin().is_terminal() {
+                run_exec_with_agent_forward::<io::Empty, _, _>(
+                    &target,
+                    &r.key_or_agent,
+                    r.server_pub,
+                    &cmd,
+                    &r.cert_bytes,
+                    sock,
+                    opts.agent_max_signs,
+                    None,
+                    stdout,
+                    stderr,
+                )?
+            } else {
+                run_exec_with_agent_forward(
+                    &target,
+                    &r.key_or_agent,
+                    r.server_pub,
+                    &cmd,
+                    &r.cert_bytes,
+                    sock,
+                    opts.agent_max_signs,
+                    Some(io::stdin()),
+                    stdout,
+                    stderr,
+                )?
+            }
+        } else {
+            run_cli_exec_streaming(
+                &target,
+                &r.key_or_agent,
+                r.server_pub,
+                &cmd,
+                &r.cert_bytes,
+            )?
+        };
+        return Ok(ExitCode::from(code));
+    }
+
+    let use_tcp = force_tcp || prev.jump.is_some();
+    let default_port = if use_tcp { 4443 } else { 4242 };
+    let (r, target, _jump) = resolve_with_jump(harg, default_port, &opts)?;
+
+    let code = if raw_pty {
         run_raw_pty_client(&target, &r.key_or_agent, r.server_pub, &r.cert_bytes)?
     } else if use_tcp {
         run_live_tcp_client_with_cert(
@@ -2055,11 +2496,11 @@ fn cmd_join(args: &[String]) -> Result<ExitCode, CliErr> {
         .and_then(|inv| parse_target_spec(&inv.host_port, 4449).ok())
         .and_then(|pt| {
             let home = home_dir()?;
-            let txt = read_text_file_bounded(
-                &Path::new(&home).join(".ssh").join("config"),
-                MAX_CONFIG_FILE_BYTES,
-            )?;
-            let c = resolve_ssh_config(&txt, &pt.host);
+            let cfg_p = Path::new(&home).join(".ssh").join("config");
+            if !cfg_p.exists() {
+                return None;
+            }
+            let c = lookup_ssh_config(&cfg_p, &pt.host);
             if c.identity_file.is_empty() {
                 None
             } else {
@@ -2226,11 +2667,11 @@ fn cmd_id(args: &[String]) -> Result<ExitCode, CliErr> {
     let cfg_key = host_arg.and_then(|h| {
         let parsed = parse_target_spec(h, 4242).ok()?;
         let home = home_dir()?;
-        let txt = read_text_file_bounded(
-            &Path::new(&home).join(".ssh").join("config"),
-            MAX_CONFIG_FILE_BYTES,
-        )?;
-        let c = resolve_ssh_config(&txt, &parsed.host);
+        let cfg_p = Path::new(&home).join(".ssh").join("config");
+        if !cfg_p.exists() {
+            return None;
+        }
+        let c = lookup_ssh_config(&cfg_p, &parsed.host);
         if c.identity_file.is_empty() {
             None
         } else {
@@ -2497,6 +2938,10 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
     match args[0].as_str() {
         "daemon" => cmd_daemon(&args[1..], false),
         "_privsep-worker" => cmd_daemon(&args[1..], true),
+        "_mux-master" => {
+            run_detached_master_from_stdin()?;
+            Ok(ExitCode::SUCCESS)
+        }
         "attach" => cmd_collab_ctl(&args[1..], false),
         "handoff" => cmd_collab_ctl(&args[1..], true),
         "blob" => cmd_blob(&args[1..]),

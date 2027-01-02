@@ -335,17 +335,21 @@ pub fn print_main_help() {
   {c}bench{r}                         Run built-in PQ handshake, VT & sync benchmarks
 
 {b}COMMON OPTIONS{r}
+  {c}-A, --forward-agent{r}           Constrained SSH agent forwarding {d}(allowlist: list + sign only; blocks add/remove/lock){r}
+  {c}-M{r}                            Start a ControlMaster multiplexing session {d}(with -S / ControlPath){r}
+  {c}-S <path|none>{r}                ControlMaster Unix socket path {d}(supports %r, %h, %p, %n; 'none' disables){r}
+  {c}-O check|exit{r}                 Check if a ControlMaster is running or ask it to exit cleanly
   {c}-i, --key <path|agent>{r}        Client key {d}(MOTE_GRANT → -i → ~/.ssh/config → ~/.mote → ~/.ssh → sk → agent){r}
   {c}-p, --port <n>{r}                Primary connection port {d}(4242 UDP shell, 4443 TCP exec/cp){r}
   {c}--tcp{r} / {c}--tcp-port <n>{r}        Force TCP / set TCP fallback & TOFU port {d}(default 4443){r}
   {c}--cert <file>{r}                 Present a CA-signed capability certificate
   {c}-J, --jump <host>{r}             Connect via a Mote bastion jump host {d}(--jump-pub <hex>){r}
-  {c}-N{r}                            Tunnel-only mode {d}(with -L/-R/-D/-J; no remote shell){r}
+  {c}-N{r}                            Tunnel-only / ControlMaster-only mode {d}(no remote shell){r}
   {c}-n, --stdin-null{r}              Redirect stdin from /dev/null {d}(safe for while-read loops){r}
   {c}-q, --quiet{r}                   Suppress non-error informational stderr notices
   {c}--batch{r}                       Non-interactive mode {d}(never prompt for passphrase or TOFU){r}
   {c}--connect-timeout <secs>{r}      Connect & handshake timeout in seconds {d}(1..=3600){r}
-  {c}-o <Key=Value>{r}                SSH-style option {d}(repeatable: BatchMode, ConnectTimeout, StrictHostKeyChecking, IdentityFile, Port){r}
+  {c}-o <Key=Value>{r}                SSH-style option {d}(BatchMode, ConnectTimeout, StrictHostKeyChecking, IdentityFile, Port, ForwardAgent, ControlMaster, ControlPath, ControlPersist){r}
   {c}--tofu{r}                        Interactive Trust-On-First-Use over TCP {d}(pins UDP + TCP){r}
   {c}--server-pub <hex>{r}            Pin server Ed25519 public key directly
   {c}-V, --version{r}                 Print version and cryptographic suite
