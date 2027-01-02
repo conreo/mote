@@ -2,7 +2,7 @@
 
 ## Cryptographic Primitives
 
-| Component | Unified Mote PQ Protocol (`v0.6.3-beta.1`) |
+| Component | Unified Mote PQ Protocol (`v0.7.0-beta.1`) |
 | --- | --- |
 | **Key Exchange** | Hybrid **NIST FIPS 203 `ML-KEM-768` + `X25519`** across every transport (UDP, TCP, and pairing) |
 | **Identity & Signatures** | `Ed25519` (Suite 2), **FIDO2 / YubiKey `sk-ssh-ed25519@openssh.com`** (Suite 3 via `SSH_AUTH_SOCK` / `id_ed25519_sk` key handles, enforcing `UP`/`verify-required` & strict suite separation), `MoteCert` CA, passphrase-encrypted `id_ed25519` (`aes256-ctr` + `bcrypt` capped at 4,096 rounds) |

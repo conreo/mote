@@ -1,5 +1,5 @@
 use std::fs;
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicBool, AtomicU16, Ordering},
     Arc,
@@ -24,18 +24,12 @@ use zeroize::Zeroizing;
 static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
 
 fn free_tcp_addr() -> SocketAddr {
-    // Use ports below Linux's ephemeral range (32768..60999), seeded by PID so parallel
-    // client sockets never race with listener binds.
-    let base = 24200u16 + ((std::process::id() % 4000) as u16);
-    for _ in 0..512 {
-        let off = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-        let p = base.wrapping_add(off % 4000);
-        if let Ok(l) = TcpListener::bind(("127.0.0.1", p)) {
-            return l.local_addr().unwrap();
-        }
-    }
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap()
+    // Allocate a unique port below Linux's ephemeral range (32768..60999) without creating a
+    // temporary TcpListener that a sibling thread's fork()/Command::new() could briefly inherit
+    // before exec() closes FD_CLOEXEC descriptors (which causes transient EADDRINUSE / RST).
+    let base = 24200u16 + (((std::process::id() as u64 * 37) % 6000) as u16);
+    let off = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+    SocketAddr::from(([127, 0, 0, 1], base + (off % 2000)))
 }
 
 fn now_unix_s() -> u64 {

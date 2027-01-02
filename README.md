@@ -36,8 +36,8 @@
 On Linux, macOS or ARM64 Termux, download the pinned installer, review it and run the local benchmark. No server, keys or root privileges required.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/conreo/mote/v0.6.3-beta.1/packaging/install.sh -o install-mote.sh
-bash install-mote.sh --version v0.6.3-beta.1 --dir "$HOME/.local/bin"
+curl -fsSL https://raw.githubusercontent.com/conreo/mote/v0.7.0-beta.1/packaging/install.sh -o install-mote.sh
+bash install-mote.sh --version v0.7.0-beta.1 --dir "$HOME/.local/bin"
 export PATH="$HOME/.local/bin:$PATH"
 mote --version
 mote bench
@@ -49,7 +49,7 @@ Look for **All 24 viewport rows exact?** The included 2,000-line burst produces 
 
 ### 1. Choose an install
 
-The [v0.6.3-beta.1 release](https://github.com/conreo/mote/releases/tag/v0.6.3-beta.1) includes binaries and `SHA256SUMS.txt`. The installer checks the binary against that manifest. Use a native Linux package on the server if you want the service configured for you.
+The [v0.7.0-beta.1 release](https://github.com/conreo/mote/releases/tag/v0.7.0-beta.1) includes binaries, `SHA256SUMS.txt`, and SLSA build provenance attestations. The installer checks the binary against that manifest. Use a native Linux package on the server if you want the service configured for you.
 
 | Platform | How to install | Included |
 | --- | --- | --- |
@@ -59,10 +59,10 @@ The [v0.6.3-beta.1 release](https://github.com/conreo/mote/releases/tag/v0.6.3-b
 | Arch / CachyOS / Omarchy | From a checkout, `(cd packaging/aur-bin && makepkg -si)` for [mote-bin](packaging/aur-bin/PKGBUILD), or [build from source](packaging/arch/PKGBUILD) | [Manual host key setup](docs/humans/getting-started.md#1-install-or-build). The AUR recipe is staged here. |
 | Homebrew · macOS / Linux, Intel / ARM64 | [Formula for the tap](packaging/homebrew/mote.rb). Once published, `brew install conreo/tap/mote`. Use the installer today. | Binary and manpage |
 | Android · ARM64 | [Termux install and QR pairing](docs/guides/termux-android.md) | Native Android binary |
-| Windows · x86_64 | Download [mote-windows-x86_64.exe](https://github.com/conreo/mote/releases/download/v0.6.3-beta.1/mote-windows-x86_64.exe) and verify its [checksum](https://github.com/conreo/mote/releases/download/v0.6.3-beta.1/SHA256SUMS.txt) | Rename to `mote.exe` |
+| Windows · x86_64 | Download [mote-windows-x86_64.exe](https://github.com/conreo/mote/releases/download/v0.7.0-beta.1/mote-windows-x86_64.exe) and verify its [checksum](https://github.com/conreo/mote/releases/download/v0.7.0-beta.1/SHA256SUMS.txt) | Rename to `mote.exe` |
 | Current source · Rust 1.89+ | From the repo root, `(cd rust && cargo build --release --locked)` | `rust/target/release/mote` |
 
-`v0.6.3-beta.1` includes [`mote auth`](docs/humans/getting-started.md#manage-authorized-keys) (`list` / `add` / `revoke`), `mote attach --agent` / `--once`, locked atomic `known_hosts` updates across Unix and Windows, and the WAN `exec` stdin fix.
+`v0.7.0-beta.1` adds **full-duplex unlimited streaming `exec`** (`MPS2` + direct), **full `--privsep` PTY support** (`MPP1`), **unattended CLI flags** (`--batch`, `--connect-timeout`, `-n`, `-N`, `-q`, `-o ...`), **immediate active `SIGHUP` session revocation**, **per-key `user=` OS account isolation**, **multi-connection `-R` + tunnel keepalives**, **16 GiB resumable `mote cp --resume`**, and **atomic upgrade/rollback** (`packaging/mote-upgrade.sh`).
 
 ### 2. Pair your first device
 
@@ -148,8 +148,8 @@ The pinned Linux x86_64 binaries are 1,109,328 bytes (GNU) and 1,254,280 bytes (
 
 ## Maturity & Roadmap
 
-- **Current release:** Early beta (`v0.6.3-beta.1`). The [protocol model](docs/launch/lean4-deep-dive.md) has **37 axiom-audited Lean 4.35.0 theorems** (`0 sorryAx`). This covers the model only. CI runs the Rust release suite natively on Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x86_64`). Android `aarch64` is cross-compiled with Android NDK.
-- **Known limits & path to `v1.0`:** On `main` (next release), full-duplex streaming `exec`, `--privsep` PTYs, per-key `user=` isolation, active `SIGHUP` revocation, multi-connection `-R`, `mote cp --resume` (16 GiB), and atomic upgrade/rollback are implemented and tested; `mote handoff` and `mote blob fetch` remain experimental; signed APT/RPM/AUR repositories, longer continuous fuzzing, and an **independent third-party cryptographic & systems audit** are required before `v1.0`.
+- **Current release:** Early beta (`v0.7.0-beta.1`). The [protocol model](docs/launch/lean4-deep-dive.md) has **37 axiom-audited Lean 4.35.0 theorems** (`0 sorryAx`). This covers the model only. CI runs the Rust release suite natively on Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x86_64`), plus nightly libFuzzer + ASan smoke checks, RustSec advisory audits, independent KAT checks, and a live `--privsep` soak/chaos suite. Android `aarch64` is cross-compiled with Android NDK.
+- **Known limits & path to `v1.0`:** `mote handoff` and `mote blob fetch` remain experimental; signed APT/RPM/AUR repositories, longer continuous fuzzing, and an **independent third-party cryptographic & systems audit** are required before `v1.0`.
 
 ---
 

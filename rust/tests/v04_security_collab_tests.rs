@@ -46,18 +46,15 @@ use zeroize::Zeroizing;
 
 fn next_port() -> u16 {
     static CURSOR: AtomicU16 = AtomicU16::new(0);
-    let base = 36_000u16 + ((std::process::id() as u16) % 8_000);
-    let off = CURSOR.fetch_add(1, Ordering::Relaxed) % 10_000;
-    base.wrapping_add(off)
+    // Below Linux's ephemeral port range (32768..60999); avoids binding a temporary TcpListener
+    // that a parallel test's fork() could briefly inherit before exec() closes FD_CLOEXEC.
+    let base = 24_200u16 + (((std::process::id() as u64 * 41) % 6_000) as u16);
+    let off = CURSOR.fetch_add(1, Ordering::Relaxed) % 2_000;
+    base + off
 }
 
 fn free_tcp_addr() -> SocketAddr {
-    for _ in 0..512 {
-        if let Ok(l) = TcpListener::bind(("127.0.0.1", next_port())) {
-            return l.local_addr().unwrap();
-        }
-    }
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
+    SocketAddr::from(([127, 0, 0, 1], next_port()))
 }
 
 fn wait_tcp_ready(addr: SocketAddr) {

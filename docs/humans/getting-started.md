@@ -14,12 +14,12 @@
 
 - **Debian / Ubuntu (`amd64` / `arm64`, static musl binary):**
   ```bash
-  curl -fsSLO https://github.com/conreo/mote/releases/download/v0.6.3-beta.1/mote_0.6.3-beta.1_amd64.deb
-  sudo apt install ./mote_0.6.3-beta.1_amd64.deb
+  curl -fsSLO https://github.com/conreo/mote/releases/download/v0.7.0-beta.1/mote_0.7.0-beta.1_amd64.deb
+  sudo apt install ./mote_0.7.0-beta.1_amd64.deb
   ```
 - **Fedora / RHEL / Rocky / Alma (`x86_64` / `aarch64`, static musl binary):**
   ```bash
-  sudo dnf install https://github.com/conreo/mote/releases/download/v0.6.3-beta.1/mote-0.6.3-beta.1-1.x86_64.rpm
+  sudo dnf install https://github.com/conreo/mote/releases/download/v0.7.0-beta.1/mote-0.7.0-beta.1-1.x86_64.rpm
   ```
   Debian and RPM packages create the unprivileged `mote` system user, generate `/etc/mote/host_ed25519` (`0600 mote:mote`) on first install, preserve `/etc/mote/authorized_keys` across upgrades, and install `moted.service` running with **`--sandbox`** (`ProtectSystem=strict`, `PrivateTmp=yes`, `ReadWritePaths=/var/log/mote /var/lib/mote`).
 - **Arch, CachyOS and Omarchy.** From a checkout, choose [prebuilt mote-bin](../../packaging/aur-bin/PKGBUILD) or the [source package](../../packaging/arch/PKGBUILD). Both need a one-time host key setup on a fresh server.
@@ -36,8 +36,8 @@
 
 - **Linux, macOS & Android Termux:**
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/conreo/mote/v0.6.3-beta.1/packaging/install.sh -o install-mote.sh
-  bash install-mote.sh --version v0.6.3-beta.1
+  curl -fsSL https://raw.githubusercontent.com/conreo/mote/v0.7.0-beta.1/packaging/install.sh -o install-mote.sh
+  bash install-mote.sh --version v0.7.0-beta.1
   ```
   Verifies `SHA256SUMS.txt` fail-closed and installs the `mote` binary only (no server config or systemd unit) into `/usr/local/bin` (falling back to `~/.local/bin` if not writable, or `$PREFIX/bin` on Termux). Supports `--dir`, `--version`, and `--static`.
 - **Homebrew** — [tap formula](../../packaging/homebrew/mote.rb) for macOS and Linux on Intel and ARM64. Use `brew install conreo/tap/mote` once the tap publishes it. The pinned installer works independently.

@@ -7,8 +7,8 @@ Start on a trusted network. You need a current [Termux installation](https://git
 ```sh
 pkg install curl coreutils
 uname -m
-curl -fsSL https://raw.githubusercontent.com/conreo/mote/v0.6.3-beta.1/packaging/install.sh -o install-mote.sh
-bash install-mote.sh --version v0.6.3-beta.1
+curl -fsSL https://raw.githubusercontent.com/conreo/mote/v0.7.0-beta.1/packaging/install.sh -o install-mote.sh
+bash install-mote.sh --version v0.7.0-beta.1
 mote --version
 ```
 
