@@ -2916,6 +2916,7 @@ pub(crate) fn serve_tcp_exec_req_with_broker<F: FnOnce()>(
                     && (pfds[0].revents
                         & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL | POLL_PEER_HUP))
                         != 0
+                    && (pfds[0].revents & libc::POLLIN) == 0
                 {
                     return Ok(Vec::new());
                 }
@@ -3384,6 +3385,7 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
     mut err_io: W2,
 ) -> Result<u8, RtErr> {
     ignore_sigpipe();
+    let hs_start = Instant::now();
     let (mut ch, _) = connect_pq_tcp_with_cert(
         target_spec,
         4242,
@@ -3393,6 +3395,9 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
         "exec",
         cert_bytes,
     )?;
+    let probe_timeout = Duration::from_millis(2_000)
+        .max(hs_start.elapsed().saturating_mul(4))
+        .min(Duration::from_secs(10));
 
     let _ = ch.conn.set_read_timeout(None);
     let _ = ch.conn.set_write_timeout(None);
@@ -3414,6 +3419,8 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
     let mut tx_closed = false;
     let mut stdin_eof = false;
     let mut win_state = StdinWindowState::Legacy;
+    let mut total_stdin_sent: u64 = 0;
+    let mut total_stdin_credited: u64 = 0;
     let mut pending_chunk: Option<(Vec<u8>, usize)> = None;
     let mut pending_chan_eof = false;
 
@@ -3450,9 +3457,11 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
         let mut did_work = false;
 
         // If probing a legacy server that never ACKs STREAM_STDIN windowing, fall back
-        // to unwindowed TCP streaming after 250ms once the initial 64 KiB is in flight.
+        // to unwindowed TCP streaming after an RTT-scaled grace period (2s..=10s) once the
+        // initial 64 KiB is in flight. If a late ACK arrives afterwards, we immediately
+        // re-enter Active windowing using total_stdin_sent / total_stdin_credited.
         if let StdinWindowState::Probing { sent_at, in_flight } = win_state {
-            if in_flight >= MAX_EXEC_STDIN_BUF && sent_at.elapsed() >= Duration::from_millis(250) {
+            if in_flight >= MAX_EXEC_STDIN_BUF && sent_at.elapsed() >= probe_timeout {
                 win_state = StdinWindowState::Legacy;
                 did_work = true;
             }
@@ -3491,14 +3500,17 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
                 StdinWindowState::Legacy => MAX_TCP_EXT_DATA,
             }
         };
-        let consume_win = |st: &mut StdinWindowState, n: usize| match st {
-            StdinWindowState::Probing { in_flight, .. } => {
-                *in_flight = in_flight.saturating_add(n);
+        let consume_win = |st: &mut StdinWindowState, sent: &mut u64, n: usize| {
+            *sent = sent.saturating_add(n as u64);
+            match st {
+                StdinWindowState::Probing { in_flight, .. } => {
+                    *in_flight = in_flight.saturating_add(n);
+                }
+                StdinWindowState::Active { window } => {
+                    *window = window.saturating_sub(n);
+                }
+                StdinWindowState::Legacy => {}
             }
-            StdinWindowState::Active { window } => {
-                *window = window.saturating_sub(n);
-            }
-            StdinWindowState::Legacy => {}
         };
 
         // 1. Pull available stdin chunks into bounded encrypted TX buffer (respecting stdin window).
@@ -3525,7 +3537,7 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
                             &mut tx_buf,
                         )?;
                         *off += take;
-                        consume_win(&mut win_state, take);
+                        consume_win(&mut win_state, &mut total_stdin_sent, take);
                         did_work = true;
                         if eof {
                             stdin_eof = true;
@@ -3581,7 +3593,7 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
                                 &mut tx_buf,
                             )?;
                             off += take;
-                            consume_win(&mut win_state, take);
+                            consume_win(&mut win_state, &mut total_stdin_sent, take);
                             did_work = true;
                             if off < buf.len() {
                                 pending_chunk = Some((buf, off));
@@ -3675,17 +3687,12 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
                     ..
                 } if data.len() == 4 => {
                     let credit = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
-                    win_state = match win_state {
-                        StdinWindowState::Probing { in_flight, .. } => StdinWindowState::Active {
-                            window: MAX_EXEC_STDIN_BUF
-                                .saturating_sub(in_flight)
-                                .saturating_add(credit),
-                        },
-                        StdinWindowState::Active { window } => StdinWindowState::Active {
-                            window: window.saturating_add(credit),
-                        },
-                        StdinWindowState::Legacy => StdinWindowState::Legacy,
-                    };
+                    total_stdin_credited = total_stdin_credited.saturating_add(credit as u64);
+                    let rem = (MAX_EXEC_STDIN_BUF as u64)
+                        .saturating_add(total_stdin_credited)
+                        .saturating_sub(total_stdin_sent)
+                        .min(usize::MAX as u64) as usize;
+                    win_state = StdinWindowState::Active { window: rem };
                 }
                 Mote2Frame::ExecExit {
                     req_id: 1,

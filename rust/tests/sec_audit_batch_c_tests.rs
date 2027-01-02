@@ -2103,4 +2103,137 @@ mod unix_e4_tests {
         drop(daemon);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    // =========================================================================
+    // R4-1: Standalone TCP exec over a 300ms RTT WAN delay proxy with 512 KiB
+    // stdin and a slow-starting remote consumer MUST NOT trip `exec stdin window
+    // exceeded` via premature probe fallback.
+    // =========================================================================
+
+    #[test]
+    fn r4_1_standalone_exec_high_rtt_wan_proxy_lossless() {
+        let bin = env!("CARGO_BIN_EXE_mote");
+        let dir = unique_tmp_dir("r4-1-wan");
+        let srv_key = dir.join("srv.key");
+        let srv_pub = mote::runtime::generate_identity_file(srv_key.to_str().unwrap()).unwrap();
+        let cli_key = dir.join("cli.key");
+        let cli_pub = mote::runtime::generate_identity_file(cli_key.to_str().unwrap()).unwrap();
+        let auth_file = dir.join("authorized_keys");
+        fs::write(&auth_file, format_openssh_ed25519_pub(&cli_pub, "r41@mote")).unwrap();
+        let tcp_port = free_tcp_port();
+        let daemon_addr = format!("127.0.0.1:{tcp_port}");
+        let srv_hex = hex_encode(&srv_pub);
+
+        let _daemon = ChildGuard::new(
+            Command::new(bin)
+                .args([
+                    "daemon",
+                    "--privsep",
+                    "--no-udp",
+                    "--tcp",
+                    &daemon_addr,
+                    "--host-key",
+                    srv_key.to_str().unwrap(),
+                    "--auth",
+                    auth_file.to_str().unwrap(),
+                    "--drain-timeout",
+                    "1",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn --privsep daemon"),
+        );
+        wait_tcp_ready(tcp_port);
+
+        // Start a bandwidth-preserving 150ms one-way (300ms RTT) TCP delay proxy
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind wan proxy");
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_target = format!("127.0.0.1:{proxy_port}");
+        let delay = Duration::from_millis(150);
+        let upstream_addr = daemon_addr.clone();
+        let proxy_h = std::thread::spawn(move || {
+            let Ok((cli_s, _)) = proxy_listener.accept() else {
+                return;
+            };
+            let Ok(srv_s) = TcpStream::connect(&upstream_addr) else {
+                return;
+            };
+            let _ = cli_s.set_nodelay(true);
+            let _ = srv_s.set_nodelay(true);
+            let forward = |mut r: TcpStream, mut w: TcpStream, d: Duration| {
+                let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+                let writer = std::thread::spawn(move || {
+                    while let Ok((deliver_at, chunk)) = rx.recv() {
+                        if let Some(rem) = deliver_at.checked_duration_since(Instant::now()) {
+                            std::thread::sleep(rem);
+                        }
+                        if w.write_all(&chunk).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = w.shutdown(std::net::Shutdown::Write);
+                });
+                let mut buf = [0u8; 16_384];
+                loop {
+                    match r.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx.send((Instant::now() + d, buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                drop(tx);
+                let _ = writer.join();
+            };
+            let cli_r = cli_s.try_clone().unwrap();
+            let srv_w = srv_s.try_clone().unwrap();
+            let t1 = std::thread::spawn(move || forward(cli_r, srv_w, delay));
+            let t2 = std::thread::spawn(move || forward(srv_s, cli_s, delay));
+            let _ = t1.join();
+            let _ = t2.join();
+        });
+
+        let payload = vec![b'W'; 512 * 1024];
+        let mut child = Command::new(bin)
+            .args([
+                "--batch",
+                "-i",
+                cli_key.to_str().unwrap(),
+                "--server-pub",
+                &srv_hex,
+                &proxy_target,
+                "--",
+                "sleep 1; wc -c",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn standalone exec over 300ms RTT proxy");
+        let mut stdin_pipe = child.stdin.take().unwrap();
+        let wh = std::thread::spawn(move || {
+            let _ = stdin_pipe.write_all(&payload);
+            drop(stdin_pipe);
+        });
+        let out = child.wait_with_output().expect("wait wan exec");
+        let _ = wh.join();
+        let _ = proxy_h.join();
+
+        assert!(
+            out.status.success(),
+            "R4-1 REGRESSION: 300ms RTT standalone exec failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "524288",
+            "R4-1 REGRESSION: 300ms RTT standalone exec stdin count mismatch"
+        );
+
+        drop(_daemon);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
