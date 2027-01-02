@@ -31,6 +31,17 @@ pub const V2_FRAME_BLOB_CHUNK: u8 = 0x28;
 pub const V2_FRAME_AGENT_SYNC: u8 = 0x29;
 pub const V2_FRAME_AGENT_HANDOFF: u8 = 0x2A;
 pub const V2_FRAME_REKEY: u8 = 0x2B;
+pub const V2_FRAME_EXEC_SIGNAL: u8 = 0x2C;
+
+pub const EXEC_SIG_INT: u8 = 1;
+pub const EXEC_SIG_TERM: u8 = 2;
+pub const EXEC_SIG_HUP: u8 = 3;
+pub const EXEC_SIG_KILL: u8 = 4;
+
+#[inline]
+pub const fn is_valid_exec_signal(sig: u8) -> bool {
+    matches!(sig, EXEC_SIG_INT | EXEC_SIG_TERM | EXEC_SIG_HUP | EXEC_SIG_KILL)
+}
 
 pub const STREAM_STDIN: u8 = 0;
 pub const STREAM_STDOUT: u8 = 1;
@@ -119,6 +130,10 @@ pub enum Mote2Frame {
     },
     Rekey {
         new_epoch: u32,
+    },
+    ExecSignal {
+        req_id: u64,
+        signal: u8,
     },
 }
 
@@ -237,6 +252,11 @@ pub fn encode_mote2_frame(f: &Mote2Frame, out: &mut Vec<u8>) {
         Mote2Frame::Rekey { new_epoch } => {
             out.push(V2_FRAME_REKEY);
             encode_varint(out, *new_epoch as u64);
+        }
+        Mote2Frame::ExecSignal { req_id, signal } => {
+            out.push(V2_FRAME_EXEC_SIGNAL);
+            encode_varint(out, *req_id);
+            out.push(*signal);
         }
     }
 }
@@ -426,6 +446,14 @@ pub fn decode_mote2_frame(buf: &[u8]) -> Result<Mote2Frame, CodecError> {
         V2_FRAME_REKEY => Mote2Frame::Rekey {
             new_epoch: read_u32_varint(buf, &mut pos)?,
         },
+        V2_FRAME_EXEC_SIGNAL => {
+            let req_id = decode_varint(buf, &mut pos)?;
+            let signal = read_u8(buf, &mut pos)?;
+            if !is_valid_exec_signal(signal) {
+                return Err(CodecError::InvalidTag(signal));
+            }
+            Mote2Frame::ExecSignal { req_id, signal }
+        }
         _ => return Err(CodecError::InvalidTag(tag)),
     };
     if pos != buf.len() {
@@ -650,6 +678,7 @@ pub struct ProvisionalV2 {
     pub granted_caps: u32,
     pub allowed_cmd_prefix: String,
     pub target_user: Option<String>,
+    pub key_policy: crate::openssh_compat::KeyPolicy,
     pub cert_valid_before_s: Option<u64>,
     pub confirm_mac: Zeroizing<[u8; 32]>,
     pub created_us: u64,
@@ -674,6 +703,7 @@ pub struct Mote2ClientLink {
     pub granted_caps: u32,
     pub allowed_cmd_prefix: String,
     pub target_user: Option<String>,
+    pub key_policy: crate::openssh_compat::KeyPolicy,
     pub used_cert: bool,
     pub is_agent: bool,
     pub last_seen_us: u64,
@@ -698,6 +728,7 @@ pub struct Mote2DaemonHub {
     pub authorized_clients: Vec<[u8; 32]>,
     pub authorized_sk_clients: Vec<crate::openssh_compat::SkAuthorizedKey>,
     pub key_users: Vec<crate::openssh_compat::KeyUserBinding>,
+    pub key_policies: Vec<crate::openssh_compat::KeyPolicyBinding>,
     pub trusted_cas: Vec<[u8; 32]>,
     pub reassembler: HandshakeReassembler,
     pub provisional: Vec<ProvisionalV2>,
@@ -730,6 +761,9 @@ fn fmt_chan_target(prefix: &str, host: &str, port: u16) -> String {
     d
 }
 
+pub(crate) type DynamicAuthLookup<'a> =
+    &'a dyn Fn(&[u8; 32]) -> Result<crate::openssh_compat::ParsedAuthorizedKeys, String>;
+
 impl Mote2DaemonHub {
     pub fn new(
         server_id: IdentityKey,
@@ -745,6 +779,7 @@ impl Mote2DaemonHub {
             authorized_clients,
             authorized_sk_clients: Vec::new(),
             key_users: Vec::new(),
+            key_policies: Vec::new(),
             trusted_cas,
             reassembler: HandshakeReassembler::new(),
             provisional: Vec::new(),
@@ -800,6 +835,33 @@ impl Mote2DaemonHub {
         now_us: u64,
         now_s: u64,
     ) -> Result<Vec<Vec<u8>>, Mote2CryptoError> {
+        self.on_client_hello2_with_dynamic(
+            ch_bytes,
+            hs_id,
+            peer_tag,
+            srv_x25519_seed,
+            mlkem_m,
+            srv_nonce,
+            now_us,
+            now_s,
+            None,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_client_hello2_with_dynamic(
+        &mut self,
+        ch_bytes: &[u8],
+        hs_id: u64,
+        peer_tag: u64,
+        srv_x25519_seed: [u8; 32],
+        mlkem_m: [u8; 32],
+        srv_nonce: [u8; 16],
+        now_us: u64,
+        now_s: u64,
+        dynamic_lookup: Option<DynamicAuthLookup<'_>>,
+    ) -> Result<Vec<Vec<u8>>, Mote2CryptoError> {
         let srv_x25519_seed = Zeroizing::new(srv_x25519_seed);
         let mlkem_m = Zeroizing::new(mlkem_m);
         self.expire_provisional(now_us, now_s);
@@ -834,7 +896,7 @@ impl Mote2DaemonHub {
             return Err(Mote2CryptoError::HandshakeReplay);
         }
 
-        let (granted_caps, allowed_prefix, cert_exp_opt, auth_identity, target_user) =
+        let (granted_caps, allowed_prefix, cert_exp_opt, auth_identity, target_user, key_policy) =
             if !ch.cert_bytes.is_empty()
         {
             let cert = MoteCert::decode(&ch.cert_bytes)?;
@@ -856,19 +918,22 @@ impl Mote2DaemonHub {
                     issuer_pub: cert.issuer_pub,
                 },
                 None,
+                crate::openssh_compat::KeyPolicy::default(),
             )
         } else if let Some(ref sk) = ch.sk_auth {
             // Strict domain separation: hardware FIDO2 suite=3 ONLY matches authorized_sk_clients
             // with exact pubkey + application + required UP/UV flags (never plain ssh-ed25519).
-            let sk_ok = self.authorized_sk_clients.iter().any(|entry| {
-                ct_eq_32(&entry.pub_key, &ch.client_pub)
-                    && entry.application == sk.application
-                    && (!entry.require_up
-                        || (sk.flags & crate::openssh_compat::SK_FLAG_USER_PRESENCE) != 0)
-                    && (!entry.require_uv
-                        || (sk.flags & crate::openssh_compat::SK_FLAG_USER_VERIFIED) != 0)
-            });
-            if sk_ok {
+            let sk_matches = |entries: &[crate::openssh_compat::SkAuthorizedKey]| {
+                entries.iter().any(|entry| {
+                    ct_eq_32(&entry.pub_key, &ch.client_pub)
+                        && entry.application == sk.application
+                        && (!entry.require_up
+                            || (sk.flags & crate::openssh_compat::SK_FLAG_USER_PRESENCE) != 0)
+                        && (!entry.require_uv
+                            || (sk.flags & crate::openssh_compat::SK_FLAG_USER_VERIFIED) != 0)
+                })
+            };
+            let matched = if sk_matches(&self.authorized_sk_clients) {
                 let bound_user = self
                     .key_users
                     .iter()
@@ -877,9 +942,50 @@ impl Mote2DaemonHub {
                             && b.sk_application.as_deref() == Some(sk.application.as_str())
                     })
                     .map(|b| b.target_user.clone());
+                let policy = self
+                    .key_policies
+                    .iter()
+                    .find(|b| {
+                        ct_eq_32(&b.pub_key, &ch.client_pub)
+                            && b.sk_application.as_deref() == Some(sk.application.as_str())
+                    })
+                    .map(|b| b.policy.clone())
+                    .unwrap_or_default();
+                Some((bound_user, policy))
+            } else if let Some(lookup) = dynamic_lookup {
+                match lookup(&ch.client_pub) {
+                    Ok(dyn_parsed) if sk_matches(&dyn_parsed.sk_keys) => {
+                        let bound_user = dyn_parsed
+                            .key_users
+                            .iter()
+                            .find(|b| {
+                                ct_eq_32(&b.pub_key, &ch.client_pub)
+                                    && b.sk_application.as_deref() == Some(sk.application.as_str())
+                            })
+                            .map(|b| b.target_user.clone());
+                        let policy = dyn_parsed
+                            .key_policies
+                            .iter()
+                            .find(|b| {
+                                ct_eq_32(&b.pub_key, &ch.client_pub)
+                                    && b.sk_application.as_deref() == Some(sk.application.as_str())
+                            })
+                            .map(|b| b.policy.clone())
+                            .unwrap_or_default();
+                        Some((bound_user, policy))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((bound_user, policy)) = matched {
+                let eff_caps =
+                    (ch.requested_caps & (CAP_ALL_INTERACTIVE | CAP_READ_ONLY)) & !policy.cap_deny_mask();
+                let cmd_prefix = policy.command.clone().unwrap_or_default();
                 (
-                    ch.requested_caps & (CAP_ALL_INTERACTIVE | CAP_READ_ONLY),
-                    String::new(),
+                    eff_caps,
+                    cmd_prefix,
                     None,
                     crate::v03_ops::SessionAuthIdentity::SkEd25519 {
                         pub_key: ch.client_pub,
@@ -887,6 +993,7 @@ impl Mote2DaemonHub {
                         flags: sk.flags,
                     },
                     bound_user,
+                    policy,
                 )
             } else {
                 self.audit.append(
@@ -899,33 +1006,77 @@ impl Mote2DaemonHub {
                 );
                 return Err(Mote2CryptoError::UnauthorizedPeer);
             }
-        } else if self
-            .authorized_clients
-            .iter()
-            .any(|k| ct_eq_32(k, &ch.client_pub))
-        {
-            let bound_user = self
-                .key_users
-                .iter()
-                .find(|b| ct_eq_32(&b.pub_key, &ch.client_pub) && b.sk_application.is_none())
-                .map(|b| b.target_user.clone());
-            (
-                ch.requested_caps & (CAP_ALL_INTERACTIVE | CAP_READ_ONLY),
-                String::new(),
-                None,
-                crate::v03_ops::SessionAuthIdentity::Ed25519(ch.client_pub),
-                bound_user,
-            )
         } else {
-            self.audit.append(
-                &self.server_id,
-                now_us,
-                0,
-                "system",
-                "auth_denied",
-                "unauthorized client key",
-            );
-            return Err(Mote2CryptoError::UnauthorizedPeer);
+            let matched = if self
+                .authorized_clients
+                .iter()
+                .any(|k| ct_eq_32(k, &ch.client_pub))
+            {
+                let bound_user = self
+                    .key_users
+                    .iter()
+                    .find(|b| ct_eq_32(&b.pub_key, &ch.client_pub) && b.sk_application.is_none())
+                    .map(|b| b.target_user.clone());
+                let policy = self
+                    .key_policies
+                    .iter()
+                    .find(|b| ct_eq_32(&b.pub_key, &ch.client_pub) && b.sk_application.is_none())
+                    .map(|b| b.policy.clone())
+                    .unwrap_or_default();
+                Some((bound_user, policy))
+            } else if let Some(lookup) = dynamic_lookup {
+                match lookup(&ch.client_pub) {
+                    Ok(dyn_parsed)
+                        if dyn_parsed
+                            .ed_keys
+                            .iter()
+                            .any(|k| ct_eq_32(k, &ch.client_pub)) =>
+                    {
+                        let bound_user = dyn_parsed
+                            .key_users
+                            .iter()
+                            .find(|b| {
+                                ct_eq_32(&b.pub_key, &ch.client_pub) && b.sk_application.is_none()
+                            })
+                            .map(|b| b.target_user.clone());
+                        let policy = dyn_parsed
+                            .key_policies
+                            .iter()
+                            .find(|b| {
+                                ct_eq_32(&b.pub_key, &ch.client_pub) && b.sk_application.is_none()
+                            })
+                            .map(|b| b.policy.clone())
+                            .unwrap_or_default();
+                        Some((bound_user, policy))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((bound_user, policy)) = matched {
+                let eff_caps =
+                    (ch.requested_caps & (CAP_ALL_INTERACTIVE | CAP_READ_ONLY)) & !policy.cap_deny_mask();
+                let cmd_prefix = policy.command.clone().unwrap_or_default();
+                (
+                    eff_caps,
+                    cmd_prefix,
+                    None,
+                    crate::v03_ops::SessionAuthIdentity::Ed25519(ch.client_pub),
+                    bound_user,
+                    policy,
+                )
+            } else {
+                self.audit.append(
+                    &self.server_id,
+                    now_us,
+                    0,
+                    "system",
+                    "auth_denied",
+                    "unauthorized client key",
+                );
+                return Err(Mote2CryptoError::UnauthorizedPeer);
+            }
         };
 
         let srv_x = X25519Secret::from(*srv_x25519_seed);
@@ -976,6 +1127,7 @@ impl Mote2DaemonHub {
             granted_caps,
             allowed_cmd_prefix: allowed_prefix,
             target_user,
+            key_policy,
             cert_valid_before_s: cert_exp_opt,
             confirm_mac: Zeroizing::new(confirm_mac),
             created_us: now_us,
@@ -1086,6 +1238,7 @@ impl Mote2DaemonHub {
             granted_caps: p.granted_caps,
             allowed_cmd_prefix: p.allowed_cmd_prefix,
             target_user: p.target_user,
+            key_policy: p.key_policy,
             used_cert: p.cert_valid_before_s.is_some(),
             is_agent,
             last_seen_us: now_us,
@@ -1230,6 +1383,14 @@ impl Mote2DaemonHub {
                     return Err(Mote2CryptoError::CapabilityDenied);
                 }
             }
+            Mote2Frame::ExecSignal { req_id, .. } => {
+                if (caps & CAP_EXEC) == 0 || !self.clients[idx].open_execs.contains(req_id) {
+                    let d = fmt_tag_u64("exec_signal:", *req_id);
+                    self.audit
+                        .append(&self.server_id, now_us, cid, actor, "cap_denied", &d);
+                    return Err(Mote2CryptoError::CapabilityDenied);
+                }
+            }
             Mote2Frame::ChanOpen {
                 chan_id,
                 kind,
@@ -1255,6 +1416,24 @@ impl Mote2DaemonHub {
                     self.audit
                         .append(&self.server_id, now_us, cid, actor, "cap_denied", &d);
                     return Err(e);
+                }
+                if (*kind == CHAN_KIND_TCP_FWD || *kind == CHAN_KIND_REV_FWD)
+                    && !self.clients[idx]
+                        .key_policy
+                        .allows_forward_target(target_host, *target_port)
+                {
+                    let d = fmt_chan_target("permitopen:", target_host, *target_port);
+                    self.audit
+                        .append(&self.server_id, now_us, cid, actor, "policy_denied", &d);
+                    return Err(Mote2CryptoError::CapabilityDenied);
+                }
+                if *kind == CHAN_KIND_UNIX_FWD
+                    && !self.clients[idx].key_policy.permit_open.is_empty()
+                {
+                    let d = fmt_chan_target("permitopen:", target_host, *target_port);
+                    self.audit
+                        .append(&self.server_id, now_us, cid, actor, "policy_denied", &d);
+                    return Err(Mote2CryptoError::CapabilityDenied);
                 }
                 if self.clients[idx]
                     .open_channels

@@ -444,6 +444,8 @@ pub fn apply_strict_worker_sandbox() -> Result<(), String> {
 const IPC_MAGIC: &[u8; 4] = b"MPS1";
 const IPC_EXEC_STREAM_MAGIC: &[u8; 4] = b"MPS2";
 const IPC_PTY_MAGIC: &[u8; 4] = b"MPP1";
+/// Monitor <-> Worker IPC magic for dynamic `--authorized-keys-command` lookup under `--privsep`.
+pub const IPC_AUTH_CMD_MAGIC: &[u8; 4] = b"MAK1";
 const BOOTSTRAP_MAGIC: &[u8; 4] = b"MPB1";
 const MAX_IPC_CMD_LEN: usize = 4096;
 const MAX_IPC_USER_LEN: usize = 32;
@@ -466,7 +468,8 @@ const MAX_PTY_IPC_IN_BUF: usize = 65_536;
 // MPS2 full-duplex streaming exec IPC frame tags (Worker <-> Monitor)
 const EXEC_MSG_STDIN: u8 = 0x01;
 const EXEC_MSG_STDIN_EOF: u8 = 0x02;
-const EXEC_MSG_CLOSE: u8 = 0x03;
+const EXEC_MSG_SIGNAL: u8 = 0x03;
+const EXEC_MSG_CLOSE: u8 = 0x04;
 const EXEC_MSG_STDOUT: u8 = 0x81;
 const EXEC_MSG_STDERR: u8 = 0x82;
 const EXEC_MSG_STDOUT_EOF: u8 = 0x83;
@@ -1026,6 +1029,25 @@ impl BrokerExecStream {
         }
     }
 
+    pub fn send_signal(&mut self, sig: u8) -> io::Result<()> {
+        if !crate::mote2_features::is_valid_exec_signal(sig) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid exec signal code",
+            ));
+        }
+        if self.tx_closed || self.remote_eof || self.exit_code.is_some() {
+            return Ok(());
+        }
+        push_pty_ipc_frame(&mut self.tx_buf, EXEC_MSG_SIGNAL, &[sig]);
+        if flush_tx_buf(&mut self.conn, &mut self.tx_buf, &mut self.tx_off).is_err() {
+            self.tx_closed = true;
+            self.tx_buf.clear();
+            self.tx_off = 0;
+        }
+        Ok(())
+    }
+
     fn drain_buf(
         buf_vec: &mut Vec<u8>,
         off: &mut usize,
@@ -1287,25 +1309,27 @@ fn spawn_privsep_worker_inner(
         unsafe { libc::close(fds[1]) };
         drop(payload);
 
-        // Forward SIGHUP from the --privsep monitor parent to the worker child so
-        // `kill -HUP <monitor_pid>` hot-reloads authorized_keys instead of killing the monitor.
+        // Forward SIGHUP, SIGTERM, and SIGINT from the --privsep monitor parent to the worker
+        // child so reload (`kill -HUP`) and graceful drain (`kill -TERM` / `SIGINT`) work cleanly.
         static PRIVSEP_CHILD_PID: std::sync::atomic::AtomicI32 =
             std::sync::atomic::AtomicI32::new(0);
-        extern "C" fn forward_sighup_to_worker(_sig: libc::c_int) {
+        extern "C" fn forward_signal_to_worker(sig: libc::c_int) {
             let child = PRIVSEP_CHILD_PID.load(Ordering::Relaxed);
             if child > 0 {
                 unsafe {
-                    let _ = libc::kill(child, libc::SIGHUP);
+                    let _ = libc::kill(child, sig);
                 }
             }
         }
         PRIVSEP_CHILD_PID.store(pid, Ordering::Release);
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = forward_sighup_to_worker as *const () as usize;
+            sa.sa_sigaction = forward_signal_to_worker as *const () as usize;
             sa.sa_flags = libc::SA_RESTART;
             let _ = libc::sigemptyset(&mut sa.sa_mask);
             let _ = libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
+            let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+            let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
         }
 
         let mut status: libc::c_int = 0;
@@ -1652,6 +1676,60 @@ impl ExecBrokerClient {
             remote_eof: false,
             exit_code: None,
         })
+    }
+
+    /// Invoke the Monitor-pinned `--authorized-keys-command` over authenticated loopback `MAK1`
+    /// IPC (used inside the seccomp/Seatbelt-locked `--privsep` worker).
+    #[cold]
+    #[inline(never)]
+    pub fn run_authorized_keys_command(&self, client_pub: &[u8; 32]) -> Result<Vec<u8>, String> {
+        self.run_authorized_keys_command_inner(client_pub)
+            .map_err(fmt_rt_err)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_authorized_keys_command_inner(&self, client_pub: &[u8; 32]) -> Result<Vec<u8>, RtErr> {
+        if !self.addr.ip().is_loopback() || self.addr.port() == 0 {
+            return Err(RtErr::Msg("privsep broker must be loopback"));
+        }
+        let mut conn = TcpStream::connect_timeout(&self.addr, Duration::from_secs(5))
+            .map_err(|e| RtErr::Io("privsep auth-cmd broker", e))?;
+        let _ = conn.set_nodelay(true);
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = conn.set_write_timeout(Some(Duration::from_secs(5)));
+
+        conn.write_all(IPC_AUTH_CMD_MAGIC)
+            .and_then(|_| conn.write_all(&*self.token))
+            .and_then(|_| conn.write_all(client_pub))
+            .and_then(|_| conn.flush())
+            .map_err(|e| RtErr::Io("privsep auth-cmd broker", e))?;
+
+        let mut status = [0u8; 1];
+        conn.read_exact(&mut status)
+            .map_err(|e| RtErr::Io("privsep auth-cmd broker", e))?;
+        if status[0] != 0 {
+            let mut elen = [0u8; 4];
+            conn.read_exact(&mut elen)
+                .map_err(|e| RtErr::Io("privsep auth-cmd broker", e))?;
+            let n = (u32::from_le_bytes(elen) as usize).min(1024);
+            let mut eb = vec![0u8; n];
+            conn.read_exact(&mut eb)
+                .map_err(|e| RtErr::Io("privsep auth-cmd broker", e))?;
+            return Err(RtErr::Owned(String::from_utf8_lossy(&eb).into_owned()));
+        }
+
+        let mut olen = [0u8; 4];
+        conn.read_exact(&mut olen)
+            .map_err(|e| RtErr::Io("privsep auth-cmd broker", e))?;
+        let out_len = u32::from_le_bytes(olen) as usize;
+        if out_len > crate::v03_ops::MAX_AUTH_CMD_STDOUT {
+            return Err(RtErr::Msg("authorized-keys-command stdout exceeded 256 KiB limit"));
+        }
+        let mut out = vec![0u8; out_len];
+        conn.read_exact(&mut out)
+            .map_err(|e| RtErr::Io("privsep auth-cmd broker", e))?;
+        Ok(out)
     }
 }
 
@@ -2006,6 +2084,14 @@ fn handle_exec_stream_broker_req(
                                         proc.close_stdin();
                                         child_stdin_closed = true;
                                     }
+                                }
+                                EXEC_MSG_SIGNAL if len == 1 => {
+                                    let sig = rx_buf[start];
+                                    if !crate::mote2_features::is_valid_exec_signal(sig) {
+                                        closed = true;
+                                        break;
+                                    }
+                                    let _ = proc.send_signal(sig);
                                 }
                                 EXEC_MSG_CLOSE if len == 0 => {
                                     closed = true;
@@ -2555,10 +2641,46 @@ fn handle_pty_broker_req(
 
 #[cold]
 #[inline(never)]
+fn handle_auth_cmd_broker_req(
+    mut conn: TcpStream,
+    expected_token: &[u8; 32],
+    auth_cmd: Option<&crate::v03_ops::AuthCmdConfig>,
+    allow_root_users: bool,
+    deadline: Instant,
+) {
+    let mut hdr = [0u8; 32 + 32];
+    if !read_exact_deadline(&mut conn, &mut hdr, deadline) {
+        return;
+    }
+    let mut tok = Zeroizing::new([0u8; 32]);
+    tok.copy_from_slice(&hdr[0..32]);
+    if !ct_eq_32(&tok, expected_token) {
+        return;
+    }
+    let Some(cfg) = auth_cmd else {
+        write_broker_err(&mut conn, "authorized-keys-command not configured on monitor");
+        return;
+    };
+    let client_pub: [u8; 32] = hdr[32..64].try_into().unwrap();
+    match crate::v03_ops::execute_authorized_keys_command(cfg, &client_pub, allow_root_users) {
+        Ok(out) => {
+            let _ = conn.write_all(&[0u8]);
+            let _ = conn.write_all(&(out.len() as u32).to_le_bytes());
+            let _ = conn.write_all(&out);
+            let _ = conn.flush();
+        }
+        Err(msg) => write_broker_err(&mut conn, &msg),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn handle_broker_conn(
     mut conn: TcpStream,
     expected_token: &[u8; 32],
     monitor_shell: &str,
+    auth_cmd: Option<&crate::v03_ops::AuthCmdConfig>,
     allow_root_users: bool,
     exec_active: &Arc<AtomicUsize>,
     pty_active: &Arc<AtomicUsize>,
@@ -2604,6 +2726,12 @@ fn handle_broker_conn(
             stop,
             deadline,
         );
+    } else if &magic == IPC_AUTH_CMD_MAGIC {
+        let Some(_exec_slot) = ActiveSlotGuard::try_acquire(exec_active, MAX_BROKER_CONNS) else {
+            write_broker_err(&mut conn, "privsep auth-cmd broker concurrency limit reached");
+            return;
+        };
+        handle_auth_cmd_broker_req(conn, expected_token, auth_cmd, allow_root_users, deadline);
     }
 }
 
@@ -2633,7 +2761,18 @@ pub fn spawn_privsep_broker_with_options(
     monitor_shell: String,
     allow_root_users: bool,
 ) -> Result<(ExecBrokerClient, std::thread::JoinHandle<()>), String> {
-    spawn_privsep_broker_inner(stop, monitor_shell, allow_root_users).map_err(fmt_rt_err)
+    spawn_privsep_broker_full(stop, monitor_shell, allow_root_users, None)
+}
+
+/// Start the Monitor-side authenticated `exec` + `pty` + `MAK1` (`--authorized-keys-command`) broker.
+#[inline(never)]
+pub fn spawn_privsep_broker_full(
+    stop: Arc<AtomicBool>,
+    monitor_shell: String,
+    allow_root_users: bool,
+    auth_cmd: Option<crate::v03_ops::AuthCmdConfig>,
+) -> Result<(ExecBrokerClient, std::thread::JoinHandle<()>), String> {
+    spawn_privsep_broker_inner(stop, monitor_shell, allow_root_users, auth_cmd).map_err(fmt_rt_err)
 }
 
 #[cold]
@@ -2642,6 +2781,7 @@ fn spawn_privsep_broker_inner(
     stop: Arc<AtomicBool>,
     monitor_shell: String,
     allow_root_users: bool,
+    auth_cmd: Option<crate::v03_ops::AuthCmdConfig>,
 ) -> Result<(ExecBrokerClient, std::thread::JoinHandle<()>), RtErr> {
     ignore_sigpipe();
     let token = Zeroizing::new(random_bytes::<32>()?);
@@ -2663,6 +2803,7 @@ fn spawn_privsep_broker_inner(
     let exec_active = Arc::new(AtomicUsize::new(0));
     let pty_active = Arc::new(AtomicUsize::new(0));
     let shell_arc = Arc::new(monitor_shell);
+    let auth_cmd_arc = Arc::new(auth_cmd);
     let h = std::thread::spawn(move || {
         while !stop.load(Ordering::Relaxed) {
             match listener.accept() {
@@ -2682,10 +2823,20 @@ fn spawn_privsep_broker_inner(
                     let ea = exec_active.clone();
                     let pa = pty_active.clone();
                     let sh = shell_arc.clone();
+                    let ac = auth_cmd_arc.clone();
                     let st = stop.clone();
                     std::thread::spawn(move || {
                         let _slot = slot;
-                        handle_broker_conn(conn, &t, &sh, allow_root_users, &ea, &pa, &st);
+                        handle_broker_conn(
+                            conn,
+                            &t,
+                            &sh,
+                            ac.as_ref().as_ref(),
+                            allow_root_users,
+                            &ea,
+                            &pa,
+                            &st,
+                        );
                     });
                 }
                 Err(e) if is_would_block(&e) => {

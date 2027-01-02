@@ -320,8 +320,8 @@ pub fn print_main_help() {
 
 {b}FILES & TUNNELS{r}
   {c}cp{r} [-r|--resume] <src> <dst>  Encrypted, SHA-256 verified streaming file / dir copy {d}(unlimited){r}
-  {c}forward{r} -L|-R|-D <spec> <h>   Local, remote, Unix socket, or SOCKS5 forwarding
-  {c}mote -N -L|-R|-D <spec> <h>{r}   Inline tunnel-only forwarding shorthand {d}(no remote shell){r}
+  {c}forward{r} -L|-R|-D <spec> ... <h>  Local, remote, Unix socket, or SOCKS5 forwarding {d}(repeatable){r}
+  {c}mote -N -L|-R|-D <spec> ... <h>{r}  Inline multi-forward tunnel mode {d}(no remote shell){r}
 
 {b}COLLABORATION & BLOBS{r}
   {c}attach{r} -s <name> <host>       Live read-only observation {d}(--read-only, --json){r}
@@ -477,13 +477,13 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
 {b}mote forward{r} — Encrypted TCP, Unix socket, and SOCKS5 port forwarding
 
 {b}USAGE{r}
-  {c}mote forward{r} -L [bind:]port:dst:dstport [opts] <host[:port]>
+  {c}mote forward{r} -L [bind:]port:dst:dstport [-L|-R|-D ...] [opts] <host[:port]>
   {c}mote forward{r} -L /local.sock:/remote.sock [opts] <host[:port]>
   {c}mote forward{r} -R [bind:]port:dst:dstport [opts] <host[:port]>
   {c}mote forward{r} -D [bind:]port [opts] <host[:port]>
 
 {b}NOTES{r}
-  • Inline syntax `mote [-N] -L|-R|-D <spec> <host>` is equivalent (no remote shell).
+  • Multiple `-L`, `-R`, and `-D` specs may be combined in one invocation (inline `mote [-N] -L ... -R ... -D ... <host>` is equivalent).
   • Supports `--batch`, `-q`/`--quiet`, `--connect-timeout <secs>`, and `-o <Key=Value>`.
   • `-R` keeps the remote listener open across multiple sequential and concurrent connections with keepalives."
         )),
@@ -511,18 +511,21 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
 {b}mote daemon{r} — Multi-session post-quantum Mote server
 
 {b}USAGE{r}
-  {c}mote daemon{r} --host-key <file> [--auth <file>] [--trusted-ca <file>] [options]
+  {c}mote daemon{r} --host-key <file> [--auth <file>] [--trusted-ca <file>] [--authorized-keys-command <path>] [options]
 
 {b}OPTIONS{r}
   {c}-k, --host-key <file>{r}       Server Ed25519 host private key {d}(alias: --key){r}
-  {c}-a, --auth <file>{r}           Authorized client public keys {d}(at least --auth or --trusted-ca required){r}
+  {c}-a, --auth <file>{r}           Authorized client public keys {d}(supports user=, permitopen=, no-pty, no-port-forwarding, no-bulk-cp, command=){r}
   {c}--trusted-ca <file>{r}         Trusted CA public key(s) for certs & grants {d}(alias: --ca){r}
+  {c}--authorized-keys-command <path>{r}  Dynamic key lookup executable {d}(direct exec, 5s timeout, 30s cache, MAK1 under --privsep){r}
+  {c}--authorized-keys-command-user <user>{r}  Run `--authorized-keys-command` as this Unix user
   {c}--listen-udp <ip:port>{r}      Interactive roaming UDP listener {d}(alias: --udp, default 0.0.0.0:4242){r}
   {c}--listen-tcp <ip:port>{r}      Exec/cp/forward/fallback TCP listener {d}(alias: --tcp, default 0.0.0.0:4443){r}
   {c}--no-udp{r} / {c}--no-tcp{r}         Disable UDP or TCP listener {d}(cannot disable both){r}
   {c}--audit-log <jsonl>{r}         Ed25519 hash-chained signed event log
   {c}--sandbox{r}                   Single-process seccomp-bpf denylist hardening
-  {c}--privsep{r}                   Multi-process isolation (Monitor exec+PTY broker + locked no-exec/no-fork worker)
+  {c}--privsep{r}                   Multi-process isolation (Monitor exec+PTY+MAK1 broker + locked no-exec/no-fork worker)
+  {c}--drain-timeout <secs>{r}      Graceful shutdown drain timeout on SIGTERM/SIGINT {d}(default 10, range 0..=300){r}
   {c}--allow-root-users{r}          Permit `user=root` entries in authorized_keys (denied by default)
   {c}--max-cp-bytes <bytes>{r}      Optional per-transfer byte quota for `mote cp` / `cp -r` {d}(0 or omitted = unlimited){r}
   {c}--run-as <user>{r}             Drop privileges after binding sockets {d}(not combinable with --privsep){r}

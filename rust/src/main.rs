@@ -17,7 +17,8 @@ use mote::daemon::{
     run_cp_dir_download, run_cp_dir_upload, run_cp_download_resume_with_cert,
     run_cp_download_with_cert, run_cp_upload_resume_with_cert, run_cp_upload_with_cert,
     run_daemon_with_options, run_live_tcp_client_with_cert, run_local_port_forward_with_cert,
-    run_remote_port_forward_with_cert, DaemonConfig, DaemonOptions,
+    run_remote_port_forward_with_cert, DaemonConfig, DaemonOptions, DaemonShutdownSignalGuard,
+    DEFAULT_DRAIN_TIMEOUT_SECS, MAX_DRAIN_TIMEOUT_SECS,
 };
 use mote::dict::compress_raw_no_dict;
 use mote::mote2_crypto::{Mote2CryptoError, MoteCert, CAP_READ_ONLY};
@@ -42,7 +43,7 @@ use mote::openssh_compat::{
     OpenSshError,
 };
 use mote::privsep::{
-    read_privsep_bootstrap_from_stdin, spawn_privsep_broker_with_options, spawn_privsep_worker,
+    read_privsep_bootstrap_from_stdin, spawn_privsep_broker_full, spawn_privsep_worker,
 };
 use mote::pty_sys::resolve_default_shell;
 use mote::runtime::{
@@ -53,7 +54,7 @@ use mote::v03_ops::{
     apply_process_hardening, fmt_sock_addr, format_caps_mask, issue_cert_to_file, load_cert_file,
     load_subject_pubkey, open_proxy_jump_tunnel, parse_caps_csv, probe_server_pub_tcp,
     push_u64_str, run_raw_pty_client, run_socks5_proxy, run_unix_socket_forward,
-    tofu_confirm_and_save, verify_audit_jsonl,
+    tofu_confirm_and_save, verify_audit_jsonl, AuthCmdConfig,
 };
 use mote::varint::{hex_encode, CodecError};
 use mote::vt::VirtualTerminal;
@@ -1010,67 +1011,210 @@ fn print_usage() {
     print_main_help();
 }
 
+enum ForwardSpec {
+    LocalTcp {
+        bind_addr: SocketAddr,
+        dst_host: String,
+        dst_port: u16,
+    },
+    LocalUnix {
+        local_sock: String,
+        remote_sock: String,
+    },
+    RemoteTcp {
+        bind_ip: String,
+        bind_port: u16,
+        dst_host: String,
+        dst_port: u16,
+    },
+    Socks5 {
+        bind_addr: SocketAddr,
+    },
+}
+
+#[cold]
+#[inline(never)]
+fn parse_forward_specs(raw: &[(char, &str)]) -> Result<Vec<ForwardSpec>, CliErr> {
+    if raw.is_empty() {
+        return Err(CliErr::Msg("specify at least one -L, -R, or -D forward spec"));
+    }
+    if raw.len() > 64 {
+        return Err(CliErr::Msg("too many port forwards in one invocation (max 64)"));
+    }
+    let mut specs = Vec::with_capacity(raw.len());
+    for &(kind, spec) in raw {
+        match kind {
+            'D' => {
+                let bind_addr = parse_socks_bind(spec)?;
+                specs.push(ForwardSpec::Socks5 { bind_addr });
+            }
+            'L' => {
+                if let Some((lsock, rsock)) = split_unix_fwd_spec(spec) {
+                    if lsock.len() > 104
+                        || rsock.len() > 104
+                        || lsock.bytes().any(|b| b == 0)
+                        || rsock.bytes().any(|b| b == 0)
+                    {
+                        return Err(CliErr::Msg("invalid Unix socket forward spec"));
+                    }
+                    specs.push(ForwardSpec::LocalUnix {
+                        local_sock: lsock.to_owned(),
+                        remote_sock: rsock.to_owned(),
+                    });
+                } else {
+                    let (bip, bp, dh, dp) = parse_fwd_spec(spec)?;
+                    let bind_addr = parse_sock_addr(&format_host_port(&bip, bp))?;
+                    specs.push(ForwardSpec::LocalTcp {
+                        bind_addr,
+                        dst_host: dh,
+                        dst_port: dp,
+                    });
+                }
+            }
+            'R' => {
+                let (bip, bp, dh, dp) = parse_fwd_spec(spec)?;
+                specs.push(ForwardSpec::RemoteTcp {
+                    bind_ip: bip,
+                    bind_port: bp,
+                    dst_host: dh,
+                    dst_port: dp,
+                });
+            }
+            _ => return Err(CliErr::Msg("invalid forward flag")),
+        }
+    }
+    Ok(specs)
+}
+
+static FWD_SIG_STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_fwd_stop_sig(_sig: libc::c_int) {
+    FWD_SIG_STOP.store(true, std::sync::atomic::Ordering::Release);
+}
+
+struct FwdSignalGuard {
+    #[cfg(unix)]
+    old_int: libc::sigaction,
+    #[cfg(unix)]
+    old_term: libc::sigaction,
+}
+
+impl FwdSignalGuard {
+    fn install() -> Self {
+        FWD_SIG_STOP.store(false, std::sync::atomic::Ordering::Release);
+        #[cfg(unix)]
+        unsafe {
+            let mut sa: libc::sigaction = core::mem::zeroed();
+            sa.sa_sigaction = handle_fwd_stop_sig as *const () as usize;
+            sa.sa_flags = libc::SA_RESTART;
+            let _ = libc::sigemptyset(&mut sa.sa_mask);
+            let mut old_int: libc::sigaction = core::mem::zeroed();
+            let mut old_term: libc::sigaction = core::mem::zeroed();
+            let _ = libc::sigaction(libc::SIGINT, &sa, &mut old_int);
+            let _ = libc::sigaction(libc::SIGTERM, &sa, &mut old_term);
+            Self { old_int, old_term }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for FwdSignalGuard {
+    fn drop(&mut self) {
+        FWD_SIG_STOP.store(false, std::sync::atomic::Ordering::Release);
+        #[cfg(unix)]
+        unsafe {
+            let _ = libc::sigaction(libc::SIGINT, &self.old_int, core::ptr::null_mut());
+            let _ = libc::sigaction(libc::SIGTERM, &self.old_term, core::ptr::null_mut());
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn run_forward_resolved(
-    local_spec: Option<&str>,
-    remote_spec: Option<&str>,
-    socks_spec: Option<&str>,
+    raw_forwards: &[(char, &str)],
     host_arg: &str,
     opts: &CommonSshOpts,
 ) -> Result<ExitCode, CliErr> {
+    ignore_sigpipe();
+    let specs = parse_forward_specs(raw_forwards)?;
     let (r, target, _jump) = resolve_with_jump(host_arg, 4443, opts)?;
+    let _sig_guard = FwdSignalGuard::install();
     let stop = Arc::new(AtomicBool::new(false));
-    if let Some(ds) = socks_spec {
-        let bind_addr = parse_socks_bind(ds)?;
-        run_socks5_proxy(
-            bind_addr,
-            &target,
-            &r.key_or_agent,
-            r.server_pub,
-            &r.cert_bytes,
-            stop,
-        )?;
-    } else if let Some(ls) = local_spec {
-        if let Some((lsock, rsock)) = split_unix_fwd_spec(ls) {
-            run_unix_socket_forward(
-                lsock,
-                rsock,
-                &target,
-                &r.key_or_agent,
-                r.server_pub,
-                &r.cert_bytes,
-                stop,
-            )?;
-        } else {
-            let (bip, bp, dh, dp) = parse_fwd_spec(ls)?;
-            let bind_addr = parse_sock_addr(&format_host_port(&bip, bp))?;
-            run_local_port_forward_with_cert(
-                bind_addr,
-                &dh,
-                dp,
-                &target,
-                &r.key_or_agent,
-                r.server_pub,
-                &r.cert_bytes,
-                stop,
-            )?;
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let total = specs.len();
+    let mut handles = Vec::with_capacity(total);
+
+    for spec in specs {
+        let tgt = target.clone();
+        let ka = r.key_or_agent.clone();
+        let spub = r.server_pub;
+        let cert = r.cert_bytes.clone();
+        let st = stop.clone();
+        let done_tx = tx.clone();
+        handles.push(std::thread::spawn(move || {
+            let res = match spec {
+                ForwardSpec::Socks5 { bind_addr } => {
+                    run_socks5_proxy(bind_addr, &tgt, &ka, spub, &cert, st)
+                }
+                ForwardSpec::LocalUnix {
+                    local_sock,
+                    remote_sock,
+                } => run_unix_socket_forward(&local_sock, &remote_sock, &tgt, &ka, spub, &cert, st),
+                ForwardSpec::LocalTcp {
+                    bind_addr,
+                    dst_host,
+                    dst_port,
+                } => run_local_port_forward_with_cert(
+                    bind_addr, &dst_host, dst_port, &tgt, &ka, spub, &cert, st,
+                ),
+                ForwardSpec::RemoteTcp {
+                    bind_ip,
+                    bind_port,
+                    dst_host,
+                    dst_port,
+                } => run_remote_port_forward_with_cert(
+                    &bind_ip, bind_port, &dst_host, dst_port, &tgt, &ka, spub, &cert, st,
+                ),
+            };
+            let _ = done_tx.send(res);
+        }));
+    }
+    drop(tx);
+
+    let mut completed = 0usize;
+    let mut fatal_err: Option<String> = None;
+    while completed < total {
+        if FWD_SIG_STOP.load(std::sync::atomic::Ordering::Acquire) {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            break;
         }
-    } else if let Some(rs) = remote_spec {
-        let (bip, bp, dh, dp) = parse_fwd_spec(rs)?;
-        run_remote_port_forward_with_cert(
-            &bip,
-            bp,
-            &dh,
-            dp,
-            &target,
-            &r.key_or_agent,
-            r.server_pub,
-            &r.cert_bytes,
-            stop,
-        )?;
-    } else {
-        return Err(CliErr::Msg("specify -L, -R, or -D"));
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(Ok(())) => {
+                completed += 1;
+            }
+            Ok(Err(e)) => {
+                if fatal_err.is_none() {
+                    fatal_err = Some(e);
+                }
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    for h in handles {
+        let _ = h.join();
+    }
+    if let Some(err) = fatal_err {
+        return Err(CliErr::Owned(err));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1084,15 +1228,18 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
     let mut key_path: Option<&str> = None;
     let mut auth_path: Option<&str> = None;
     let mut ca_path: Option<&str> = None;
+    let mut auth_cmd_path: Option<PathBuf> = None;
+    let mut auth_cmd_user: Option<String> = None;
     let mut audit_log_path: Option<PathBuf> = None;
     let mut run_as_user: Option<String> = None;
     let mut sandbox = false;
     let mut privsep = false;
     let mut allow_root_users = false;
     let mut max_cp_bytes: Option<u64> = None;
+    let mut drain_timeout_secs: u64 = DEFAULT_DRAIN_TIMEOUT_SECS;
     let mut shell = resolve_default_shell();
 
-    let usage = "usage: mote daemon --host-key <f> [--auth <f>] [--trusted-ca <f>]";
+    let usage = "usage: mote daemon --host-key <f> [--auth <f>] [--trusted-ca <f>] [--authorized-keys-command <path>]";
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1109,6 +1256,12 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
             "--key" | "--host-key" | "-k" => key_path = Some(next_opt(args, &mut i)?),
             "--auth" | "-a" => auth_path = Some(next_opt(args, &mut i)?),
             "--ca" | "--trusted-ca" => ca_path = Some(next_opt(args, &mut i)?),
+            "--authorized-keys-command" => {
+                auth_cmd_path = Some(PathBuf::from(next_opt(args, &mut i)?));
+            }
+            "--authorized-keys-command-user" => {
+                auth_cmd_user = Some(next_opt(args, &mut i)?.to_owned());
+            }
             "--audit-log" => audit_log_path = Some(PathBuf::from(next_opt(args, &mut i)?)),
             "--run-as" => run_as_user = Some(next_opt(args, &mut i)?.to_owned()),
             "--sandbox" => {
@@ -1130,14 +1283,47 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
                 })?;
                 max_cp_bytes = if parsed == 0 { None } else { Some(parsed) };
             }
+            "--drain-timeout" => {
+                let raw = next_opt(args, &mut i)?;
+                let parsed: u64 = raw.parse().map_err(|_| {
+                    CliErr::Msg("--drain-timeout requires an integer number of seconds (0..=300)")
+                })?;
+                if parsed > MAX_DRAIN_TIMEOUT_SECS {
+                    return Err(CliErr::Msg(
+                        "--drain-timeout must be between 0 and 300 seconds",
+                    ));
+                }
+                drain_timeout_secs = parsed;
+            }
             "--shell" => shell = next_opt(args, &mut i)?.to_owned(),
             _ => return Err(CliErr::Msg(usage)),
         }
     }
     let kp = key_path.ok_or(usage)?;
-    if auth_path.is_none() && ca_path.is_none() {
+    if auth_cmd_user.is_some() && auth_cmd_path.is_none() {
         return Err(CliErr::Msg(
-            "daemon requires --auth <f> and/or --trusted-ca <f>",
+            "--authorized-keys-command-user requires --authorized-keys-command",
+        ));
+    }
+    let auth_cmd = if let Some(cmd_path) = auth_cmd_path {
+        if !cmd_path.is_absolute() {
+            return Err(CliErr::Msg(
+                "--authorized-keys-command must be an absolute path",
+            ));
+        }
+        if let Some(ref u) = auth_cmd_user {
+            mote::openssh_compat::validate_target_os_user(u, allow_root_users)?;
+        }
+        Some(AuthCmdConfig {
+            command: cmd_path,
+            user: auth_cmd_user,
+        })
+    } else {
+        None
+    };
+    if auth_path.is_none() && ca_path.is_none() && auth_cmd.is_none() {
+        return Err(CliErr::Msg(
+            "daemon requires --auth <f>, --trusted-ca <f>, and/or --authorized-keys-command <path>",
         ));
     }
     if udp_bind.is_none() && tcp_bind.is_none() {
@@ -1156,14 +1342,18 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
         ));
     }
 
-    // Monitor parent process for `--privsep`: disables core dumps, starts the Monitor exec+PTY
-    // broker with the configured shell, and launches an isolated worker receiving credentials over
-    // an anonymous stdin pipe (never in env or argv).
+    // Monitor parent process for `--privsep`: disables core dumps, starts the Monitor exec+PTY+MAK1
+    // broker with the configured shell & auth command, and launches an isolated worker receiving
+    // credentials over an anonymous stdin pipe (never in env or argv).
     if privsep && !is_privsep_worker {
         apply_process_hardening(false)?;
         let stop = Arc::new(AtomicBool::new(false));
-        let (broker_client, broker_h) =
-            spawn_privsep_broker_with_options(stop.clone(), shell.clone(), allow_root_users)?;
+        let (broker_client, broker_h) = spawn_privsep_broker_full(
+            stop.clone(),
+            shell.clone(),
+            allow_root_users,
+            auth_cmd,
+        )?;
         let code = spawn_privsep_worker(args, &broker_client)?;
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = broker_h.join();
@@ -1177,17 +1367,23 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
     };
 
     let srv_id = load_identity_any(kp)?;
-    let (auth, auth_sk, key_users) = match auth_path {
+    let (auth, auth_sk, key_users, key_policies) = match auth_path {
         Some(ap) => {
             let parsed = load_authorized_keys_with_users(ap, allow_root_users)?;
-            (parsed.ed_keys, parsed.sk_keys, parsed.key_users)
+            (
+                parsed.ed_keys,
+                parsed.sk_keys,
+                parsed.key_users,
+                parsed.key_policies,
+            )
         }
-        None => (Vec::new(), Vec::new(), Vec::new()),
+        None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
     };
     let cas = match ca_path {
         Some(cp) => load_authorized_keys_any(cp)?,
         None => Vec::new(),
     };
+    let _shutdown_guard = DaemonShutdownSignalGuard::install();
     run_daemon_with_options(
         DaemonConfig {
             udp_bind,
@@ -1201,15 +1397,18 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
         DaemonOptions {
             authorized_sk_clients: auth_sk,
             key_users,
+            key_policies,
             allow_root_users,
             auth_path: auth_path.map(PathBuf::from),
             ca_path: ca_path.map(PathBuf::from),
+            authorized_keys_command: auth_cmd,
             audit_log_path,
             run_as_user,
             sandbox,
             strict_worker_sandbox: is_privsep_worker,
             exec_broker,
             max_cp_bytes,
+            drain_timeout_secs: Some(drain_timeout_secs),
         },
     )?;
     Ok(ExitCode::SUCCESS)
@@ -1508,12 +1707,10 @@ fn cmd_cp(args: &[String]) -> Result<ExitCode, CliErr> {
 #[inline(never)]
 fn cmd_forward(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut opts = CommonSshOpts::default();
-    let mut local_spec: Option<&str> = None;
-    let mut remote_spec: Option<&str> = None;
-    let mut socks_spec: Option<&str> = None;
+    let mut forwards: Vec<(char, &str)> = Vec::new();
     let mut host_arg: Option<&str> = None;
 
-    let usage = "usage: mote forward -L|-R|-D <spec> <host[:port]>";
+    let usage = "usage: mote forward -L|-R|-D <spec> [-L|-R|-D <spec> ...] <host[:port]>";
     let mut i = 0;
     while i < args.len() {
         if opts.try_consume(args, &mut i)? {
@@ -1524,22 +1721,13 @@ fn cmd_forward(args: &[String]) -> Result<ExitCode, CliErr> {
                 i += 1;
             }
             "-L" => {
-                if local_spec.is_some() || remote_spec.is_some() || socks_spec.is_some() {
-                    return Err(CliErr::Msg("specify only one of -L, -R, or -D per invocation"));
-                }
-                local_spec = Some(next_opt(args, &mut i)?);
+                forwards.push(('L', next_opt(args, &mut i)?));
             }
             "-R" => {
-                if local_spec.is_some() || remote_spec.is_some() || socks_spec.is_some() {
-                    return Err(CliErr::Msg("specify only one of -L, -R, or -D per invocation"));
-                }
-                remote_spec = Some(next_opt(args, &mut i)?);
+                forwards.push(('R', next_opt(args, &mut i)?));
             }
             "-D" => {
-                if local_spec.is_some() || remote_spec.is_some() || socks_spec.is_some() {
-                    return Err(CliErr::Msg("specify only one of -L, -R, or -D per invocation"));
-                }
-                socks_spec = Some(next_opt(args, &mut i)?);
+                forwards.push(('D', next_opt(args, &mut i)?));
             }
             other if host_arg.is_none() => {
                 host_arg = Some(other);
@@ -1549,7 +1737,7 @@ fn cmd_forward(args: &[String]) -> Result<ExitCode, CliErr> {
         }
     }
     let host = host_arg.ok_or(usage)?;
-    run_forward_resolved(local_spec, remote_spec, socks_spec, host, &opts)
+    run_forward_resolved(&forwards, host, &opts)
 }
 
 #[cold]
@@ -1673,9 +1861,7 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut raw_pty = false;
     let mut no_remote_cmd = false;
     let mut session_opt: Option<&str> = None;
-    let mut local_fwd: Option<&str> = None;
-    let mut remote_fwd: Option<&str> = None;
-    let mut socks_fwd: Option<&str> = None;
+    let mut forwards: Vec<(char, &str)> = Vec::new();
     let mut host_arg: Option<&str> = None;
     let mut cmd_parts: Vec<&str> = Vec::new();
     let mut after_sep = false;
@@ -1710,22 +1896,13 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
             }
             "-s" | "--session" => session_opt = Some(next_opt(args, &mut i)?),
             "-L" => {
-                if local_fwd.is_some() || remote_fwd.is_some() || socks_fwd.is_some() {
-                    return Err(CliErr::Msg("specify only one of -L, -R, or -D per invocation"));
-                }
-                local_fwd = Some(next_opt(args, &mut i)?);
+                forwards.push(('L', next_opt(args, &mut i)?));
             }
             "-R" => {
-                if local_fwd.is_some() || remote_fwd.is_some() || socks_fwd.is_some() {
-                    return Err(CliErr::Msg("specify only one of -L, -R, or -D per invocation"));
-                }
-                remote_fwd = Some(next_opt(args, &mut i)?);
+                forwards.push(('R', next_opt(args, &mut i)?));
             }
             "-D" => {
-                if local_fwd.is_some() || remote_fwd.is_some() || socks_fwd.is_some() {
-                    return Err(CliErr::Msg("specify only one of -L, -R, or -D per invocation"));
-                }
-                socks_fwd = Some(next_opt(args, &mut i)?);
+                forwards.push(('D', next_opt(args, &mut i)?));
             }
             "-h" | "--help" => {
                 print_usage();
@@ -1750,7 +1927,7 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
         print_usage();
         return Ok(ExitCode::from(2));
     };
-    let has_fwd = local_fwd.is_some() || remote_fwd.is_some() || socks_fwd.is_some();
+    let has_fwd = !forwards.is_empty();
     let is_exec = !cmd_parts.is_empty();
     let has_explicit_session = session_opt.is_some();
     let session = session_opt.unwrap_or("main");
@@ -1796,7 +1973,7 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
     }
     opts.validate_and_activate()?;
     if has_fwd {
-        return run_forward_resolved(local_fwd, remote_fwd, socks_fwd, harg, &opts);
+        return run_forward_resolved(&forwards, harg, &opts);
     }
 
     let use_tcp = is_exec || force_tcp || opts.jump.is_some();

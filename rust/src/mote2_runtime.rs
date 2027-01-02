@@ -27,16 +27,16 @@ use crate::mote2_crypto::{
 };
 use crate::mote2_features::{
     decode_mote2_frame, encode_mote2_frame, format_agent_record_json, Mote2DaemonHub, Mote2Frame,
-    TcpFrameBuffer, MAX_BLOB_SIZE, MAX_TCP_EXT_DATA, OWNER_HUMAN, STREAM_STDERR, STREAM_STDIN,
-    STREAM_STDOUT, V2_FRAME_EXEC_DATA,
+    TcpFrameBuffer, EXEC_SIG_HUP, EXEC_SIG_INT, EXEC_SIG_KILL, EXEC_SIG_TERM, MAX_BLOB_SIZE,
+    MAX_TCP_EXT_DATA, OWNER_HUMAN, STREAM_STDERR, STREAM_STDIN, STREAM_STDOUT, V2_FRAME_EXEC_DATA,
 };
 use crate::openssh_compat::{
     format_openssh_ed25519_pub, parse_authorized_keys_all, parse_authorized_keys_mixed,
     parse_authorized_keys_with_users, parse_openssh_ed25519_private_key_prompt,
     parse_openssh_sk_ed25519_key_handle_pub, parse_openssh_sk_ed25519_pub, parse_target_spec,
     resolve_host_addr, resolve_ssh_config, ssh_agent_list_identities, ssh_agent_sign_ed25519,
-    ssh_agent_sign_sk_ed25519, verify_known_hosts, AgentIdentity, KeyUserBinding, OpenSshError,
-    ParsedAuthorizedKeys, SkAuthorizedKey, SkEd25519PubKey,
+    ssh_agent_sign_sk_ed25519, verify_known_hosts, AgentIdentity, KeyPolicy, KeyPolicyBinding,
+    KeyUserBinding, OpenSshError, ParsedAuthorizedKeys, SkAuthorizedKey, SkEd25519PubKey,
 };
 use crate::session::ProtocolError;
 use crate::varint::{encode_varint, hex_decode_32, CodecError};
@@ -996,6 +996,38 @@ mod exec_sys {
             Self::read_pipe_fd(&mut self.stderr_fd, buf)
         }
 
+        pub(crate) fn send_signal(&self, sig: u8) -> io::Result<()> {
+            if self.reaped || self.exit_code.is_some() {
+                return Ok(());
+            }
+            let signo = match sig {
+                EXEC_SIG_INT => libc::SIGINT,
+                EXEC_SIG_TERM => libc::SIGTERM,
+                EXEC_SIG_HUP => libc::SIGHUP,
+                EXEC_SIG_KILL => libc::SIGKILL,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid exec signal code",
+                    ));
+                }
+            };
+            // Signal the child's entire process group (pgid == pid via setpgid(0, 0)).
+            let rc = unsafe { libc::killpg(self.pid, signo) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ESRCH) {
+                    let rc2 = unsafe { libc::kill(self.pid, signo) };
+                    if rc2 != 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                        return Err(io::Error::last_os_error());
+                    }
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+
         pub(crate) fn try_wait(&mut self) -> Option<u32> {
             if let Some(code) = self.exit_code {
                 return Some(code);
@@ -1357,6 +1389,35 @@ mod exec_sys {
                 &mut self.stderr_off,
                 buf,
             )
+        }
+
+        pub(crate) fn send_signal(&self, sig: u8) -> io::Result<()> {
+            if self.reaped || self.exit_code.is_some() {
+                return Ok(());
+            }
+            match sig {
+                EXEC_SIG_TERM | EXEC_SIG_KILL => {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::io::AsRawHandle;
+                        let rc = unsafe {
+                            windows_sys::Win32::System::Threading::TerminateProcess(
+                                self.child.as_raw_handle(),
+                                128u32.saturating_add(sig as u32),
+                            )
+                        };
+                        if rc == 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                }
+                EXEC_SIG_INT | EXEC_SIG_HUP => Ok(()),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid exec signal code",
+                )),
+            }
         }
 
         pub(crate) fn try_wait(&mut self) -> Option<u32> {
@@ -1872,6 +1933,7 @@ pub(crate) struct ConfirmedClientMeta {
     pub granted_caps: u32,
     pub allowed_cmd_prefix: String,
     pub target_user: Option<String>,
+    pub key_policy: KeyPolicy,
     pub used_cert: bool,
     pub cert_valid_before_s: Option<u64>,
 }
@@ -1880,14 +1942,16 @@ pub(crate) struct ConfirmedClientMeta {
 /// `confirm_mac`, and ready `TcpV2Channel` (preserving any pipelined post-confirm frames).
 #[cold]
 #[inline(never)]
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn accept_pq_tcp_handshake(
     mut conn: TcpStream,
     server_id: IdentityKey,
     authorized_clients: Vec<[u8; 32]>,
     authorized_sk_clients: Vec<SkAuthorizedKey>,
     key_users: Vec<KeyUserBinding>,
+    key_policies: Vec<KeyPolicyBinding>,
     trusted_cas: Vec<[u8; 32]>,
+    auth_store: Option<&crate::v03_ops::SharedAuthStore>,
     stop: Option<&AtomicBool>,
 ) -> Result<Option<(ConfirmedClientMeta, Zeroizing<[u8; 32]>, TcpV2Channel)>, RtErr> {
     let _ = conn.set_nonblocking(false);
@@ -1906,6 +1970,7 @@ pub(crate) fn accept_pq_tcp_handshake(
     );
     hub.authorized_sk_clients = authorized_sk_clients;
     hub.key_users = key_users;
+    hub.key_policies = key_policies;
     let epoch = Instant::now();
     let mut tb = TcpFrameBuffer::new();
     let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
@@ -1956,7 +2021,24 @@ pub(crate) fn accept_pq_tcp_handshake(
                     let sx = Zeroizing::new(random_bytes::<32>()?);
                     let km = Zeroizing::new(random_bytes::<32>()?);
                     let sn = random_bytes::<16>()?;
-                    let shf = hub.on_client_hello2(&body, hsid, 1, *sx, *km, sn, now_us, now_s)?;
+                    let shf = if let Some(store) = auth_store {
+                        let dyn_fn = |pk: &[u8; 32]| {
+                            crate::v03_ops::resolve_dynamic_auth_for_key(store, pk)
+                        };
+                        hub.on_client_hello2_with_dynamic(
+                            &body,
+                            hsid,
+                            1,
+                            *sx,
+                            *km,
+                            sn,
+                            now_us,
+                            now_s,
+                            Some(&dyn_fn),
+                        )?
+                    } else {
+                        hub.on_client_hello2(&body, hsid, 1, *sx, *km, sn, now_us, now_s)?
+                    };
                     for sf in &shf {
                         write_tcp_frame(&mut conn, sf)?;
                     }
@@ -1982,6 +2064,7 @@ pub(crate) fn accept_pq_tcp_handshake(
         granted_caps: prov.granted_caps,
         allowed_cmd_prefix: prov.allowed_cmd_prefix,
         target_user: prov.target_user,
+        key_policy: prov.key_policy,
         used_cert: prov.cert_valid_before_s.is_some(),
         cert_valid_before_s: prov.cert_valid_before_s,
     };
@@ -2255,6 +2338,13 @@ impl ExecBackend {
         }
     }
 
+    fn send_signal(&mut self, sig: u8) -> io::Result<()> {
+        match self {
+            Self::Local(p) => p.send_signal(sig),
+            Self::Broker(b) => b.send_signal(sig),
+        }
+    }
+
     fn read_stdout_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Local(p) => p.read_stdout_nonblocking(buf),
@@ -2478,6 +2568,12 @@ pub(crate) fn serve_tcp_exec_req_with_broker<F: FnOnce()>(
                                 backend_stdin_closed = true;
                             }
                         }
+                    }
+                    Mote2Frame::ExecSignal {
+                        req_id: rid,
+                        signal,
+                    } if rid == req_id => {
+                        let _ = backend.send_signal(signal);
                     }
                     _ => return Err(RtErr::Msg("unexpected frame during exec")),
                 }
@@ -2737,7 +2833,9 @@ fn run_mote2_tcp_exec_server_inner(
         authorized_clients,
         Vec::new(),
         Vec::new(),
+        Vec::new(),
         trusted_cas,
+        None,
         None,
     )?
     else {
@@ -3016,6 +3114,142 @@ fn run_mote2_tcp_exec_client_inner(
     )
 }
 
+#[allow(dead_code)]
+enum ExecClientSignalAction {
+    Send(u8),
+    ForceExit(u8),
+}
+
+#[cfg(unix)]
+mod client_exec_sig {
+    use super::{ExecClientSignalAction, EXEC_SIG_INT, EXEC_SIG_TERM};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    static INT_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static TERM_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn on_exec_signal(sig: libc::c_int) {
+        if sig == libc::SIGINT {
+            INT_COUNT.fetch_add(1, Ordering::Release);
+        } else if sig == libc::SIGTERM {
+            TERM_COUNT.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    struct SavedHandlers {
+        refcount: usize,
+        old_int: libc::sigaction,
+        old_term: libc::sigaction,
+    }
+
+    fn lock_state() -> &'static Mutex<Option<SavedHandlers>> {
+        static STATE: OnceLock<Mutex<Option<SavedHandlers>>> = OnceLock::new();
+        STATE.get_or_init(|| Mutex::new(None))
+    }
+
+    pub(super) struct ExecSignalGuard {
+        seen_int: usize,
+        seen_term: usize,
+        sent_int: bool,
+        sent_term: bool,
+    }
+
+    impl ExecSignalGuard {
+        pub(super) fn install() -> Self {
+            if let Ok(mut guard) = lock_state().lock() {
+                match guard.as_mut() {
+                    Some(st) => st.refcount += 1,
+                    None => unsafe {
+                        let mut sa: libc::sigaction = core::mem::zeroed();
+                        sa.sa_sigaction = on_exec_signal as *const () as usize;
+                        sa.sa_flags = 0; // no SA_RESTART so poll() wakes immediately on signal
+                        let _ = libc::sigemptyset(&mut sa.sa_mask);
+                        let mut old_int: libc::sigaction = core::mem::zeroed();
+                        let mut old_term: libc::sigaction = core::mem::zeroed();
+                        let _ = libc::sigaction(libc::SIGINT, &sa, &mut old_int);
+                        let _ = libc::sigaction(libc::SIGTERM, &sa, &mut old_term);
+                        *guard = Some(SavedHandlers {
+                            refcount: 1,
+                            old_int,
+                            old_term,
+                        });
+                    },
+                }
+            }
+            Self {
+                seen_int: INT_COUNT.load(Ordering::Acquire),
+                seen_term: TERM_COUNT.load(Ordering::Acquire),
+                sent_int: false,
+                sent_term: false,
+            }
+        }
+
+        pub(super) fn poll(&mut self) -> Option<ExecClientSignalAction> {
+            let cur_int = INT_COUNT.load(Ordering::Acquire);
+            if cur_int != self.seen_int {
+                let delta = cur_int.wrapping_sub(self.seen_int);
+                self.seen_int = cur_int;
+                if self.sent_int || delta >= 2 {
+                    return Some(ExecClientSignalAction::ForceExit(130));
+                }
+                self.sent_int = true;
+                return Some(ExecClientSignalAction::Send(EXEC_SIG_INT));
+            }
+            let cur_term = TERM_COUNT.load(Ordering::Acquire);
+            if cur_term != self.seen_term {
+                let delta = cur_term.wrapping_sub(self.seen_term);
+                self.seen_term = cur_term;
+                if self.sent_term || delta >= 2 {
+                    return Some(ExecClientSignalAction::ForceExit(143));
+                }
+                self.sent_term = true;
+                return Some(ExecClientSignalAction::Send(EXEC_SIG_TERM));
+            }
+            None
+        }
+    }
+
+    impl Drop for ExecSignalGuard {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = lock_state().lock() {
+                let should_restore = if let Some(st) = guard.as_mut() {
+                    st.refcount = st.refcount.saturating_sub(1);
+                    st.refcount == 0
+                } else {
+                    false
+                };
+                if should_restore {
+                    if let Some(st) = guard.take() {
+                        unsafe {
+                            let _ = libc::sigaction(libc::SIGINT, &st.old_int, core::ptr::null_mut());
+                            let _ =
+                                libc::sigaction(libc::SIGTERM, &st.old_term, core::ptr::null_mut());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod client_exec_sig {
+    use super::ExecClientSignalAction;
+
+    pub(super) struct ExecSignalGuard;
+
+    impl ExecSignalGuard {
+        pub(super) fn install() -> Self {
+            Self
+        }
+
+        pub(super) fn poll(&mut self) -> Option<ExecClientSignalAction> {
+            None
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -3047,6 +3281,8 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
         .set_nonblocking(true)
         .map_err(|e| RtErr::Io("tcp nonblocking", e))?;
 
+    let mut sig_guard = client_exec_sig::ExecSignalGuard::install();
+
     let mut tx_buf: Vec<u8> = Vec::with_capacity(32_768);
     let mut tx_off = 0usize;
     let mut tx_closed = false;
@@ -3074,6 +3310,30 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
     let mut rx_tmp = [0u8; 16_384];
     loop {
         let mut did_work = false;
+
+        // 0. Forward local SIGINT / SIGTERM as encrypted V2_FRAME_EXEC_SIGNAL (2nd press force-exits).
+        if let Some(action) = sig_guard.poll() {
+            match action {
+                ExecClientSignalAction::Send(sig_code) => {
+                    if !tx_closed {
+                        ch.seal_frame_into(
+                            &Mote2Frame::ExecSignal {
+                                req_id: 1,
+                                signal: sig_code,
+                            },
+                            false,
+                            &mut tx_buf,
+                        )?;
+                        did_work = true;
+                    }
+                }
+                ExecClientSignalAction::ForceExit(code) => {
+                    let _ = out_io.flush();
+                    let _ = err_io.flush();
+                    return Ok(code);
+                }
+            }
+        }
 
         // 1. Pull available stdin chunks into bounded encrypted TX buffer.
         if !stdin_eof && !tx_closed && tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_TX_BUF {

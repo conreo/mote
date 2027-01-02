@@ -389,12 +389,44 @@ pub(crate) fn handle_udp_client_hello2(
     now: u64,
     now_s: u64,
 ) {
+    handle_udp_client_hello2_with_store(sock, hub, body, hs_id, tag, src, now, now_s, None);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_udp_client_hello2_with_store(
+    sock: &UdpSocket,
+    hub: &mut Mote2DaemonHub,
+    body: &[u8],
+    hs_id: u64,
+    tag: u64,
+    src: SocketAddr,
+    now: u64,
+    now_s: u64,
+    auth_store: Option<&crate::v03_ops::SharedAuthStore>,
+) {
     let Ok(sx) = random_bytes::<32>() else { return };
     let Ok(sm) = random_bytes::<32>() else { return };
     let Ok(sn) = random_bytes::<16>() else { return };
     let sx = Zeroizing::new(sx);
     let sm = Zeroizing::new(sm);
-    if let Ok(resp_frags) = hub.on_client_hello2(body, hs_id, tag, *sx, *sm, sn, now, now_s) {
+    let res = if let Some(store) = auth_store {
+        let dyn_fn = |pk: &[u8; 32]| crate::v03_ops::resolve_dynamic_auth_for_key(store, pk);
+        hub.on_client_hello2_with_dynamic(
+            body,
+            hs_id,
+            tag,
+            *sx,
+            *sm,
+            sn,
+            now,
+            now_s,
+            Some(&dyn_fn),
+        )
+    } else {
+        hub.on_client_hello2(body, hs_id, tag, *sx, *sm, sn, now, now_s)
+    };
+    if let Ok(resp_frags) = res {
         for rf in &resp_frags {
             let _ = sock.send_to(rf, src);
         }

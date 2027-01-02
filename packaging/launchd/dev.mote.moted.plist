@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.mote.moted</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/mote</string>
+    <string>daemon</string>
+    <string>--host-key</string>
+    <string>/etc/mote/host_ed25519</string>
+    <string>--auth</string>
+    <string>/etc/mote/authorized_keys</string>
+    <string>--audit-log</string>
+    <string>/var/log/mote/audit.jsonl</string>
+    <string>--listen-udp</string>
+    <string>0.0.0.0:4242</string>
+    <string>--listen-tcp</string>
+    <string>0.0.0.0:4443</string>
+    <string>--drain-timeout</string>
+    <string>10</string>
+    <string>--privsep</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/var/lib/mote</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>ExitTimeOut</key>
+  <integer>20</integer>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>4096</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>16384</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/var/log/mote/moted.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/mote/moted.err.log</string>
+</dict>
+</plist>

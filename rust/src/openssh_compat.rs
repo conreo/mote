@@ -46,12 +46,180 @@ pub struct KeyUserBinding {
     pub target_user: String,
 }
 
-/// Parsed `authorized_keys` result including per-key `user=<os_username>` bindings.
+const MAX_PERMITOPEN_RULES_PER_KEY: usize = 64;
+
+/// A single `permitopen="host:port"` allowlist rule parsed from `authorized_keys`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermitOpenRule {
+    /// Canonical lowercased hostname, IPv4/IPv6 literal (without brackets), or `"*"`.
+    pub host: String,
+    /// `None` matches any port (`*`), `Some(port)` matches exact port `1..=65535`.
+    pub port: Option<u16>,
+}
+
+impl PermitOpenRule {
+    /// Returns `true` iff `(target_host, target_port)` satisfies this `permitopen` rule.
+    pub fn matches(&self, target_host: &str, target_port: u16) -> bool {
+        if let Some(p) = self.port {
+            if p != target_port {
+                return false;
+            }
+        }
+        if self.host == "*" {
+            return true;
+        }
+        let th = target_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(target_host);
+        if th.is_empty() {
+            return false;
+        }
+        if let (Ok(rule_ip), Ok(target_ip)) = (
+            self.host.parse::<std::net::IpAddr>(),
+            th.parse::<std::net::IpAddr>(),
+        ) {
+            return rule_ip == target_ip;
+        }
+        self.host.eq_ignore_ascii_case(th)
+    }
+}
+
+/// Strictly parse an OpenSSH-style `permitopen` target spec:
+/// `127.0.0.1:5432`, `[::1]:6379`, `db.internal:5432`, `127.0.0.1:*`, `*:443`, `*:*`.
+/// Rejects malformed specs (missing port, port 0, unbracketed IPv6, partial host wildcards) fail-closed.
+#[cold]
+#[inline(never)]
+pub fn parse_permitopen_spec(spec: &str) -> Result<PermitOpenRule, OpenSshError> {
+    if spec.is_empty() || spec.len() > 264 {
+        return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+    }
+    let (host_canon, port_str) = if let Some(after_open) = spec.strip_prefix('[') {
+        let (ip_str, rest) = after_open
+            .split_once(']')
+            .ok_or(OpenSshError::UnsupportedAuthorizedKeyOption)?;
+        let port_str = rest
+            .strip_prefix(':')
+            .ok_or(OpenSshError::UnsupportedAuthorizedKeyOption)?;
+        let v6: std::net::Ipv6Addr = ip_str
+            .parse()
+            .map_err(|_| OpenSshError::UnsupportedAuthorizedKeyOption)?;
+        (v6.to_string(), port_str)
+    } else {
+        let (host_raw, port_str) = spec
+            .rsplit_once(':')
+            .ok_or(OpenSshError::UnsupportedAuthorizedKeyOption)?;
+        // Reject unbracketed IPv6 or extra colons.
+        if host_raw.contains(':') || host_raw.is_empty() {
+            return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+        }
+        if host_raw == "*" {
+            ("*".to_owned(), port_str)
+        } else {
+            if host_raw.len() > 253
+                || host_raw.starts_with('.')
+                || host_raw.ends_with('.')
+                || host_raw.starts_with('-')
+                || host_raw.ends_with('-')
+                || host_raw.contains("..")
+                || !host_raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            {
+                return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+            }
+            (host_raw.to_ascii_lowercase(), port_str)
+        }
+    };
+
+    let port = if port_str == "*" {
+        None
+    } else {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+        }
+        let p = port_str
+            .parse::<u16>()
+            .map_err(|_| OpenSshError::UnsupportedAuthorizedKeyOption)?;
+        if p == 0 {
+            return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+        }
+        Some(p)
+    };
+
+    Ok(PermitOpenRule {
+        host: host_canon,
+        port,
+    })
+}
+
+/// Per-key authorization restrictions parsed from OpenSSH-style `authorized_keys` options.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyPolicy {
+    /// Allowed `(host, port)` forward targets (`permitopen="host:port"`). Empty = unrestricted.
+    pub permit_open: Vec<PermitOpenRule>,
+    /// `no-port-forwarding`: strips `CAP_PORT_FWD`.
+    pub no_port_forwarding: bool,
+    /// `no-pty`: strips `CAP_PTY`.
+    pub no_pty: bool,
+    /// `no-bulk-cp`: strips `CAP_BULK_CP`.
+    pub no_bulk_cp: bool,
+    /// `command="prefix"`: restricts `exec` via direct non-shell `execvp` argv prefix enforcement.
+    pub command: Option<String>,
+}
+
+impl KeyPolicy {
+    pub fn is_empty(&self) -> bool {
+        self.permit_open.is_empty()
+            && !self.no_port_forwarding
+            && !self.no_pty
+            && !self.no_bulk_cp
+            && self.command.is_none()
+    }
+
+    /// Bitmask of `CAP_*` capabilities stripped by this key's policy options.
+    pub fn cap_deny_mask(&self) -> u32 {
+        let mut deny = 0u32;
+        if self.no_pty {
+            deny |= crate::mote2_crypto::CAP_PTY;
+        }
+        if self.no_port_forwarding {
+            deny |= crate::mote2_crypto::CAP_PORT_FWD;
+        }
+        if self.no_bulk_cp {
+            deny |= crate::mote2_crypto::CAP_BULK_CP;
+        }
+        deny
+    }
+
+    /// Returns `true` iff `(target_host, target_port)` is allowed by `permitopen` rules.
+    /// If no `permitopen` rules are configured, returns `true`.
+    pub fn allows_forward_target(&self, target_host: &str, target_port: u16) -> bool {
+        if self.permit_open.is_empty() {
+            return true;
+        }
+        self.permit_open
+            .iter()
+            .any(|r| r.matches(target_host, target_port))
+    }
+}
+
+/// Associates a `KeyPolicy` with a specific Ed25519 or FIDO2 SK Ed25519 key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyPolicyBinding {
+    pub pub_key: [u8; 32],
+    /// `None` for `ssh-ed25519`, `Some(application)` for `sk-ssh-ed25519@openssh.com`.
+    pub sk_application: Option<String>,
+    pub policy: KeyPolicy,
+}
+
+/// Parsed `authorized_keys` result including per-key `user=<os_username>` bindings and policies.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedAuthorizedKeys {
     pub ed_keys: Vec<[u8; 32]>,
     pub sk_keys: Vec<SkAuthorizedKey>,
     pub key_users: Vec<KeyUserBinding>,
+    pub key_policies: Vec<KeyPolicyBinding>,
 }
 
 /// Strictly validate an OS username from `authorized_keys` `user=<name>`:
@@ -512,26 +680,180 @@ fn parse_openssh_ed25519_algo_b64(algo: &str, b64: &str) -> Result<[u8; 32], Ope
     Ok(pk.try_into().unwrap())
 }
 
+#[cold]
+#[inline(never)]
+fn split_auth_options_quote_aware(opt_str: &str) -> Result<Vec<&str>, OpenSshError> {
+    if opt_str.is_empty() {
+        return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+    }
+    let raw = opt_str.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    while i < raw.len() {
+        match raw[i] {
+            b'"' => {
+                in_quotes = !in_quotes;
+                i += 1;
+            }
+            b'\\' if in_quotes && i + 1 < raw.len() => i += 2,
+            b',' if !in_quotes => {
+                if i == start {
+                    return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+                }
+                out.push(&opt_str[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if in_quotes || start >= raw.len() {
+        return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+    }
+    out.push(&opt_str[start..]);
+    Ok(out)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_quoted_opt_value(val: &str) -> Result<String, OpenSshError> {
+    let raw = val.as_bytes();
+    if raw.len() < 2 || raw[0] != b'"' || raw[raw.len() - 1] != b'"' {
+        return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+    }
+    let inner = &val[1..val.len() - 1];
+    let ib = inner.as_bytes();
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0usize;
+    while i < ib.len() {
+        let b = ib[i];
+        if b < 0x20 || b == 0x7F {
+            return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+        }
+        if b == b'\\' {
+            if i + 1 >= ib.len() {
+                return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+            }
+            let next = ib[i + 1];
+            match next {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                _ => return Err(OpenSshError::UnsupportedAuthorizedKeyOption),
+            }
+            i += 2;
+        } else if b == b'"' {
+            return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+        } else {
+            let ch = inner[i..]
+                .chars()
+                .next()
+                .ok_or(OpenSshError::UnsupportedAuthorizedKeyOption)?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Ok(out)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_common_auth_opt(
+    opt: &str,
+    allow_root: bool,
+    target_user: &mut Option<String>,
+    policy: &mut KeyPolicy,
+) -> Result<bool, OpenSshError> {
+    match opt {
+        "restrict" => return Ok(true),
+        "no-port-forwarding" => {
+            policy.no_port_forwarding = true;
+            return Ok(true);
+        }
+        "no-pty" => {
+            policy.no_pty = true;
+            return Ok(true);
+        }
+        "no-bulk-cp" => {
+            policy.no_bulk_cp = true;
+            return Ok(true);
+        }
+        _ => {}
+    }
+    if let Some(u) = opt.strip_prefix("user=") {
+        if target_user.is_some() {
+            return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+        }
+        validate_target_os_user(u, allow_root)?;
+        *target_user = Some(u.to_owned());
+        return Ok(true);
+    }
+    if let Some(raw_po) = opt.strip_prefix("permitopen=") {
+        if policy.permit_open.len() >= MAX_PERMITOPEN_RULES_PER_KEY {
+            return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+        }
+        let unquoted = parse_quoted_opt_value(raw_po)?;
+        let rule = parse_permitopen_spec(&unquoted)?;
+        policy.permit_open.push(rule);
+        return Ok(true);
+    }
+    if let Some(raw_cmd) = opt.strip_prefix("command=") {
+        if policy.command.is_some() {
+            return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+        }
+        let unquoted = parse_quoted_opt_value(raw_cmd)?;
+        if unquoted.is_empty()
+            || unquoted.len() > 256
+            || crate::mote2_crypto::split_safe_argv(&unquoted).is_err()
+        {
+            return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+        }
+        policy.command = Some(unquoted);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn parse_ed25519_auth_options(
     opt_str: &str,
     allow_root: bool,
-) -> Result<Option<String>, OpenSshError> {
+) -> Result<(Option<String>, KeyPolicy), OpenSshError> {
     let mut target_user: Option<String> = None;
-    for opt in opt_str.split(',') {
-        if opt == "restrict" {
-            continue;
+    let mut policy = KeyPolicy::default();
+    for opt in split_auth_options_quote_aware(opt_str)? {
+        if !parse_common_auth_opt(opt, allow_root, &mut target_user, &mut policy)? {
+            return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
         }
-        if let Some(u) = opt.strip_prefix("user=") {
-            if target_user.is_some() {
-                return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
-            }
-            validate_target_os_user(u, allow_root)?;
-            target_user = Some(u.to_owned());
-            continue;
-        }
-        return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
     }
-    Ok(target_user)
+    Ok((target_user, policy))
+}
+
+#[cold]
+#[inline(never)]
+pub fn parse_openssh_ed25519_pub_with_policy(
+    line: &str,
+    allow_root: bool,
+) -> Result<([u8; 32], Option<String>, KeyPolicy), OpenSshError> {
+    let toks = split_horiz_quote_aware(line.trim())?;
+    if toks.len() < 2 {
+        return Err(OpenSshError::MalformedKey);
+    }
+    let (algo_idx, target_user, policy) = if !is_known_key_type(toks[0]) {
+        if toks.len() >= 3 && is_known_key_type(toks[1]) {
+            let (user, pol) = parse_ed25519_auth_options(toks[0], allow_root)?;
+            (1, user, pol)
+        } else {
+            return Err(OpenSshError::UnsupportedLegacyAlgorithm);
+        }
+    } else {
+        (0, None, KeyPolicy::default())
+    };
+    if algo_idx + 1 >= toks.len() {
+        return Err(OpenSshError::MalformedKey);
+    }
+    let pk = parse_openssh_ed25519_algo_b64(toks[algo_idx], toks[algo_idx + 1])?;
+    Ok((pk, target_user, policy))
 }
 
 #[cold]
@@ -540,54 +862,30 @@ pub fn parse_openssh_ed25519_pub_with_user(
     line: &str,
     allow_root: bool,
 ) -> Result<([u8; 32], Option<String>), OpenSshError> {
-    let toks = split_horiz_quote_aware(line.trim())?;
-    if toks.len() < 2 {
-        return Err(OpenSshError::MalformedKey);
-    }
-    let (algo_idx, target_user) = if !is_known_key_type(toks[0]) {
-        if toks.len() >= 3 && is_known_key_type(toks[1]) {
-            let user = parse_ed25519_auth_options(toks[0], allow_root)?;
-            (1, user)
-        } else {
-            return Err(OpenSshError::UnsupportedLegacyAlgorithm);
-        }
-    } else {
-        (0, None)
-    };
-    if algo_idx + 1 >= toks.len() {
-        return Err(OpenSshError::MalformedKey);
-    }
-    let pk = parse_openssh_ed25519_algo_b64(toks[algo_idx], toks[algo_idx + 1])?;
-    Ok((pk, target_user))
+    parse_openssh_ed25519_pub_with_policy(line, allow_root).map(|(pk, u, _)| (pk, u))
 }
 
 pub fn parse_openssh_ed25519_pub(line: &str) -> Result<[u8; 32], OpenSshError> {
-    parse_openssh_ed25519_pub_with_user(line, false).map(|(pk, _)| pk)
+    parse_openssh_ed25519_pub_with_policy(line, false).map(|(pk, _, _)| pk)
 }
 
 fn parse_sk_auth_options(
     opt_str: &str,
     allow_root: bool,
-) -> Result<(bool, bool, Option<String>), OpenSshError> {
+) -> Result<(bool, bool, Option<String>, KeyPolicy), OpenSshError> {
     let mut require_up = true;
     let mut require_uv = false;
     let mut target_user: Option<String> = None;
-    for opt in opt_str.split(',') {
+    let mut policy = KeyPolicy::default();
+    for opt in split_auth_options_quote_aware(opt_str)? {
         match opt {
-            "restrict" => {}
             "no-touch-required" => require_up = false,
             "verify-required" => {
                 require_uv = true;
                 require_up = true;
             }
             _ => {
-                if let Some(u) = opt.strip_prefix("user=") {
-                    if target_user.is_some() {
-                        return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
-                    }
-                    validate_target_os_user(u, allow_root)?;
-                    target_user = Some(u.to_owned());
-                } else {
+                if !parse_common_auth_opt(opt, allow_root, &mut target_user, &mut policy)? {
                     return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
                 }
             }
@@ -596,28 +894,28 @@ fn parse_sk_auth_options(
     if require_uv {
         require_up = true;
     }
-    Ok((require_up, require_uv, target_user))
+    Ok((require_up, require_uv, target_user, policy))
 }
 
 #[cold]
 #[inline(never)]
-pub fn parse_openssh_sk_ed25519_pub_with_user(
+pub fn parse_openssh_sk_ed25519_pub_with_policy(
     line: &str,
     allow_root: bool,
-) -> Result<(SkAuthorizedKey, Option<String>), OpenSshError> {
+) -> Result<(SkAuthorizedKey, Option<String>, KeyPolicy), OpenSshError> {
     let toks = split_horiz_quote_aware(line.trim())?;
     if toks.len() < 2 {
         return Err(OpenSshError::MalformedKey);
     }
-    let (algo_idx, require_up, require_uv, target_user) = if !is_known_key_type(toks[0]) {
+    let (algo_idx, require_up, require_uv, target_user, policy) = if !is_known_key_type(toks[0]) {
         if toks.len() >= 3 && is_known_key_type(toks[1]) {
-            let (up, uv, user) = parse_sk_auth_options(toks[0], allow_root)?;
-            (1, up, uv, user)
+            let (up, uv, user, pol) = parse_sk_auth_options(toks[0], allow_root)?;
+            (1, up, uv, user, pol)
         } else {
             return Err(OpenSshError::UnsupportedLegacyAlgorithm);
         }
     } else {
-        (0, true, false, None)
+        (0, true, false, None, KeyPolicy::default())
     };
     if algo_idx + 1 >= toks.len() {
         return Err(OpenSshError::MalformedKey);
@@ -635,17 +933,28 @@ pub fn parse_openssh_sk_ed25519_pub_with_user(
             require_uv,
         },
         target_user,
+        policy,
     ))
 }
 
 #[cold]
 #[inline(never)]
-pub fn parse_openssh_sk_ed25519_pub(line: &str) -> Result<SkAuthorizedKey, OpenSshError> {
-    parse_openssh_sk_ed25519_pub_with_user(line, false).map(|(sk, _)| sk)
+pub fn parse_openssh_sk_ed25519_pub_with_user(
+    line: &str,
+    allow_root: bool,
+) -> Result<(SkAuthorizedKey, Option<String>), OpenSshError> {
+    parse_openssh_sk_ed25519_pub_with_policy(line, allow_root).map(|(sk, u, _)| (sk, u))
 }
 
-/// Parse an `authorized_keys` file preserving optional `user=<os_username>` bindings.
-/// Rejects conflicting `user=` bindings for the same key and rejects `user=root` unless `allow_root`.
+#[cold]
+#[inline(never)]
+pub fn parse_openssh_sk_ed25519_pub(line: &str) -> Result<SkAuthorizedKey, OpenSshError> {
+    parse_openssh_sk_ed25519_pub_with_policy(line, false).map(|(sk, _, _)| sk)
+}
+
+/// Parse an `authorized_keys` file preserving optional `user=<os_username>` bindings and per-key
+/// restriction policies (`permitopen=`, `no-port-forwarding`, `no-pty`, `no-bulk-cp`, `command=`).
+/// Rejects conflicting `user=` or policy bindings for the same key and rejects `user=root` unless `allow_root`.
 #[cold]
 #[inline(never)]
 pub fn parse_authorized_keys_with_users(
@@ -655,8 +964,9 @@ pub fn parse_authorized_keys_with_users(
     let mut ed_keys = Vec::new();
     let mut sk_keys = Vec::new();
     let mut key_users: Vec<KeyUserBinding> = Vec::new();
-    let mut seen_ed: Vec<([u8; 32], Option<String>)> = Vec::new();
-    let mut seen_sk: Vec<([u8; 32], String, Option<String>)> = Vec::new();
+    let mut key_policies: Vec<KeyPolicyBinding> = Vec::new();
+    let mut seen_ed: Vec<([u8; 32], Option<String>, KeyPolicy)> = Vec::new();
+    let mut seen_sk: Vec<([u8; 32], String, Option<String>, KeyPolicy)> = Vec::new();
 
     for line in text.lines() {
         let t = line.trim();
@@ -665,12 +975,14 @@ pub fn parse_authorized_keys_with_users(
         }
         if t.len() == 64 && !t.contains(' ') && !t.contains('\t') {
             let pk = hex_decode_32(t).map_err(|_| OpenSshError::MalformedKey)?;
-            if let Some((_, existing)) = seen_ed.iter().find(|(k, _)| ct_eq_32(k, &pk)) {
-                if existing.is_some() {
+            if let Some((_, existing_u, existing_p)) =
+                seen_ed.iter().find(|(k, _, _)| ct_eq_32(k, &pk))
+            {
+                if existing_u.is_some() || !existing_p.is_empty() {
                     return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
                 }
             } else {
-                seen_ed.push((pk, None));
+                seen_ed.push((pk, None, KeyPolicy::default()));
             }
             ed_keys.push(pk);
             continue;
@@ -685,16 +997,21 @@ pub fn parse_authorized_keys_with_users(
             toks[0]
         };
         if algo == SK_ED25519_ALGO {
-            let (sk, user) = parse_openssh_sk_ed25519_pub_with_user(t, allow_root)?;
-            if let Some((_, _, existing)) = seen_sk
+            let (sk, user, policy) = parse_openssh_sk_ed25519_pub_with_policy(t, allow_root)?;
+            if let Some((_, _, existing_u, existing_p)) = seen_sk
                 .iter()
-                .find(|(k, app, _)| ct_eq_32(k, &sk.pub_key) && app == &sk.application)
+                .find(|(k, app, _, _)| ct_eq_32(k, &sk.pub_key) && app == &sk.application)
             {
-                if existing != &user {
+                if existing_u != &user || existing_p != &policy {
                     return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
                 }
             } else {
-                seen_sk.push((sk.pub_key, sk.application.clone(), user.clone()));
+                seen_sk.push((
+                    sk.pub_key,
+                    sk.application.clone(),
+                    user.clone(),
+                    policy.clone(),
+                ));
                 if let Some(u) = user {
                     key_users.push(KeyUserBinding {
                         pub_key: sk.pub_key,
@@ -702,21 +1019,37 @@ pub fn parse_authorized_keys_with_users(
                         target_user: u,
                     });
                 }
+                if !policy.is_empty() {
+                    key_policies.push(KeyPolicyBinding {
+                        pub_key: sk.pub_key,
+                        sk_application: Some(sk.application.clone()),
+                        policy,
+                    });
+                }
             }
             sk_keys.push(sk);
         } else {
-            let (pk, user) = parse_openssh_ed25519_pub_with_user(t, allow_root)?;
-            if let Some((_, existing)) = seen_ed.iter().find(|(k, _)| ct_eq_32(k, &pk)) {
-                if existing != &user {
+            let (pk, user, policy) = parse_openssh_ed25519_pub_with_policy(t, allow_root)?;
+            if let Some((_, existing_u, existing_p)) =
+                seen_ed.iter().find(|(k, _, _)| ct_eq_32(k, &pk))
+            {
+                if existing_u != &user || existing_p != &policy {
                     return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
                 }
             } else {
-                seen_ed.push((pk, user.clone()));
+                seen_ed.push((pk, user.clone(), policy.clone()));
                 if let Some(u) = user {
                     key_users.push(KeyUserBinding {
                         pub_key: pk,
                         sk_application: None,
                         target_user: u,
+                    });
+                }
+                if !policy.is_empty() {
+                    key_policies.push(KeyPolicyBinding {
+                        pub_key: pk,
+                        sk_application: None,
+                        policy,
                     });
                 }
             }
@@ -727,6 +1060,7 @@ pub fn parse_authorized_keys_with_users(
         ed_keys,
         sk_keys,
         key_users,
+        key_policies,
     })
 }
 
@@ -1897,8 +2231,24 @@ fn parse_auth_entry(line: &str) -> Result<AuthEntry<'_>, OpenSshError> {
     let (options, fields) = if line.starts_with(algorithm) || line.len() == 64 {
         ("", line)
     } else {
-        line.split_once([' ', '\t'])
-            .ok_or(OpenSshError::MalformedKey)?
+        let raw = line.as_bytes();
+        let mut i = 0usize;
+        let mut in_quotes = false;
+        while i < raw.len() {
+            match raw[i] {
+                b'"' => {
+                    in_quotes = !in_quotes;
+                    i += 1;
+                }
+                b'\\' if in_quotes && i + 1 < raw.len() => i += 2,
+                b' ' | b'\t' if !in_quotes => break,
+                _ => i += 1,
+            }
+        }
+        if i >= raw.len() || in_quotes {
+            return Err(OpenSshError::MalformedKey);
+        }
+        (&line[..i], &line[i..])
     };
     let fields = fields.trim_start_matches([' ', '\t']);
     let blob = fields
