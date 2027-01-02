@@ -1444,10 +1444,71 @@ impl Mote2DaemonHub {
                 } else {
                     return Err(Mote2CryptoError::BadPacket);
                 };
-                if let Err(e) = authorize_capability(caps, req_cap, "", "") {
+                if *kind == CHAN_KIND_AGENT_FWD
+                    && self.clients[idx].key_policy.no_agent_forwarding
+                {
+                    self.audit.append_with_signer(
+                        &self.server_id,
+                        now_us,
+                        cid,
+                        actor,
+                        "policy_denied",
+                        "no-agent-forwarding",
+                    );
+                    return Err(Mote2CryptoError::CapabilityDenied);
+                }
+                if *kind == CHAN_KIND_AGENT_FWD && (caps & CAP_READ_ONLY) != 0 {
                     let d = fmt_chan_target("chan:", target_host, *target_port);
                     self.audit
                         .append_with_signer(&self.server_id, now_us, cid, actor, "cap_denied", &d);
+                    return Err(Mote2CryptoError::CapabilityDenied);
+                }
+                if let Err(e) = authorize_capability(caps, req_cap, "", "") {
+                    let policy_reason = if *kind == CHAN_KIND_RAW_PTY {
+                        if self.clients[idx].key_policy.no_pty {
+                            Some("no-pty")
+                        } else if self.clients[idx].key_policy.command.is_some() {
+                            Some("command-restricted")
+                        } else {
+                            None
+                        }
+                    } else if *kind == CHAN_KIND_BULK_CP {
+                        if self.clients[idx].key_policy.no_bulk_cp {
+                            Some("no-bulk-cp")
+                        } else if self.clients[idx].key_policy.command.is_some() {
+                            Some("command-restricted")
+                        } else {
+                            None
+                        }
+                    } else if (*kind == CHAN_KIND_TCP_FWD
+                        || *kind == CHAN_KIND_REV_FWD
+                        || *kind == CHAN_KIND_UNIX_FWD)
+                        && self.clients[idx].key_policy.no_port_forwarding
+                    {
+                        Some("no-port-forwarding")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = policy_reason {
+                        self.audit.append_with_signer(
+                            &self.server_id,
+                            now_us,
+                            cid,
+                            actor,
+                            "policy_denied",
+                            reason,
+                        );
+                    } else {
+                        let d = fmt_chan_target("chan:", target_host, *target_port);
+                        self.audit.append_with_signer(
+                            &self.server_id,
+                            now_us,
+                            cid,
+                            actor,
+                            "cap_denied",
+                            &d,
+                        );
+                    }
                     return Err(e);
                 }
                 if (*kind == CHAN_KIND_TCP_FWD || *kind == CHAN_KIND_REV_FWD)
@@ -1511,7 +1572,11 @@ impl Mote2DaemonHub {
                 } else {
                     CAP_BULK_CP
                 };
-                if (caps & req_cap) == 0 {
+                if (caps & req_cap) == 0
+                    || (rec.kind == CHAN_KIND_AGENT_FWD
+                        && (self.clients[idx].key_policy.no_agent_forwarding
+                            || (caps & CAP_READ_ONLY) != 0))
+                {
                     return Err(Mote2CryptoError::CapabilityDenied);
                 }
             }

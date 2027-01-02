@@ -164,7 +164,10 @@ pub struct KeyPolicy {
     pub no_pty: bool,
     /// `no-bulk-cp`: strips `CAP_BULK_CP`.
     pub no_bulk_cp: bool,
-    /// `command="prefix"`: restricts `exec` via direct non-shell `execvp` argv prefix enforcement.
+    /// `no-agent-forwarding` (and `restrict`): denies `CHAN_KIND_AGENT_FWD`.
+    pub no_agent_forwarding: bool,
+    /// `command="prefix"`: restricts `exec` via direct non-shell `execvp` argv prefix enforcement
+    /// and strips `CAP_PTY | CAP_BULK_CP`.
     pub command: Option<String>,
 }
 
@@ -174,19 +177,20 @@ impl KeyPolicy {
             && !self.no_port_forwarding
             && !self.no_pty
             && !self.no_bulk_cp
+            && !self.no_agent_forwarding
             && self.command.is_none()
     }
 
     /// Bitmask of `CAP_*` capabilities stripped by this key's policy options.
     pub fn cap_deny_mask(&self) -> u32 {
         let mut deny = 0u32;
-        if self.no_pty {
+        if self.no_pty || self.command.is_some() {
             deny |= crate::mote2_crypto::CAP_PTY;
         }
         if self.no_port_forwarding {
             deny |= crate::mote2_crypto::CAP_PORT_FWD;
         }
-        if self.no_bulk_cp {
+        if self.no_bulk_cp || self.command.is_some() {
             deny |= crate::mote2_crypto::CAP_BULK_CP;
         }
         deny
@@ -757,6 +761,16 @@ fn parse_quoted_opt_value(val: &str) -> Result<String, OpenSshError> {
     Ok(out)
 }
 
+const OPT_RESTRICT: u16 = 1 << 0;
+const OPT_NO_PTY: u16 = 1 << 1;
+const OPT_PTY: u16 = 1 << 2;
+const OPT_NO_PORT_FWD: u16 = 1 << 3;
+const OPT_PORT_FWD: u16 = 1 << 4;
+const OPT_NO_BULK_CP: u16 = 1 << 5;
+const OPT_BULK_CP: u16 = 1 << 6;
+const OPT_NO_AGENT_FWD: u16 = 1 << 7;
+const OPT_AGENT_FWD: u16 = 1 << 8;
+
 #[cold]
 #[inline(never)]
 fn parse_common_auth_opt(
@@ -764,19 +778,90 @@ fn parse_common_auth_opt(
     allow_root: bool,
     target_user: &mut Option<String>,
     policy: &mut KeyPolicy,
+    seen: &mut u16,
 ) -> Result<bool, OpenSshError> {
     match opt {
-        "restrict" => return Ok(true),
+        "restrict" => {
+            if (*seen & OPT_RESTRICT) != 0 {
+                return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+            }
+            *seen |= OPT_RESTRICT;
+            if (*seen & OPT_PTY) == 0 {
+                policy.no_pty = true;
+            }
+            if (*seen & OPT_PORT_FWD) == 0 {
+                policy.no_port_forwarding = true;
+            }
+            if (*seen & OPT_BULK_CP) == 0 {
+                policy.no_bulk_cp = true;
+            }
+            if (*seen & OPT_AGENT_FWD) == 0 {
+                policy.no_agent_forwarding = true;
+            }
+            return Ok(true);
+        }
         "no-port-forwarding" => {
+            if (*seen & (OPT_NO_PORT_FWD | OPT_PORT_FWD)) != 0 {
+                return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+            }
+            *seen |= OPT_NO_PORT_FWD;
             policy.no_port_forwarding = true;
             return Ok(true);
         }
+        "port-forwarding" => {
+            if (*seen & (OPT_PORT_FWD | OPT_NO_PORT_FWD)) != 0 {
+                return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+            }
+            *seen |= OPT_PORT_FWD;
+            policy.no_port_forwarding = false;
+            return Ok(true);
+        }
         "no-pty" => {
+            if (*seen & (OPT_NO_PTY | OPT_PTY)) != 0 {
+                return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+            }
+            *seen |= OPT_NO_PTY;
             policy.no_pty = true;
             return Ok(true);
         }
+        "pty" => {
+            if (*seen & (OPT_PTY | OPT_NO_PTY)) != 0 {
+                return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+            }
+            *seen |= OPT_PTY;
+            policy.no_pty = false;
+            return Ok(true);
+        }
         "no-bulk-cp" => {
+            if (*seen & (OPT_NO_BULK_CP | OPT_BULK_CP)) != 0 {
+                return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+            }
+            *seen |= OPT_NO_BULK_CP;
             policy.no_bulk_cp = true;
+            return Ok(true);
+        }
+        "bulk-cp" => {
+            if (*seen & (OPT_BULK_CP | OPT_NO_BULK_CP)) != 0 {
+                return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+            }
+            *seen |= OPT_BULK_CP;
+            policy.no_bulk_cp = false;
+            return Ok(true);
+        }
+        "no-agent-forwarding" => {
+            if (*seen & (OPT_NO_AGENT_FWD | OPT_AGENT_FWD)) != 0 {
+                return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+            }
+            *seen |= OPT_NO_AGENT_FWD;
+            policy.no_agent_forwarding = true;
+            return Ok(true);
+        }
+        "agent-forwarding" => {
+            if (*seen & (OPT_AGENT_FWD | OPT_NO_AGENT_FWD)) != 0 {
+                return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
+            }
+            *seen |= OPT_AGENT_FWD;
+            policy.no_agent_forwarding = false;
             return Ok(true);
         }
         _ => {}
@@ -821,8 +906,9 @@ fn parse_ed25519_auth_options(
 ) -> Result<(Option<String>, KeyPolicy), OpenSshError> {
     let mut target_user: Option<String> = None;
     let mut policy = KeyPolicy::default();
+    let mut seen = 0u16;
     for opt in split_auth_options_quote_aware(opt_str)? {
-        if !parse_common_auth_opt(opt, allow_root, &mut target_user, &mut policy)? {
+        if !parse_common_auth_opt(opt, allow_root, &mut target_user, &mut policy, &mut seen)? {
             return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
         }
     }
@@ -877,6 +963,7 @@ fn parse_sk_auth_options(
     let mut require_uv = false;
     let mut target_user: Option<String> = None;
     let mut policy = KeyPolicy::default();
+    let mut seen = 0u16;
     for opt in split_auth_options_quote_aware(opt_str)? {
         match opt {
             "no-touch-required" => require_up = false,
@@ -885,7 +972,13 @@ fn parse_sk_auth_options(
                 require_up = true;
             }
             _ => {
-                if !parse_common_auth_opt(opt, allow_root, &mut target_user, &mut policy)? {
+                if !parse_common_auth_opt(
+                    opt,
+                    allow_root,
+                    &mut target_user,
+                    &mut policy,
+                    &mut seen,
+                )? {
                     return Err(OpenSshError::UnsupportedAuthorizedKeyOption);
                 }
             }
@@ -2856,6 +2949,86 @@ pub fn parse_target_spec(spec: &str, default_port: u16) -> Result<ParsedTarget, 
         return Err(OpenSshError::BadTargetSpec);
     }
     Ok(ParsedTarget { user, host, port })
+}
+
+/// Parse an OpenSSH-style `-L`/`-R` forward specification (`[bind_ip:]port:dst_host:dst_port`),
+/// supporting bracketed IPv6 addresses for `bind_ip` and `dst_host` (e.g. `8080:[::1]:6379`,
+/// `[::1]:8080:[::1]:6379`, `127.0.0.1:8080:[::1]:6379`) and stripping enclosing `[` `]`.
+#[cold]
+#[inline(never)]
+pub fn parse_fwd_spec(spec: &str) -> Result<(String, u16, String, u16), &'static str> {
+    let mut parts: Vec<(&str, bool)> = Vec::with_capacity(4);
+    let bytes = spec.as_bytes();
+    let mut i = 0usize;
+    loop {
+        if parts.len() >= 4 {
+            return Err("forward spec must be [bind_ip:]port:dst_host:dst_port");
+        }
+        if i < bytes.len() && bytes[i] == b'[' {
+            let inner_start = i + 1;
+            let mut j = inner_start;
+            while j < bytes.len() && bytes[j] != b']' {
+                if bytes[j] == b'[' {
+                    return Err("malformed bracketed IPv6 address in forward spec");
+                }
+                j += 1;
+            }
+            if j >= bytes.len() || j == inner_start {
+                return Err("malformed bracketed IPv6 address in forward spec");
+            }
+            let inner = &spec[inner_start..j];
+            if inner.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err("invalid bracketed IPv6 address in forward spec");
+            }
+            parts.push((inner, true));
+            i = j + 1;
+            if i == bytes.len() {
+                break;
+            }
+            if bytes[i] != b':' {
+                return Err("malformed bracketed IPv6 address in forward spec");
+            }
+            i += 1;
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b':' {
+                if bytes[i] == b'[' || bytes[i] == b']' {
+                    return Err("malformed bracket in forward spec");
+                }
+                i += 1;
+            }
+            parts.push((&spec[start..i], false));
+            if i == bytes.len() {
+                break;
+            }
+            i += 1;
+        }
+    }
+
+    let (bind_ip, bind_p_tok, dst_h, dst_p_tok) = match parts.as_slice() {
+        [a, b, c] => (("127.0.0.1", false), *a, *b, *c),
+        [a, b, c, d] => (*a, *b, *c, *d),
+        _ => return Err("forward spec must be [bind_ip:]port:dst_host:dst_port"),
+    };
+    if bind_p_tok.1 || dst_p_tok.1 {
+        return Err("invalid port");
+    }
+    let bind_p = bind_p_tok.0.parse::<u16>().map_err(|_| "invalid port")?;
+    let dst_p = dst_p_tok.0.parse::<u16>().map_err(|_| "invalid port")?;
+    if bind_ip.0.is_empty() || dst_h.0.is_empty() || dst_p == 0 {
+        return Err("invalid forward spec");
+    }
+    let canon_host = |tok: (&str, bool)| -> String {
+        if tok.1 {
+            tok.0
+                .parse::<std::net::Ipv6Addr>()
+                .map(|v6| v6.to_string())
+                .unwrap_or_else(|_| tok.0.to_owned())
+        } else {
+            tok.0.to_owned()
+        }
+    };
+    Ok((canon_host(bind_ip), bind_p, canon_host(dst_h), dst_p))
 }
 
 #[cold]

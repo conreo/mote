@@ -54,6 +54,11 @@ fn unique_tmp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("mote_t2_{tag}_{}_{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp test dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700 test dir");
+    }
     dir
 }
 
@@ -212,7 +217,7 @@ fn authorized_keys_policy_parsing_and_hub_enforcement() {
     let sk_pub = format_openssh_sk_ed25519_pub(&k_sk.public, "ssh:prod", "yk@ops").unwrap();
 
     let text = format!(
-        "restrict,permitopen=\"127.0.0.1:5432\",permitopen=\"[::1]:6379\",no-pty,no-bulk-cp,command=\"echo ok\" {ed_pub}\n\
+        "restrict,port-forwarding,permitopen=\"127.0.0.1:5432\",permitopen=\"[::1]:6379\",no-pty,no-bulk-cp,command=\"echo ok\" {ed_pub}\n\
          verify-required,no-port-forwarding,command=\"uname -a\",user=deploy {sk_pub}\n"
     );
     let parsed = parse_authorized_keys_with_users(&text, false).expect("parse restricted keys");
@@ -226,6 +231,7 @@ fn authorized_keys_policy_parsing_and_hub_enforcement() {
     assert!(ed_pol.no_pty);
     assert!(ed_pol.no_bulk_cp);
     assert!(!ed_pol.no_port_forwarding);
+    assert!(ed_pol.no_agent_forwarding);
     assert_eq!(ed_pol.command.as_deref(), Some("echo ok"));
     assert_eq!(ed_pol.cap_deny_mask(), CAP_PTY | CAP_BULK_CP);
 
@@ -306,6 +312,7 @@ fn authorized_keys_policy_parsing_and_hub_enforcement() {
         no_port_forwarding: false,
         no_pty: true,
         no_bulk_cp: true,
+        no_agent_forwarding: true,
         command: Some("echo ok".into()),
     });
 
@@ -806,6 +813,7 @@ fn live_authorized_keys_command_standard_and_privsep_mak1() {
         let mode = if use_privsep { "privsep" } else { "standard" };
         let sub = dir.join(mode);
         fs::create_dir_all(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
         let count_file = sub.join("invocations.log");
         let fail_flag = sub.join("force_fail");
         let script = sub.join("auth_lookup.sh");

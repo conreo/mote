@@ -1542,7 +1542,14 @@ fn run_udp_daemon_loop(
                                             && (p.granted_caps & CAP_PTY) == 0
                                             && ct_eq_32(&p.confirm_mac, &cc_mac)
                                     }) {
-                                        if denied_p.key_policy.no_pty {
+                                        if denied_p.key_policy.no_pty
+                                            || denied_p.key_policy.command.is_some()
+                                        {
+                                            let reason = if denied_p.key_policy.no_pty {
+                                                "no-pty"
+                                            } else {
+                                                "command-restricted"
+                                            };
                                             if let Some(ref alog) = audit_log {
                                                 alog.record_with_signer(
                                                     &hub.server_id,
@@ -1550,7 +1557,7 @@ fn run_udp_daemon_loop(
                                                     denied_p.cid,
                                                     &hex_encode(&denied_p.client_pub[..8]),
                                                     "policy_denied",
-                                                    "no-pty",
+                                                    reason,
                                                 );
                                             }
                                         }
@@ -1805,9 +1812,15 @@ impl ClientAudit<'_> {
 }
 
 fn fmt_host_port_plain(host: &str, port: u16) -> String {
-    let mut s = String::with_capacity(host.len() + 7);
-    s.push_str(host);
-    s.push(':');
+    let mut s = String::with_capacity(host.len() + 9);
+    if host.contains(':') && !host.starts_with('[') {
+        s.push('[');
+        s.push_str(host);
+        s.push_str("]:");
+    } else {
+        s.push_str(host);
+        s.push(':');
+    }
     push_u64_str(&mut s, port as u64);
     s
 }
@@ -3064,6 +3077,9 @@ fn handle_tcp_client(
             if link.key_policy.no_pty {
                 return Err(deny_chan_policy(&mut ch, 0, &aud, "no-pty"));
             }
+            if link.key_policy.command.is_some() {
+                return Err(deny_chan_policy(&mut ch, 0, &aud, "command-restricted"));
+            }
             return Err(RtErr::V2(Mote2CryptoError::CapabilityDenied));
         }
         if strict_worker_sandbox && exec_broker.is_none() {
@@ -3135,6 +3151,7 @@ fn handle_tcp_client(
             rdet.push_str(&command);
             rev.set_detail(rdet);
             rev.set_required_cap(CAP_EXEC);
+            rev.set_exec_command(command.clone());
             if rev.is_revoked() {
                 let _ = ch.conn.shutdown(Shutdown::Both);
                 return Ok(());
@@ -3268,6 +3285,7 @@ fn handle_tcp_client(
             rdet.push_str(&target_host);
             rev.set_detail(rdet);
             rev.set_required_cap(CAP_PORT_FWD);
+            rev.set_is_unix_fwd();
             if rev.is_revoked() {
                 let _ = ch.send_frame(&Mote2Frame::ChanClose {
                     chan_id,
@@ -3305,6 +3323,9 @@ fn handle_tcp_client(
             if (link.granted_caps & CAP_PTY) == 0 {
                 if link.key_policy.no_pty {
                     return Err(deny_chan_policy(&mut ch, chan_id, &aud, "no-pty"));
+                }
+                if link.key_policy.command.is_some() {
+                    return Err(deny_chan_policy(&mut ch, chan_id, &aud, "command-restricted"));
                 }
                 return Err(RtErr::V2(Mote2CryptoError::CapabilityDenied));
             }
@@ -3423,12 +3444,30 @@ fn handle_tcp_client(
             kind: CHAN_KIND_AGENT_FWD,
             ..
         } => {
+            if link.key_policy.no_agent_forwarding {
+                return Err(deny_chan_policy(
+                    &mut ch,
+                    chan_id,
+                    &aud,
+                    "no-agent-forwarding",
+                ));
+            }
             if (link.granted_caps & (CAP_PTY | CAP_EXEC)) == 0
                 || (link.granted_caps & CAP_READ_ONLY) != 0
             {
                 return Err(RtErr::V2(Mote2CryptoError::CapabilityDenied));
             }
             rev.set_detail("agent_fwd".to_owned());
+            rev.set_is_agent_fwd();
+            if rev.is_revoked() {
+                let _ = ch.send_frame(&Mote2Frame::ChanClose {
+                    chan_id,
+                    code: 0x1000_006F,
+                });
+                let _ = ch.conn.flush();
+                let _ = ch.conn.shutdown(Shutdown::Both);
+                return Ok(());
+            }
             aud.rec("agent_fwd_open", "standalone");
             crate::agent_fwd::serve_standalone_agent_fwd_channel(
                 ch,
@@ -3448,6 +3487,9 @@ fn handle_tcp_client(
             if (link.granted_caps & CAP_BULK_CP) == 0 {
                 if link.key_policy.no_bulk_cp {
                     return Err(deny_chan_policy(&mut ch, chan_id, &aud, "no-bulk-cp"));
+                }
+                if link.key_policy.command.is_some() {
+                    return Err(deny_chan_policy(&mut ch, chan_id, &aud, "command-restricted"));
                 }
                 return Err(RtErr::V2(Mote2CryptoError::CapabilityDenied));
             }
@@ -3557,6 +3599,8 @@ impl MuxExec {
 
 struct MuxTcpFwd {
     chan_id: u64,
+    target_host: String,
+    target_port: u16,
     stream: Option<TcpStream>,
     tx_buf: Vec<u8>,
     tx_off: usize,
@@ -3689,10 +3733,47 @@ fn seal_mux_exec_error(
     ch.seal_frame_into(&Mote2Frame::ExecExit { req_id, exit_code: code }, false, tx_buf)
 }
 
+fn authorize_mux_exec(
+    live_caps: u32,
+    initial_cmd_prefix: &str,
+    live_cmd_prefix: Option<&str>,
+    command: &str,
+) -> Result<(), Mote2CryptoError> {
+    authorize_capability(live_caps, CAP_EXEC, initial_cmd_prefix, command)?;
+    if let Some(live_prefix) = live_cmd_prefix {
+        authorize_capability(live_caps, CAP_EXEC, live_prefix, command)?;
+    }
+    Ok(())
+}
+
+fn close_revoked_mux_session(
+    ch: &mut TcpV2Channel,
+    execs: &mut Vec<MuxExec>,
+    tcp_fwds: &mut Vec<MuxTcpFwd>,
+    bulk_cps: &mut Vec<MuxBulkCp>,
+    agent_fwds: &mut Vec<MuxAgentFwd>,
+) {
+    // Immediately drop all child processes, forwards, temp files, and remote agent sockets.
+    execs.clear();
+    tcp_fwds.clear();
+    for cp in bulk_cps.iter_mut() {
+        cp.abort_broker();
+    }
+    bulk_cps.clear();
+    agent_fwds.clear();
+    let _ = ch.conn.set_nonblocking(false);
+    let _ = ch.send_frame(&Mote2Frame::ChanClose {
+        chan_id: 0,
+        code: 0x1000_006F,
+    });
+    let _ = ch.conn.flush();
+    let _ = ch.conn.shutdown(Shutdown::Both);
+}
+
 /// Persistent multi-request multiplexed MOTE/2 TCP session loop (`ControlMaster` & `-A`).
 /// Serves sequential or interleaved `ExecReq`, `CHAN_KIND_TCP_FWD`, `CHAN_KIND_BULK_CP`,
 /// `CHAN_KIND_AGENT_FWD`, and `CHAN_KIND_MUX_PING` over a single PQ-authenticated `TcpV2Channel`,
-/// enforcing `CAP_*` and live `SIGHUP` revocation on every request and mid-stream.
+/// enforcing `CAP_*` and live `SIGHUP` revocation + policy tightening on every request and mid-stream.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -3739,28 +3820,140 @@ fn serve_tcp_mux_session(
     let mut rx_tmp = [0u8; 16_384];
     let mut ag_chunks: Vec<(u64, bool, Vec<u8>)> = Vec::new();
     let mut session_closed = false;
+    let mut last_policy_epoch = rev.last_checked_epoch;
 
     while !stop.load(Ordering::Relaxed) && !session_closed {
         if rev.is_revoked() {
-            // Immediately drop all child processes, forwards, temp files, and remote agent sockets.
-            execs.clear();
-            tcp_fwds.clear();
-            for cp in &mut bulk_cps {
-                cp.abort_broker();
-            }
-            bulk_cps.clear();
-            agent_fwds.clear();
-            let _ = ch.conn.set_nonblocking(false);
-            let _ = ch.send_frame(&Mote2Frame::ChanClose {
-                chan_id: 0,
-                code: 0x1000_006F,
-            });
-            let _ = ch.conn.flush();
-            let _ = ch.conn.shutdown(Shutdown::Both);
+            close_revoked_mux_session(
+                &mut ch,
+                &mut execs,
+                &mut tcp_fwds,
+                &mut bulk_cps,
+                &mut agent_fwds,
+            );
             return Ok(());
         }
 
         let mut did_work = false;
+
+        // Re-check all active mux sub-channels whenever `SIGHUP` updates AuthStore.
+        if current_reload_epoch() != last_policy_epoch {
+            let cur_store_epoch = rev.store_reload_epoch();
+            if cur_store_epoch != last_policy_epoch {
+                let Some((live_caps, live_policy)) = rev.live_policy_and_caps(link.granted_caps)
+                else {
+                    rev.mark_revoked();
+                    close_revoked_mux_session(
+                        &mut ch,
+                        &mut execs,
+                        &mut tcp_fwds,
+                        &mut bulk_cps,
+                        &mut agent_fwds,
+                    );
+                    return Ok(());
+                };
+                last_policy_epoch = cur_store_epoch;
+
+                let mut eidx = 0usize;
+                while eidx < execs.len() {
+                    if authorize_mux_exec(
+                        live_caps,
+                        &link.allowed_cmd_prefix,
+                        live_policy.command.as_deref(),
+                        &execs[eidx].command,
+                    )
+                    .is_err()
+                    {
+                        let dropped = execs.swap_remove(eidx);
+                        let mut pdet = String::with_capacity(8 + dropped.command.len());
+                        pdet.push_str("command:");
+                        pdet.push_str(&dropped.command);
+                        aud.rec("policy_denied", &pdet);
+                        let _ = seal_mux_exec_error(
+                            &mut ch,
+                            &mut tx_buf,
+                            dropped.req_id,
+                            126,
+                            "policy_denied",
+                        );
+                        agent_fwds.retain(|a| a.bound_req_id != Some(dropped.req_id));
+                        did_work = true;
+                    } else {
+                        eidx += 1;
+                    }
+                }
+
+                let mut fidx = 0usize;
+                while fidx < tcp_fwds.len() {
+                    let cap_ok = (live_caps & CAP_PORT_FWD) != 0;
+                    let target_ok = live_policy.allows_forward_target(
+                        &tcp_fwds[fidx].target_host,
+                        tcp_fwds[fidx].target_port,
+                    );
+                    if !cap_ok || !target_ok {
+                        let dropped = tcp_fwds.swap_remove(fidx);
+                        if !cap_ok {
+                            aud.rec("policy_denied", "no-port-forwarding");
+                        } else {
+                            let det =
+                                fmt_host_port_plain(&dropped.target_host, dropped.target_port);
+                            aud.rec("policy_denied", &format!("permitopen:{det}"));
+                        }
+                        let _ = ch.seal_frame_into(
+                            &Mote2Frame::ChanClose {
+                                chan_id: dropped.chan_id,
+                                code: POLICY_DENIED_CHAN_CODE,
+                            },
+                            false,
+                            &mut tx_buf,
+                        );
+                        did_work = true;
+                    } else {
+                        fidx += 1;
+                    }
+                }
+
+                if (live_caps & CAP_BULK_CP) == 0 && !bulk_cps.is_empty() {
+                    let reason = if live_policy.no_bulk_cp {
+                        "no-bulk-cp"
+                    } else {
+                        "command-restricted"
+                    };
+                    for mut dropped in bulk_cps.drain(..) {
+                        dropped.abort_broker();
+                        aud.rec("policy_denied", reason);
+                        let _ = ch.seal_frame_into(
+                            &Mote2Frame::ChanClose {
+                                chan_id: dropped.chan_id(),
+                                code: CP_ERR_PERMISSION,
+                            },
+                            false,
+                            &mut tx_buf,
+                        );
+                    }
+                    did_work = true;
+                }
+
+                if (live_policy.no_agent_forwarding
+                    || (live_caps & (CAP_PTY | CAP_EXEC)) == 0
+                    || (live_caps & CAP_READ_ONLY) != 0)
+                    && !agent_fwds.is_empty()
+                {
+                    for dropped in agent_fwds.drain(..) {
+                        aud.rec("policy_denied", "no-agent-forwarding");
+                        let _ = ch.seal_frame_into(
+                            &Mote2Frame::ChanClose {
+                                chan_id: dropped.chan_id,
+                                code: POLICY_DENIED_CHAN_CODE,
+                            },
+                            false,
+                            &mut tx_buf,
+                        );
+                    }
+                    did_work = true;
+                }
+            }
+        }
 
         // 1. Collect completed async outbound TCP forward connections.
         while let Ok((cid, res)) = fwd_conn_rx.try_recv() {
@@ -3840,13 +4033,33 @@ fn serve_tcp_mux_session(
             let frame = ch.open_pkt(&pkt)?;
             match frame {
                 Mote2Frame::ExecReq { req_id, command } => {
-                    if let Err(e) = authorize_capability(
-                        link.granted_caps,
-                        CAP_EXEC,
+                    let Some((live_caps, live_policy)) =
+                        rev.live_policy_and_caps(link.granted_caps)
+                    else {
+                        rev.mark_revoked();
+                        close_revoked_mux_session(
+                            &mut ch,
+                            &mut execs,
+                            &mut tcp_fwds,
+                            &mut bulk_cps,
+                            &mut agent_fwds,
+                        );
+                        return Ok(());
+                    };
+                    if let Err(e) = authorize_mux_exec(
+                        live_caps,
                         &link.allowed_cmd_prefix,
+                        live_policy.command.as_deref(),
                         &command,
                     ) {
-                        aud.rec("exec_denied", &command);
+                        if live_policy.command.is_some() || link.key_policy.command.is_some() {
+                            let mut pdet = String::with_capacity(8 + command.len());
+                            pdet.push_str("command:");
+                            pdet.push_str(&command);
+                            aud.rec("policy_denied", &pdet);
+                        } else {
+                            aud.rec("exec_denied", &command);
+                        }
                         seal_mux_exec_error(&mut ch, &mut tx_buf, req_id, 126, &e.to_string())?;
                         continue;
                     }
@@ -3876,7 +4089,8 @@ fn serve_tcp_mux_session(
                         .find(|a| a.bound_req_id == Some(req_id))
                         .or_else(|| agent_fwds.iter().find(|a| a.bound_req_id.is_none()))
                         .map(|a| a.sock.path_str());
-                    let restricted = !link.allowed_cmd_prefix.is_empty();
+                    let restricted =
+                        !link.allowed_cmd_prefix.is_empty() || live_policy.command.is_some();
                     match ExecBackend::spawn_with_env(
                         &command,
                         restricted,
@@ -3954,36 +4168,57 @@ fn serve_tcp_mux_session(
                     target_host,
                     target_port,
                 } => {
+                    let Some((live_caps, live_policy)) =
+                        rev.live_policy_and_caps(link.granted_caps)
+                    else {
+                        rev.mark_revoked();
+                        close_revoked_mux_session(
+                            &mut ch,
+                            &mut execs,
+                            &mut tcp_fwds,
+                            &mut bulk_cps,
+                            &mut agent_fwds,
+                        );
+                        return Ok(());
+                    };
                     let dup = chan_id == 0
                         || tcp_fwds.iter().any(|f| f.chan_id == chan_id)
                         || bulk_cps.iter().any(|c| c.chan_id() == chan_id)
                         || agent_fwds.iter().any(|a| a.chan_id == chan_id);
                     if dup
                         || tcp_fwds.len() >= MAX_MUX_FWDS
-                        || (link.granted_caps & CAP_PORT_FWD) == 0
+                        || (live_caps & CAP_PORT_FWD) == 0
                         || target_port == 0
                         || validate_fwd_host(&target_host).is_err()
                     {
-                        if (link.granted_caps & CAP_PORT_FWD) == 0
-                            && link.key_policy.no_port_forwarding
+                        if (live_caps & CAP_PORT_FWD) == 0
+                            && (live_policy.no_port_forwarding
+                                || link.key_policy.no_port_forwarding)
                         {
                             aud.rec("policy_denied", "no-port-forwarding");
                         }
                         ch.seal_frame_into(
-                            &Mote2Frame::ChanClose { chan_id, code: 13 },
+                            &Mote2Frame::ChanClose {
+                                chan_id,
+                                code: POLICY_DENIED_CHAN_CODE,
+                            },
                             false,
                             &mut tx_buf,
                         )?;
                         continue;
                     }
-                    if !link
-                        .key_policy
-                        .allows_forward_target(&target_host, target_port)
+                    if !live_policy.allows_forward_target(&target_host, target_port)
+                        || !link
+                            .key_policy
+                            .allows_forward_target(&target_host, target_port)
                     {
                         let det = fmt_host_port_plain(&target_host, target_port);
                         aud.rec("policy_denied", &format!("permitopen:{det}"));
                         ch.seal_frame_into(
-                            &Mote2Frame::ChanClose { chan_id, code: 13 },
+                            &Mote2Frame::ChanClose {
+                                chan_id,
+                                code: POLICY_DENIED_CHAN_CODE,
+                            },
                             false,
                             &mut tx_buf,
                         )?;
@@ -4003,6 +4238,8 @@ fn serve_tcp_mux_session(
                     aud.rec("tcp_fwd", &det);
                     tcp_fwds.push(MuxTcpFwd {
                         chan_id,
+                        target_host: target_host.clone(),
+                        target_port,
                         stream: None,
                         tx_buf: Vec::new(),
                         tx_off: 0,
@@ -4029,16 +4266,35 @@ fn serve_tcp_mux_session(
                     target_host,
                     target_port,
                 } => {
+                    let Some((live_caps, live_policy)) =
+                        rev.live_policy_and_caps(link.granted_caps)
+                    else {
+                        rev.mark_revoked();
+                        close_revoked_mux_session(
+                            &mut ch,
+                            &mut execs,
+                            &mut tcp_fwds,
+                            &mut bulk_cps,
+                            &mut agent_fwds,
+                        );
+                        return Ok(());
+                    };
                     let dup = chan_id == 0
                         || tcp_fwds.iter().any(|f| f.chan_id == chan_id)
                         || bulk_cps.iter().any(|c| c.chan_id() == chan_id)
                         || agent_fwds.iter().any(|a| a.chan_id == chan_id);
                     if dup
                         || bulk_cps.len() >= MAX_MUX_CPS
-                        || (link.granted_caps & CAP_BULK_CP) == 0
+                        || (live_caps & CAP_BULK_CP) == 0
                     {
-                        if (link.granted_caps & CAP_BULK_CP) == 0 && link.key_policy.no_bulk_cp {
-                            aud.rec("policy_denied", "no-bulk-cp");
+                        if (live_caps & CAP_BULK_CP) == 0 {
+                            if live_policy.no_bulk_cp || link.key_policy.no_bulk_cp {
+                                aud.rec("policy_denied", "no-bulk-cp");
+                            } else if live_policy.command.is_some()
+                                || link.key_policy.command.is_some()
+                            {
+                                aud.rec("policy_denied", "command-restricted");
+                            }
                         }
                         ch.seal_frame_into(
                             &Mote2Frame::ChanClose {
@@ -4194,14 +4450,42 @@ fn serve_tcp_mux_session(
                     target_host,
                     target_port: _,
                 } => {
+                    let Some((live_caps, live_policy)) =
+                        rev.live_policy_and_caps(link.granted_caps)
+                    else {
+                        rev.mark_revoked();
+                        close_revoked_mux_session(
+                            &mut ch,
+                            &mut execs,
+                            &mut tcp_fwds,
+                            &mut bulk_cps,
+                            &mut agent_fwds,
+                        );
+                        return Ok(());
+                    };
                     let dup = chan_id == 0
                         || tcp_fwds.iter().any(|f| f.chan_id == chan_id)
                         || bulk_cps.iter().any(|c| c.chan_id() == chan_id)
                         || agent_fwds.iter().any(|a| a.chan_id == chan_id);
+                    if !dup
+                        && (live_policy.no_agent_forwarding
+                            || link.key_policy.no_agent_forwarding)
+                    {
+                        aud.rec("policy_denied", "no-agent-forwarding");
+                        ch.seal_frame_into(
+                            &Mote2Frame::ChanClose {
+                                chan_id,
+                                code: POLICY_DENIED_CHAN_CODE,
+                            },
+                            false,
+                            &mut tx_buf,
+                        )?;
+                        continue;
+                    }
                     if dup
                         || agent_fwds.len() >= MAX_MUX_AGENTS
-                        || (link.granted_caps & (CAP_PTY | CAP_EXEC)) == 0
-                        || (link.granted_caps & CAP_READ_ONLY) != 0
+                        || (live_caps & (CAP_PTY | CAP_EXEC)) == 0
+                        || (live_caps & CAP_READ_ONLY) != 0
                     {
                         ch.seal_frame_into(
                             &Mote2Frame::ChanClose { chan_id, code: 1 },
@@ -5646,6 +5930,16 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
         }
         if let Some(ref u) = ac.user {
             crate::openssh_compat::validate_target_os_user(u, opts.allow_root_users)?;
+        }
+        #[cfg(unix)]
+        if opts.run_as_user.is_none() && !opts.strict_worker_sandbox {
+            let euid = unsafe { libc::geteuid() };
+            crate::v03_ops::validate_auth_cmd_root_policy(
+                euid,
+                ac.user.as_deref(),
+                opts.allow_root_users,
+            )
+            .map_err(RtErr::Owned)?;
         }
     }
     let host_signer = if let Some(ref brk) = opts.exec_broker {
