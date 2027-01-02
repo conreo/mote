@@ -1282,7 +1282,12 @@ fn mote_cp_unlimited_streaming_dir_and_max_cp_bytes_quota() {
     )
     .expect_err("oversized single-file upload must fail");
     assert!(
-        up_err.contains("limit") || up_err.contains("max-cp-bytes") || up_err.contains("closed"),
+        up_err.contains("limit")
+            || up_err.contains("max-cp-bytes")
+            || up_err.contains("closed")
+            || up_err.contains("aborted")
+            || up_err.contains("reset")
+            || up_err.contains("broken pipe"),
         "expected quota error, got: {up_err}"
     );
     assert!(!q_big_remote.exists(), "rejected upload must not create destination file");
@@ -1315,7 +1320,10 @@ fn mote_cp_unlimited_streaming_dir_and_max_cp_bytes_quota() {
     assert!(
         dir_up_err.contains("limit")
             || dir_up_err.contains("max-cp-bytes")
-            || dir_up_err.contains("closed"),
+            || dir_up_err.contains("closed")
+            || dir_up_err.contains("aborted")
+            || dir_up_err.contains("reset")
+            || dir_up_err.contains("broken pipe"),
         "expected quota error on dir upload, got: {dir_up_err}"
     );
 

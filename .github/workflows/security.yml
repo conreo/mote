@@ -23,11 +23,10 @@ jobs:
       - name: Enforce zero clippy warnings across all targets
         working-directory: rust
         run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
       - name: RustSec vulnerability advisory audit
-        uses: rustsec/audit-check@v2
-        with:
-          path: rust/Cargo.lock
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo audit --file rust/Cargo.lock
       - name: Python MCP server unit tests
         run: python3 -m unittest discover -s integrations/mote-mcp -v
 
