@@ -38,12 +38,13 @@ use crate::mote2_features::{
 use crate::mote2_runtime::{
     accept_pq_tcp_handshake, addr_tag, client_connect_timeout, client_quiet_mode,
     connect_pq_tcp_with_cert, connect_pq_tcp_with_cert_timeout, fmt_rt_err, is_would_block,
-    new_daemon_hub, poll_tcp_nb, serve_tcp_exec_req_with_broker, wall_unix_seconds,
+    new_daemon_hub_with_signer, poll_tcp_nb, serve_tcp_exec_req_with_broker, wall_unix_seconds,
     write_tcp_frame, RtErr, TcpV2Channel, EXEC_IO_TIMEOUT,
 };
 use crate::openssh_compat::{resolve_host_addr, KeyUserBinding, SkAuthorizedKey};
 use crate::privsep::{
-    apply_daemon_seccomp, apply_strict_worker_sandbox, ExecBrokerClient, ManagedPty,
+    apply_daemon_seccomp, apply_strict_worker_sandbox, ExecBrokerClient, HostSigner, ManagedPty,
+    CP_IPC_DATA, CP_IPC_EOF, CP_IPC_OK, CP_IPC_RESUME_INFO,
 };
 use crate::pty_sys::{
     create_exclusive_file_0600, is_user_denied_err, validate_in_process_target_user, LocalTty,
@@ -175,18 +176,18 @@ impl Drop for ActiveSlotGuard {
 }
 
 /// Removes a temporary upload/download file automatically on any error path until disarmed.
-struct TempFileGuard(Option<PathBuf>);
+pub(crate) struct TempFileGuard(Option<PathBuf>);
 
 impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self(Some(path))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.0.as_deref().unwrap_or_else(|| Path::new(""))
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.0 = None;
     }
 }
@@ -311,14 +312,14 @@ fn sync_collab_if_dirty(
 
 fn audit_rec(
     audit_log: &Option<Arc<PersistentAuditLog>>,
-    audit_id: Option<&IdentityKey>,
+    audit_signer: Option<&HostSigner>,
     cid: u64,
     actor: &str,
     kind: &str,
     detail: &str,
 ) {
-    if let (Some(ref alog), Some(id)) = (audit_log, audit_id) {
-        alog.record(id, wall_unix_seconds(), cid, actor, kind, detail);
+    if let (Some(ref alog), Some(signer)) = (audit_log, audit_signer) {
+        alog.record_with_signer(signer, wall_unix_seconds(), cid, actor, kind, detail);
     }
 }
 
@@ -382,14 +383,21 @@ fn purge_revoked_detached(
     detached: &SharedDetached,
     auth_store: &SharedAuthStore,
     audit_log: &Option<Arc<PersistentAuditLog>>,
-    audit_id: &IdentityKey,
+    audit_signer: &HostSigner,
     collab: &SharedCollabHub,
     last_epoch: &mut u64,
 ) {
     if current_reload_epoch() == *last_epoch {
         return;
     }
-    purge_revoked_detached_slow(detached, auth_store, audit_log, audit_id, collab, last_epoch);
+    purge_revoked_detached_slow(
+        detached,
+        auth_store,
+        audit_log,
+        audit_signer,
+        collab,
+        last_epoch,
+    );
 }
 
 #[cold]
@@ -398,7 +406,7 @@ fn purge_revoked_detached_slow(
     detached: &SharedDetached,
     auth_store: &SharedAuthStore,
     audit_log: &Option<Arc<PersistentAuditLog>>,
-    audit_id: &IdentityKey,
+    audit_signer: &HostSigner,
     collab: &SharedCollabHub,
     last_epoch: &mut u64,
 ) {
@@ -421,7 +429,7 @@ fn purge_revoked_detached_slow(
                 detail.push_str(&d.name);
                 audit_rec(
                     audit_log,
-                    Some(audit_id),
+                    Some(audit_signer),
                     d.cid,
                     &actor,
                     "session_revoked",
@@ -509,7 +517,7 @@ fn store_detached(
     }
 }
 
-fn validate_cp_path(path: &str) -> Result<&Path, RtErr> {
+pub(crate) fn validate_cp_path(path: &str) -> Result<&Path, RtErr> {
     if path.is_empty()
         || path.len() > 1024
         || path.bytes().any(|b| b == 0)
@@ -540,7 +548,7 @@ pub(crate) fn validate_fwd_host(host: &str) -> Result<(), RtErr> {
 
 #[cold]
 #[inline(never)]
-fn open_exclusive_temp_sibling(dst_path: &Path) -> Result<(TempFileGuard, File), RtErr> {
+pub(crate) fn open_exclusive_temp_sibling(dst_path: &Path) -> Result<(TempFileGuard, File), RtErr> {
     if fs::symlink_metadata(dst_path)
         .map(|m| m.is_dir())
         .unwrap_or(false)
@@ -572,7 +580,7 @@ pub fn cp_part_path(dst_path: &Path) -> PathBuf {
 
 #[cold]
 #[inline(never)]
-fn open_or_create_part_file_0600(part_path: &Path) -> Result<File, RtErr> {
+pub(crate) fn open_or_create_part_file_0600(part_path: &Path) -> Result<File, RtErr> {
     if let Ok(m) = fs::symlink_metadata(part_path) {
         if m.file_type().is_symlink() || !m.is_file() {
             return Err(RtErr::Msg("cp partial path is not a regular file"));
@@ -625,7 +633,7 @@ fn open_existing_regular_nofollow(path: &Path) -> Result<File, RtErr> {
 /// Stream-hash `[0..exact_len]` from `reader` into a `Sha256` hasher, advancing the reader
 /// cursor to `exact_len` in a single sequential pass.
 #[inline(never)]
-fn hash_prefix_exact(
+pub(crate) fn hash_prefix_exact(
     reader: &mut dyn Read,
     exact_len: u64,
 ) -> Result<(Sha256, [u8; 32]), RtErr> {
@@ -741,17 +749,17 @@ fn send_cp_from_file(
     send_cp_reader(ch, &mut file, chan_id, max_bytes, send_sha_in_eof, rev)
 }
 
-const CP_ERR_IO: u32 = 5;
-const CP_ERR_NOT_FOUND: u32 = 2;
-const CP_ERR_PERMISSION: u32 = 13;
-const CP_ERR_IS_DIR: u32 = 21;
-const CP_ERR_INVALID_PATH: u32 = 22;
-const CP_ERR_TOO_LARGE: u32 = 27;
-const CP_ERR_RESUME_MISMATCH: u32 = 74;
+pub(crate) const CP_ERR_IO: u32 = 5;
+pub(crate) const CP_ERR_NOT_FOUND: u32 = 2;
+pub(crate) const CP_ERR_PERMISSION: u32 = 13;
+pub(crate) const CP_ERR_IS_DIR: u32 = 21;
+pub(crate) const CP_ERR_INVALID_PATH: u32 = 22;
+pub(crate) const CP_ERR_TOO_LARGE: u32 = 27;
+pub(crate) const CP_ERR_RESUME_MISMATCH: u32 = 74;
 
 #[cold]
 #[inline(never)]
-fn cp_err_to_code(e: &RtErr) -> Option<u32> {
+pub(crate) fn cp_err_to_code(e: &RtErr) -> Option<u32> {
     match e {
         RtErr::Io(_, ioe) => Some(match ioe.kind() {
             std::io::ErrorKind::NotFound => CP_ERR_NOT_FOUND,
@@ -1307,7 +1315,7 @@ fn poll_and_log_sighup(auth_store: &SharedAuthStore) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn run_udp_daemon_loop(
     sock: UdpSocket,
-    server_id_seed: Zeroizing<[u8; 32]>,
+    host_signer: HostSigner,
     auth_store: SharedAuthStore,
     audit_log: Option<Arc<PersistentAuditLog>>,
     collab: SharedCollabHub,
@@ -1318,13 +1326,12 @@ fn run_udp_daemon_loop(
     detached: SharedDetached,
     stop: Arc<AtomicBool>,
 ) -> Result<(), RtErr> {
-    let server_id = IdentityKey::from_seed(*server_id_seed);
-    drop(server_id_seed);
     let (init_auth, init_sk, init_users, init_cas, mut hub_auth_epoch) =
         snapshot_auth_with_users_and_epoch(&auth_store);
     let mut last_detached_purge_epoch = hub_auth_epoch;
     let cookie_secret = Zeroizing::new(random_bytes::<32>()?);
-    let mut hub = new_daemon_hub(server_id, *cookie_secret, true, init_auth, init_cas);
+    let mut hub =
+        new_daemon_hub_with_signer(host_signer, *cookie_secret, true, init_auth, init_cas);
     hub.authorized_sk_clients = init_sk;
     hub.key_users = init_users;
     let epoch = Instant::now();
@@ -1422,7 +1429,7 @@ fn run_udp_daemon_loop(
                                     if strict_worker_sandbox && exec_broker.is_none() {
                                         eprintln!("mote-daemon: interactive UDP PTY denied under --privsep without Monitor broker");
                                         if let Some(ref alog) = audit_log {
-                                            alog.record(
+                                            alog.record_with_signer(
                                                 &hub.server_id,
                                                 now_s,
                                                 cid,
@@ -1454,7 +1461,7 @@ fn run_udp_daemon_loop(
                                             let msg = fmt_rt_err(e);
                                             if is_user_denied_err(&msg) {
                                                 if let Some(ref alog) = audit_log {
-                                                    alog.record(
+                                                    alog.record_with_signer(
                                                         &hub.server_id,
                                                         now_s,
                                                         cid,
@@ -1468,7 +1475,7 @@ fn run_udp_daemon_loop(
                                         }
                                     };
                                     if let Some(ref alog) = audit_log {
-                                        alog.record(
+                                        alog.record_with_signer(
                                             &hub.server_id,
                                             now_s,
                                             cid,
@@ -1626,7 +1633,7 @@ fn require_cap(granted: u32, need: u32) -> Result<(), RtErr> {
 
 struct ClientAudit<'a> {
     log: &'a Option<Arc<PersistentAuditLog>>,
-    id: &'a IdentityKey,
+    signer: &'a HostSigner,
     cid: u64,
     actor: &'a str,
 }
@@ -1635,7 +1642,14 @@ impl ClientAudit<'_> {
     #[cold]
     #[inline(never)]
     fn rec(&self, kind: &str, detail: &str) {
-        audit_rec(self.log, Some(self.id), self.cid, self.actor, kind, detail);
+        audit_rec(
+            self.log,
+            Some(self.signer),
+            self.cid,
+            self.actor,
+            kind,
+            detail,
+        );
     }
 }
 
@@ -2265,6 +2279,462 @@ fn serve_tcp_bulk_cp_download_resume(
 
 #[cold]
 #[inline(never)]
+fn send_cp_error_close(ch: &mut TcpV2Channel, chan_id: u64, code: u32) {
+    let _ = ch.send_frame(&Mote2Frame::ChanClose { chan_id, code });
+    let _ = ch.conn.flush();
+    // Graceful half-close + brief drain prevents TCP RST (especially on Windows)
+    // from discarding the buffered ChanClose error frame while the client is writing.
+    let _ = ch.conn.shutdown(std::net::Shutdown::Write);
+    let _ = ch.conn.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut drain = [0u8; 4096];
+    for _ in 0..8 {
+        match ch.conn.read(&mut drain) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => continue,
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn serve_tcp_bulk_cp_brokered(
+    mut ch: TcpV2Channel,
+    chan_id: u64,
+    path_str: &str,
+    mode: u16,
+    max_cp_bytes: u64,
+    broker: &ExecBrokerClient,
+    target_user: &str,
+    aud: &ClientAudit<'_>,
+    rev: &mut SessionRevocationGuard<'_>,
+) -> Result<(), RtErr> {
+    if rev.is_revoked() {
+        return Err(RtErr::Msg("session revoked"));
+    }
+    let mut ipc = match broker.open_cp_session(target_user, mode, path_str, max_cp_bytes) {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            if is_user_denied_err(&msg) {
+                aud.rec("user_denied", &msg);
+            }
+            send_cp_error_close(&mut ch, chan_id, code);
+            return Err(RtErr::Owned(msg));
+        }
+    };
+    let mut det = String::with_capacity(20 + target_user.len() + path_str.len());
+    det.push_str("mode=");
+    push_u64_str(&mut det, mode as u64);
+    det.push_str(":user=");
+    det.push_str(target_user);
+    det.push(':');
+    det.push_str(path_str);
+    aud.rec("bulk_cp", &det);
+
+    let res: Result<(), (Option<u32>, RtErr)> = match mode {
+        CP_MODE_UPLOAD | CP_MODE_UPLOAD_DIR => (|| {
+            let mut hasher = Sha256::new();
+            let mut total = 0u64;
+            let worker_sha: [u8; 32];
+            loop {
+                if rev.is_revoked() {
+                    ipc.send_abort();
+                    return Err((None, RtErr::Msg("session revoked")));
+                }
+                let Some(frame) = ch.recv_frame().map_err(|e| {
+                    ipc.send_abort();
+                    (None, e)
+                })?
+                else {
+                    ipc.send_abort();
+                    return Err((None, RtErr::Msg("unexpected EOF during cp transfer")));
+                };
+                match frame {
+                    Mote2Frame::ChanClose { chan_id: cid, code }
+                        if cid == chan_id && code != 0 =>
+                    {
+                        ipc.send_abort();
+                        return Err((None, cp_code_to_err(code)));
+                    }
+                    Mote2Frame::ChanData {
+                        chan_id: cid,
+                        offset,
+                        eof,
+                        data,
+                    } if cid == chan_id => {
+                        if offset != total {
+                            ipc.send_abort();
+                            return Err((None, RtErr::Msg("cp offset mismatch")));
+                        }
+                        let next_total = total.checked_add(data.len() as u64).ok_or_else(|| {
+                            ipc.send_abort();
+                            (Some(CP_ERR_TOO_LARGE), RtErr::Msg("cp exceeds size limit"))
+                        })?;
+                        if next_total > max_cp_bytes {
+                            ipc.send_abort();
+                            return Err((
+                                Some(CP_ERR_TOO_LARGE),
+                                RtErr::Msg("cp exceeds size limit"),
+                            ));
+                        }
+                        if !data.is_empty() {
+                            hasher.update(&data);
+                            ipc.write_frame(CP_IPC_DATA, &data)
+                                .map_err(|(c, m)| (Some(c), RtErr::Owned(m)))?;
+                            total = next_total;
+                        }
+                        if eof {
+                            worker_sha = hasher.finalize().into();
+                            ipc.write_frame(CP_IPC_EOF, &worker_sha)
+                                .map_err(|(c, m)| (Some(c), RtErr::Owned(m)))?;
+                            ipc.flush().map_err(|(c, m)| (Some(c), RtErr::Owned(m)))?;
+                            break;
+                        }
+                    }
+                    _ => {
+                        ipc.send_abort();
+                        return Err((None, RtErr::Msg("unexpected frame during cp transfer")));
+                    }
+                }
+            }
+            let (tag, pl) = ipc
+                .read_frame()
+                .map_err(|(c, m)| (Some(c), RtErr::Owned(m)))?;
+            if tag != CP_IPC_OK || pl.len() != 40 {
+                return Err((Some(CP_ERR_IO), RtErr::Msg("invalid MPC1 upload receipt")));
+            }
+            let ipc_total = u64::from_le_bytes(pl[0..8].try_into().unwrap());
+            let ipc_sha: [u8; 32] = pl[8..40].try_into().unwrap();
+            if ipc_total != total || !ct_eq_32(&ipc_sha, &worker_sha) {
+                return Err((
+                    Some(CP_ERR_IO),
+                    RtErr::Msg("SHA-256 mismatch on brokered cp upload"),
+                ));
+            }
+            ch.send_frame(&Mote2Frame::ChanData {
+                chan_id,
+                offset: total,
+                eof: true,
+                data: ipc_sha.to_vec(),
+            })
+            .map_err(|e| (None, e))?;
+            let _ = ch.conn.flush();
+            Ok(())
+        })(),
+        CP_MODE_DOWNLOAD | CP_MODE_DOWNLOAD_DIR => (|| {
+            let mut hasher = Sha256::new();
+            let mut total = 0u64;
+            loop {
+                if rev.is_revoked() {
+                    ipc.send_abort();
+                    return Err((None, RtErr::Msg("session revoked")));
+                }
+                let (tag, pl) = ipc
+                    .read_frame()
+                    .map_err(|(c, m)| (Some(c), RtErr::Owned(m)))?;
+                match tag {
+                    CP_IPC_DATA => {
+                        let next_total = total.checked_add(pl.len() as u64).ok_or_else(|| {
+                            ipc.send_abort();
+                            (Some(CP_ERR_TOO_LARGE), RtErr::Msg("cp exceeds size limit"))
+                        })?;
+                        if next_total > max_cp_bytes {
+                            ipc.send_abort();
+                            return Err((
+                                Some(CP_ERR_TOO_LARGE),
+                                RtErr::Msg("cp exceeds size limit"),
+                            ));
+                        }
+                        if !pl.is_empty() {
+                            hasher.update(&pl);
+                            ch.send_frame(&Mote2Frame::ChanData {
+                                chan_id,
+                                offset: total,
+                                eof: false,
+                                data: pl,
+                            })
+                            .map_err(|e| {
+                                ipc.send_abort();
+                                (None, e)
+                            })?;
+                            total = next_total;
+                        }
+                    }
+                    CP_IPC_OK if pl.len() == 40 => {
+                        let ipc_total = u64::from_le_bytes(pl[0..8].try_into().unwrap());
+                        let ipc_sha: [u8; 32] = pl[8..40].try_into().unwrap();
+                        let local_sha: [u8; 32] = hasher.finalize().into();
+                        if ipc_total != total || !ct_eq_32(&local_sha, &ipc_sha) {
+                            return Err((
+                                Some(CP_ERR_IO),
+                                RtErr::Msg("SHA-256 mismatch on brokered cp download"),
+                            ));
+                        }
+                        ch.send_frame(&Mote2Frame::ChanData {
+                            chan_id,
+                            offset: total,
+                            eof: true,
+                            data: ipc_sha.to_vec(),
+                        })
+                        .map_err(|e| (None, e))?;
+                        let _ = ch.conn.flush();
+                        return Ok(());
+                    }
+                    _ => {
+                        ipc.send_abort();
+                        return Err((
+                            Some(CP_ERR_IO),
+                            RtErr::Msg("unexpected MPC1 frame during cp download"),
+                        ));
+                    }
+                }
+            }
+        })(),
+        CP_MODE_UPLOAD_RESUME => (|| {
+            let (tag, info_pl) = ipc
+                .read_frame()
+                .map_err(|(c, m)| (Some(c), RtErr::Owned(m)))?;
+            if tag != CP_IPC_RESUME_INFO || info_pl.len() < 8 {
+                return Err((Some(CP_ERR_IO), RtErr::Msg("invalid MPC1 resume info")));
+            }
+            let existing_len = u64::from_le_bytes(info_pl[0..8].try_into().unwrap());
+            let prefix_sha = &info_pl[8..];
+            if existing_len > max_cp_bytes {
+                ipc.send_abort();
+                return Err((Some(CP_ERR_TOO_LARGE), RtErr::Msg("cp exceeds size limit")));
+            }
+            if (existing_len == 0 && !prefix_sha.is_empty())
+                || (existing_len > 0 && prefix_sha.len() != 32)
+            {
+                ipc.send_abort();
+                return Err((
+                    Some(CP_ERR_RESUME_MISMATCH),
+                    RtErr::Msg("invalid MPC1 resume prefix SHA-256"),
+                ));
+            }
+            ch.send_frame(&Mote2Frame::ChanData {
+                chan_id,
+                offset: existing_len,
+                eof: false,
+                data: prefix_sha.to_vec(),
+            })
+            .map_err(|e| {
+                ipc.send_abort();
+                (None, e)
+            })?;
+            let _ = ch.conn.flush();
+
+            let mut total = existing_len;
+            loop {
+                if rev.is_revoked() {
+                    ipc.send_abort();
+                    return Err((None, RtErr::Msg("session revoked")));
+                }
+                let Some(frame) = ch.recv_frame().map_err(|e| {
+                    ipc.send_abort();
+                    (None, e)
+                })?
+                else {
+                    ipc.send_abort();
+                    return Err((None, RtErr::Msg("unexpected EOF during cp transfer")));
+                };
+                match frame {
+                    Mote2Frame::ChanClose { chan_id: cid, code }
+                        if cid == chan_id && code != 0 =>
+                    {
+                        ipc.send_abort();
+                        return Err((None, cp_code_to_err(code)));
+                    }
+                    Mote2Frame::ChanData {
+                        chan_id: cid,
+                        offset,
+                        eof,
+                        data,
+                    } if cid == chan_id => {
+                        if offset != total {
+                            ipc.send_abort();
+                            return Err((None, RtErr::Msg("cp offset mismatch")));
+                        }
+                        if eof {
+                            if data.len() != 32 {
+                                ipc.send_abort();
+                                return Err((
+                                    Some(CP_ERR_RESUME_MISMATCH),
+                                    RtErr::Msg("invalid SHA-256 trailer"),
+                                ));
+                            }
+                            ipc.write_frame(CP_IPC_EOF, &data)
+                                .map_err(|(c, m)| (Some(c), RtErr::Owned(m)))?;
+                            ipc.flush().map_err(|(c, m)| (Some(c), RtErr::Owned(m)))?;
+                            break;
+                        }
+                        let next_total = total.checked_add(data.len() as u64).ok_or_else(|| {
+                            ipc.send_abort();
+                            (Some(CP_ERR_TOO_LARGE), RtErr::Msg("cp exceeds size limit"))
+                        })?;
+                        if next_total > max_cp_bytes {
+                            ipc.send_abort();
+                            return Err((
+                                Some(CP_ERR_TOO_LARGE),
+                                RtErr::Msg("cp exceeds size limit"),
+                            ));
+                        }
+                        if !data.is_empty() {
+                            ipc.write_frame(CP_IPC_DATA, &data)
+                                .map_err(|(c, m)| (Some(c), RtErr::Owned(m)))?;
+                            total = next_total;
+                        }
+                    }
+                    _ => {
+                        ipc.send_abort();
+                        return Err((None, RtErr::Msg("unexpected frame during cp transfer")));
+                    }
+                }
+            }
+            let (tag, pl) = ipc
+                .read_frame()
+                .map_err(|(c, m)| (Some(c), RtErr::Owned(m)))?;
+            if tag != CP_IPC_OK || pl.len() != 40 {
+                return Err((Some(CP_ERR_IO), RtErr::Msg("invalid MPC1 resume receipt")));
+            }
+            let ipc_total = u64::from_le_bytes(pl[0..8].try_into().unwrap());
+            let ipc_sha: [u8; 32] = pl[8..40].try_into().unwrap();
+            if ipc_total != total {
+                return Err((
+                    Some(CP_ERR_IO),
+                    RtErr::Msg("length mismatch on brokered cp resume upload"),
+                ));
+            }
+            ch.send_frame(&Mote2Frame::ChanData {
+                chan_id,
+                offset: total,
+                eof: true,
+                data: ipc_sha.to_vec(),
+            })
+            .map_err(|e| (None, e))?;
+            let _ = ch.conn.flush();
+            Ok(())
+        })(),
+        CP_MODE_DOWNLOAD_RESUME => (|| {
+            let Some(probe) = ch.recv_frame().map_err(|e| {
+                ipc.send_abort();
+                (None, e)
+            })?
+            else {
+                ipc.send_abort();
+                return Err((None, RtErr::Msg("unexpected EOF waiting for resume probe")));
+            };
+            let (req_offset, req_prefix_sha) = match probe {
+                Mote2Frame::ChanData {
+                    chan_id: cid,
+                    offset,
+                    eof: false,
+                    data,
+                } if cid == chan_id => (offset, data),
+                _ => {
+                    ipc.send_abort();
+                    return Err((None, RtErr::Msg("invalid cp download resume probe")));
+                }
+            };
+            if req_offset > max_cp_bytes {
+                ipc.send_abort();
+                return Err((Some(CP_ERR_TOO_LARGE), RtErr::Msg("cp exceeds size limit")));
+            }
+            if req_offset > 0 && req_prefix_sha.len() != 32 {
+                ipc.send_abort();
+                return Err((
+                    Some(CP_ERR_RESUME_MISMATCH),
+                    RtErr::Msg("invalid resume prefix SHA-256 length"),
+                ));
+            }
+            let mut info_pl = Vec::with_capacity(8 + req_prefix_sha.len());
+            info_pl.extend_from_slice(&req_offset.to_le_bytes());
+            if req_offset > 0 {
+                info_pl.extend_from_slice(&req_prefix_sha);
+            }
+            ipc.write_frame(CP_IPC_RESUME_INFO, &info_pl)
+                .map_err(|(c, m)| (Some(c), RtErr::Owned(m)))?;
+            ipc.flush().map_err(|(c, m)| (Some(c), RtErr::Owned(m)))?;
+
+            let mut total = req_offset;
+            loop {
+                if rev.is_revoked() {
+                    ipc.send_abort();
+                    return Err((None, RtErr::Msg("session revoked")));
+                }
+                let (tag, pl) = ipc
+                    .read_frame()
+                    .map_err(|(c, m)| (Some(c), RtErr::Owned(m)))?;
+                match tag {
+                    CP_IPC_DATA => {
+                        let next_total = total.checked_add(pl.len() as u64).ok_or_else(|| {
+                            ipc.send_abort();
+                            (Some(CP_ERR_TOO_LARGE), RtErr::Msg("cp exceeds size limit"))
+                        })?;
+                        if next_total > max_cp_bytes {
+                            ipc.send_abort();
+                            return Err((
+                                Some(CP_ERR_TOO_LARGE),
+                                RtErr::Msg("cp exceeds size limit"),
+                            ));
+                        }
+                        if !pl.is_empty() {
+                            ch.send_frame(&Mote2Frame::ChanData {
+                                chan_id,
+                                offset: total,
+                                eof: false,
+                                data: pl,
+                            })
+                            .map_err(|e| {
+                                ipc.send_abort();
+                                (None, e)
+                            })?;
+                            total = next_total;
+                        }
+                    }
+                    CP_IPC_OK if pl.len() == 40 => {
+                        let ipc_total = u64::from_le_bytes(pl[0..8].try_into().unwrap());
+                        let ipc_sha: [u8; 32] = pl[8..40].try_into().unwrap();
+                        if ipc_total != total {
+                            return Err((
+                                Some(CP_ERR_IO),
+                                RtErr::Msg("length mismatch on brokered cp resume download"),
+                            ));
+                        }
+                        ch.send_frame(&Mote2Frame::ChanData {
+                            chan_id,
+                            offset: total,
+                            eof: true,
+                            data: ipc_sha.to_vec(),
+                        })
+                        .map_err(|e| (None, e))?;
+                        let _ = ch.conn.flush();
+                        return Ok(());
+                    }
+                    _ => {
+                        ipc.send_abort();
+                        return Err((
+                            Some(CP_ERR_IO),
+                            RtErr::Msg("unexpected MPC1 frame during cp resume download"),
+                        ));
+                    }
+                }
+            }
+        })(),
+        _ => Err((Some(CP_ERR_IO), RtErr::Msg("invalid cp mode"))),
+    };
+
+    if let Err((code_opt, e)) = res {
+        if let Some(code) = code_opt.or_else(|| cp_err_to_code(&e)) {
+            send_cp_error_close(&mut ch, chan_id, code);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
 fn serve_tcp_bulk_cp(
     mut ch: TcpV2Channel,
     chan_id: u64,
@@ -2329,19 +2799,7 @@ fn serve_tcp_bulk_cp(
     };
     if let Err(e) = res {
         if let Some(code) = cp_err_to_code(&e) {
-            let _ = ch.send_frame(&Mote2Frame::ChanClose { chan_id, code });
-            let _ = ch.conn.flush();
-            // Graceful half-close + brief drain prevents TCP RST (especially on Windows)
-            // from discarding the buffered ChanClose error frame while the client is writing.
-            let _ = ch.conn.shutdown(std::net::Shutdown::Write);
-            let _ = ch.conn.set_read_timeout(Some(Duration::from_millis(50)));
-            let mut drain = [0u8; 4096];
-            for _ in 0..8 {
-                match ch.conn.read(&mut drain) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => continue,
-                }
-            }
+            send_cp_error_close(&mut ch, chan_id, code);
         }
         return Err(e);
     }
@@ -2353,7 +2811,7 @@ fn serve_tcp_bulk_cp(
 #[allow(clippy::too_many_arguments)]
 fn handle_tcp_client(
     conn: TcpStream,
-    server_id_seed: Zeroizing<[u8; 32]>,
+    host_signer: HostSigner,
     auth_store: SharedAuthStore,
     authorized_clients: Vec<[u8; 32]>,
     authorized_sk_clients: Vec<SkAuthorizedKey>,
@@ -2370,13 +2828,11 @@ fn handle_tcp_client(
     detached: SharedDetached,
     stop: Arc<AtomicBool>,
 ) -> Result<(), RtErr> {
-    let server_id = IdentityKey::from_seed(*server_id_seed);
-    let audit_id = IdentityKey::from_seed(*server_id_seed);
-    drop(server_id_seed);
+    let hs_signer = host_signer.clone_signer();
 
     let Some((link, confirm_mac, mut ch)) = accept_pq_tcp_handshake(
         conn,
-        server_id,
+        hs_signer,
         authorized_clients,
         authorized_sk_clients,
         key_users,
@@ -2390,7 +2846,7 @@ fn handle_tcp_client(
     let actor = hex_encode(&link.client_pub[..8]);
     let aud = ClientAudit {
         log: &audit_log,
-        id: &audit_id,
+        signer: &host_signer,
         cid,
         actor: &actor,
     };
@@ -2399,7 +2855,7 @@ fn handle_tcp_client(
         &link.auth_identity,
         auth_snapshot_epoch,
         &audit_log,
-        &audit_id,
+        &host_signer,
         cid,
         &actor,
         "tcp_session".to_owned(),
@@ -2539,7 +2995,7 @@ fn handle_tcp_client(
                 link.granted_caps,
                 link.used_cert,
                 link.cert_valid_before_s,
-                &audit_id,
+                &host_signer,
                 audit_log.as_ref(),
                 &collab,
                 &mut rev,
@@ -2685,19 +3141,6 @@ fn handle_tcp_client(
             target_port,
         } => {
             require_cap(link.granted_caps, CAP_BULK_CP)?;
-            if let Some(ref u) = link.target_user {
-                if let Err(e) = validate_in_process_target_user(u, allow_root_users) {
-                    let msg = e.to_string();
-                    aud.rec("user_denied", &msg);
-                    let _ = ch.send_frame(&Mote2Frame::ChanClose {
-                        chan_id,
-                        code: CP_ERR_PERMISSION,
-                    });
-                    let _ = ch.conn.flush();
-                    let _ = ch.conn.shutdown(std::net::Shutdown::Write);
-                    return Err(RtErr::Owned(msg));
-                }
-            }
             let path = validate_cp_path(&target_host)?;
             let mut det = String::with_capacity(12 + target_host.len());
             det.push_str("mode=");
@@ -2708,6 +3151,28 @@ fn handle_tcp_client(
             rdet.push_str("bulk_cp:");
             rdet.push_str(&det);
             rev.set_detail(rdet);
+
+            if let Some(ref u) = link.target_user {
+                if let Some(ref brk) = exec_broker {
+                    return serve_tcp_bulk_cp_brokered(
+                        ch,
+                        chan_id,
+                        &target_host,
+                        target_port,
+                        max_cp_bytes,
+                        brk,
+                        u,
+                        &aud,
+                        &mut rev,
+                    );
+                }
+                if let Err(e) = validate_in_process_target_user(u, allow_root_users) {
+                    let msg = e.to_string();
+                    aud.rec("user_denied", &msg);
+                    send_cp_error_close(&mut ch, chan_id, CP_ERR_PERMISSION);
+                    return Err(RtErr::Owned(msg));
+                }
+            }
             aud.rec("bulk_cp", &det);
             serve_tcp_bulk_cp(ch, chan_id, path, target_port, max_cp_bytes, &mut rev)
         }
@@ -3197,7 +3662,7 @@ pub(crate) fn spawn_fwd_channel(
 #[allow(clippy::too_many_arguments)]
 fn run_tcp_accept_loop(
     listener: TcpListener,
-    seed: Zeroizing<[u8; 32]>,
+    host_signer: HostSigner,
     auth_store: SharedAuthStore,
     audit_log: Option<Arc<PersistentAuditLog>>,
     collab: SharedCollabHub,
@@ -3210,7 +3675,6 @@ fn run_tcp_accept_loop(
     st: Arc<AtomicBool>,
     has_udp: bool,
 ) {
-    let audit_id = IdentityKey::from_seed(*seed);
     let active_tcp = Arc::new(AtomicUsize::new(0));
     let mut last_reap = Instant::now();
     let mut last_detached_purge_epoch = snapshot_auth_with_users_and_epoch(&auth_store).4;
@@ -3221,7 +3685,7 @@ fn run_tcp_accept_loop(
             &det,
             &auth_store,
             &audit_log,
-            &audit_id,
+            &host_signer,
             &collab,
             &mut last_detached_purge_epoch,
         );
@@ -3232,7 +3696,7 @@ fn run_tcp_accept_loop(
                     drop(conn);
                     continue;
                 };
-                let s_seed = Zeroizing::new(*seed);
+                let signer_c = host_signer.clone_signer();
                 let astore_c = auth_store.clone();
                 let (a, sk, ku, c, snap_ep) = snapshot_auth_with_users_and_epoch(&auth_store);
                 let alog = audit_log.clone();
@@ -3245,7 +3709,7 @@ fn run_tcp_accept_loop(
                     let _slot = slot;
                     if let Err(e) = handle_tcp_client(
                         conn,
-                        s_seed,
+                        signer_c,
                         astore_c,
                         a,
                         sk,
@@ -3298,7 +3762,25 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
     {
         return Err(RtErr::Msg("daemon requires at least one authorized key or CA"));
     }
-    let server_pub = IdentityKey::from_seed(*cfg.server_id_seed).public;
+    let host_signer = if let Some(ref brk) = opts.exec_broker {
+        if let Some(host_pub) = brk.host_public_key() {
+            HostSigner::Broker {
+                public: host_pub,
+                broker: brk.clone(),
+            }
+        } else if opts.strict_worker_sandbox {
+            return Err(RtErr::Msg(
+                "privsep worker requires Monitor host-key signing broker (MHS1)",
+            ));
+        } else {
+            HostSigner::Local(IdentityKey::from_seed(*cfg.server_id_seed))
+        }
+    } else if opts.strict_worker_sandbox {
+        return Err(RtErr::Msg("privsep worker requires Monitor broker"));
+    } else {
+        HostSigner::Local(IdentityKey::from_seed(*cfg.server_id_seed))
+    };
+    let server_pub = host_signer.public();
     let host_pub = hex_encode(&server_pub);
     let host_fp = crate::openssh_compat::format_openssh_fingerprint_sha256(&server_pub);
     let detached: SharedDetached = Arc::new(Mutex::new(Vec::new()));
@@ -3360,7 +3842,7 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
         apply_process_hardening(!cfg!(windows)).map_err(RtErr::Owned)?;
         apply_strict_worker_sandbox().map_err(RtErr::Owned)?;
         eprintln!(
-            "mote-daemon: privsep worker locked (no-exec/no-fork; exec + PTY via Monitor broker)"
+            "mote-daemon: privsep worker locked (no-exec/no-fork; host-key + exec + PTY + cp via Monitor broker)"
         );
     } else if opts.sandbox {
         apply_process_hardening(true).map_err(RtErr::Owned)?;
@@ -3390,7 +3872,7 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
     let has_udp = udp_sock.is_some();
     let udp_broker = opts.exec_broker.clone();
     let udp_handle = udp_sock.map(|sock| {
-        let seed = Zeroizing::new(*cfg.server_id_seed);
+        let udp_signer = host_signer.clone_signer();
         let astore = auth_store.clone();
         let alog = audit_log.clone();
         let col = collab.clone();
@@ -3400,7 +3882,7 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
         std::thread::spawn(move || {
             let _ = run_udp_daemon_loop(
                 sock,
-                seed,
+                udp_signer,
                 astore,
                 alog,
                 col,
@@ -3417,7 +3899,7 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
     if let Some(listener) = tcp_listener {
         run_tcp_accept_loop(
             listener,
-            Zeroizing::new(*cfg.server_id_seed),
+            host_signer,
             auth_store,
             audit_log,
             collab,

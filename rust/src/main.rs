@@ -42,7 +42,8 @@ use mote::openssh_compat::{
     OpenSshError,
 };
 use mote::privsep::{
-    read_privsep_bootstrap_from_stdin, spawn_privsep_broker_with_options, spawn_privsep_worker,
+    mark_mote_cli_binary, read_privsep_bootstrap_from_stdin, run_privsep_cp_helper,
+    spawn_privsep_broker_with_host_key, spawn_privsep_worker_as_user, validate_worker_user,
 };
 use mote::pty_sys::resolve_default_shell;
 use mote::runtime::{
@@ -1086,6 +1087,7 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
     let mut ca_path: Option<&str> = None;
     let mut audit_log_path: Option<PathBuf> = None;
     let mut run_as_user: Option<String> = None;
+    let mut worker_user: Option<String> = None;
     let mut sandbox = false;
     let mut privsep = false;
     let mut allow_root_users = false;
@@ -1111,6 +1113,7 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
             "--ca" | "--trusted-ca" => ca_path = Some(next_opt(args, &mut i)?),
             "--audit-log" => audit_log_path = Some(PathBuf::from(next_opt(args, &mut i)?)),
             "--run-as" => run_as_user = Some(next_opt(args, &mut i)?.to_owned()),
+            "--worker-user" => worker_user = Some(next_opt(args, &mut i)?.to_owned()),
             "--sandbox" => {
                 sandbox = true;
                 i += 1;
@@ -1134,7 +1137,6 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
             _ => return Err(CliErr::Msg(usage)),
         }
     }
-    let kp = key_path.ok_or(usage)?;
     if auth_path.is_none() && ca_path.is_none() {
         return Err(CliErr::Msg(
             "daemon requires --auth <f> and/or --trusted-ca <f>",
@@ -1152,31 +1154,54 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
     }
     if privsep && run_as_user.is_some() {
         return Err(CliErr::Msg(
-            "--privsep cannot be combined with --run-as (start the monitor as the target user via systemd User= or sudo -u)",
+            "--privsep cannot be combined with --run-as (start the monitor as the target user via systemd User= or sudo -u, or use --worker-user)",
         ));
     }
+    if !is_privsep_worker && worker_user.is_some() && !privsep {
+        return Err(CliErr::Msg(
+            "--worker-user is only valid with --privsep",
+        ));
+    }
+    if let Some(ref wu) = worker_user {
+        validate_worker_user(wu)?;
+    }
 
-    // Monitor parent process for `--privsep`: disables core dumps, starts the Monitor exec+PTY
-    // broker with the configured shell, and launches an isolated worker receiving credentials over
-    // an anonymous stdin pipe (never in env or argv).
+    // Monitor parent process for `--privsep`: loads the host Ed25519 private key exclusively
+    // inside the Monitor, disables core dumps, starts the Monitor host-key+exec+PTY+cp broker,
+    // and launches an isolated worker receiving ONLY the 32-byte host public key + bearer token
+    // over an anonymous stdin pipe (NEVER the private seed, never in env or argv).
     if privsep && !is_privsep_worker {
+        let kp = key_path.ok_or(usage)?;
+        let srv_id = load_identity_any(kp)?;
         apply_process_hardening(false)?;
         let stop = Arc::new(AtomicBool::new(false));
-        let (broker_client, broker_h) =
-            spawn_privsep_broker_with_options(stop.clone(), shell.clone(), allow_root_users)?;
-        let code = spawn_privsep_worker(args, &broker_client)?;
+        let (broker_client, broker_h) = spawn_privsep_broker_with_host_key(
+            stop.clone(),
+            shell.clone(),
+            allow_root_users,
+            Some(srv_id),
+            max_cp_bytes,
+        )?;
+        let code = spawn_privsep_worker_as_user(args, &broker_client, worker_user.as_deref())?;
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = broker_h.join();
         return Ok(ExitCode::from(code));
     }
 
-    let exec_broker = if is_privsep_worker {
-        Some(read_privsep_bootstrap_from_stdin()?)
+    let (exec_broker, server_id_seed) = if is_privsep_worker {
+        let brk = read_privsep_bootstrap_from_stdin()?;
+        if brk.host_public_key().is_none() {
+            return Err(CliErr::Msg(
+                "privsep worker bootstrap missing Monitor host public key",
+            ));
+        }
+        // Host private key NEVER enters `--privsep` worker memory (never opens `--host-key`).
+        (Some(brk), zeroize::Zeroizing::new([0u8; 32]))
     } else {
-        None
+        let kp = key_path.ok_or(usage)?;
+        let srv_id = load_identity_any(kp)?;
+        (None, srv_id.seed_bytes())
     };
-
-    let srv_id = load_identity_any(kp)?;
     let (auth, auth_sk, key_users) = match auth_path {
         Some(ap) => {
             let parsed = load_authorized_keys_with_users(ap, allow_root_users)?;
@@ -1192,7 +1217,7 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
         DaemonConfig {
             udp_bind,
             tcp_bind,
-            server_id_seed: srv_id.seed_bytes(),
+            server_id_seed,
             authorized_clients: auth,
             trusted_cas: cas,
             shell,
@@ -2497,6 +2522,10 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
     match args[0].as_str() {
         "daemon" => cmd_daemon(&args[1..], false),
         "_privsep-worker" => cmd_daemon(&args[1..], true),
+        "_privsep-cp-helper" => {
+            run_privsep_cp_helper()?;
+            Ok(ExitCode::SUCCESS)
+        }
         "attach" => cmd_collab_ctl(&args[1..], false),
         "handoff" => cmd_collab_ctl(&args[1..], true),
         "blob" => cmd_blob(&args[1..]),
@@ -2595,6 +2624,7 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
 }
 
 fn main() -> ExitCode {
+    mark_mote_cli_binary();
     #[cfg(unix)]
     unsafe {
         // Restore default SIGPIPE so piping `mote --help | head` or `mote bench | head -1`

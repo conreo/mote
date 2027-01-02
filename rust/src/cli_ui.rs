@@ -522,7 +522,8 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
   {c}--no-udp{r} / {c}--no-tcp{r}         Disable UDP or TCP listener {d}(cannot disable both){r}
   {c}--audit-log <jsonl>{r}         Ed25519 hash-chained signed event log
   {c}--sandbox{r}                   Single-process seccomp-bpf denylist hardening
-  {c}--privsep{r}                   Multi-process isolation (Monitor exec+PTY broker + locked no-exec/no-fork worker)
+  {c}--privsep{r}                   Multi-process isolation (Monitor host-key+exec+PTY+cp broker + locked no-exec/no-fork worker)
+  {c}--worker-user <user>{r}        Run `--privsep` network worker as unprivileged OS user {d}(never root){r}
   {c}--allow-root-users{r}          Permit `user=root` entries in authorized_keys (denied by default)
   {c}--max-cp-bytes <bytes>{r}      Optional per-transfer byte quota for `mote cp` / `cp -r` {d}(0 or omitted = unlimited){r}
   {c}--run-as <user>{r}             Drop privileges after binding sockets {d}(not combinable with --privsep){r}

@@ -10,12 +10,14 @@ use crate::crypto::IdentityKey;
 use crate::dict::DictCodec;
 use crate::mote2_crypto::{
     authorize_capability, ct_eq_16, ct_eq_32, decode_and_verify_client_hello2,
-    decode_client_confirm2, derive_v2_session_keys, encode_cookie_retry, encode_server_hello2,
-    fragment_handshake_msg, mlkem768_encaps_deterministic, AuditLog, CookieAuthority,
-    HandshakeReassembler, Mote2CryptoError, MoteCert, SealV2Flags, SessionKeysV2,
-    CAP_AGENT_STREAM, CAP_ALL_INTERACTIVE, CAP_BULK_CP, CAP_COLLAB_WRITE, CAP_EXEC, CAP_PORT_FWD,
-    CAP_PTY, CAP_READ_ONLY, HS2_MSG_SERVER_HELLO, MAX_TCP_PACKET, PKT_V2_DATA, V2_DATA_HEADER_LEN,
+    decode_client_confirm2, derive_v2_session_keys, encode_cookie_retry,
+    encode_server_hello2_with_signer, fragment_handshake_msg, mlkem768_encaps_deterministic,
+    AuditLog, CookieAuthority, HandshakeReassembler, Mote2CryptoError, MoteCert, SealV2Flags,
+    SessionKeysV2, CAP_AGENT_STREAM, CAP_ALL_INTERACTIVE, CAP_BULK_CP, CAP_COLLAB_WRITE, CAP_EXEC,
+    CAP_PORT_FWD, CAP_PTY, CAP_READ_ONLY, HS2_MSG_SERVER_HELLO, MAX_TCP_PACKET, PKT_V2_DATA,
+    V2_DATA_HEADER_LEN,
 };
+use crate::privsep::HostSigner;
 use crate::sync::StateSyncServer;
 use crate::varint::{decode_varint, encode_varint, CodecError};
 
@@ -692,7 +694,7 @@ pub struct DurableSession {
 }
 
 pub struct Mote2DaemonHub {
-    pub server_id: IdentityKey,
+    pub server_id: HostSigner,
     pub cookie_auth: CookieAuthority,
     pub require_cookie: bool,
     pub authorized_clients: Vec<[u8; 32]>,
@@ -733,6 +735,22 @@ fn fmt_chan_target(prefix: &str, host: &str, port: u16) -> String {
 impl Mote2DaemonHub {
     pub fn new(
         server_id: IdentityKey,
+        cookie_secret: [u8; 32],
+        require_cookie: bool,
+        authorized_clients: Vec<[u8; 32]>,
+        trusted_cas: Vec<[u8; 32]>,
+    ) -> Self {
+        Self::new_with_signer(
+            HostSigner::Local(server_id),
+            cookie_secret,
+            require_cookie,
+            authorized_clients,
+            trusted_cas,
+        )
+    }
+
+    pub fn new_with_signer(
+        server_id: HostSigner,
         cookie_secret: [u8; 32],
         require_cookie: bool,
         authorized_clients: Vec<[u8; 32]>,
@@ -804,7 +822,8 @@ impl Mote2DaemonHub {
         let mlkem_m = Zeroizing::new(mlkem_m);
         self.expire_provisional(now_us, now_s);
         let ch = decode_and_verify_client_hello2(ch_bytes)?;
-        if !ct_eq_32(&ch.expected_server_pub, &self.server_id.public) {
+        let srv_pub = self.server_id.public();
+        if !ct_eq_32(&ch.expected_server_pub, &srv_pub) {
             return Err(Mote2CryptoError::ServerIdentityMismatch);
         }
         if self.require_cookie
@@ -889,7 +908,7 @@ impl Mote2DaemonHub {
                     bound_user,
                 )
             } else {
-                self.audit.append(
+                self.audit.append_with_signer(
                     &self.server_id,
                     now_us,
                     0,
@@ -917,7 +936,7 @@ impl Mote2DaemonHub {
                 bound_user,
             )
         } else {
-            self.audit.append(
+            self.audit.append_with_signer(
                 &self.server_id,
                 now_us,
                 0,
@@ -942,7 +961,7 @@ impl Mote2DaemonHub {
 
         let cid = self.next_cid;
         self.next_cid += 1;
-        let sh_bytes = encode_server_hello2(
+        let sh_bytes = encode_server_hello2_with_signer(
             &self.server_id,
             ch_bytes,
             cid,
@@ -950,7 +969,7 @@ impl Mote2DaemonHub {
             &kem_ct,
             &srv_nonce,
             granted_caps,
-        );
+        )?;
         let (keys, confirm_mac) =
             derive_v2_session_keys(&x_ss, &kem_ss, ch_bytes, &sh_bytes, cid, now_us)?;
         drop(x_ss);
@@ -1105,7 +1124,7 @@ impl Mote2DaemonHub {
         detail.push_str(" caps=");
         crate::v03_ops::push_u64_str(&mut detail, granted as u64);
         self.audit
-            .append(&self.server_id, now_us, cid, actor, "auth_ok", &detail);
+            .append_with_signer(&self.server_id, now_us, cid, actor, "auth_ok", &detail);
         Ok(cid)
     }
 
@@ -1114,8 +1133,14 @@ impl Mote2DaemonHub {
         for s in &mut self.sessions {
             s.attached_cids.retain(|&id| id != cid);
         }
-        self.audit
-            .append(&self.server_id, now_us, cid, "system", "detach", "session preserved");
+        self.audit.append_with_signer(
+            &self.server_id,
+            now_us,
+            cid,
+            "system",
+            "detach",
+            "session preserved",
+        );
     }
 
     pub fn on_data_packet(
@@ -1207,7 +1232,7 @@ impl Mote2DaemonHub {
                     d.push_str("exec:");
                     d.push_str(command);
                     self.audit
-                        .append(&self.server_id, now_us, cid, actor, "cap_denied", &d);
+                        .append_with_signer(&self.server_id, now_us, cid, actor, "cap_denied", &d);
                     return Err(e);
                 }
                 if !self.clients[idx].open_execs.contains(req_id) {
@@ -1217,7 +1242,7 @@ impl Mote2DaemonHub {
                     self.clients[idx].open_execs.push(*req_id);
                 }
                 self.audit
-                    .append(&self.server_id, now_us, cid, actor, "exec", command);
+                    .append_with_signer(&self.server_id, now_us, cid, actor, "exec", command);
             }
             Mote2Frame::ExecData { req_id, stream, .. } => {
                 if *stream != STREAM_STDIN
@@ -1226,7 +1251,7 @@ impl Mote2DaemonHub {
                 {
                     let d = fmt_tag_u64("exec_data:", *req_id);
                     self.audit
-                        .append(&self.server_id, now_us, cid, actor, "cap_denied", &d);
+                        .append_with_signer(&self.server_id, now_us, cid, actor, "cap_denied", &d);
                     return Err(Mote2CryptoError::CapabilityDenied);
                 }
             }
@@ -1253,7 +1278,7 @@ impl Mote2DaemonHub {
                 if let Err(e) = authorize_capability(caps, req_cap, "", "") {
                     let d = fmt_chan_target("chan:", target_host, *target_port);
                     self.audit
-                        .append(&self.server_id, now_us, cid, actor, "cap_denied", &d);
+                        .append_with_signer(&self.server_id, now_us, cid, actor, "cap_denied", &d);
                     return Err(e);
                 }
                 if self.clients[idx]
@@ -1270,7 +1295,7 @@ impl Mote2DaemonHub {
                 });
                 let d = fmt_chan_target("", target_host, *target_port);
                 self.audit
-                    .append(&self.server_id, now_us, cid, actor, "chan_open", &d);
+                    .append_with_signer(&self.server_id, now_us, cid, actor, "chan_open", &d);
             }
             Mote2Frame::ChanData { chan_id, .. } => {
                 let Some(rec) = self.clients[idx]
@@ -1280,7 +1305,7 @@ impl Mote2DaemonHub {
                 else {
                     let d = fmt_tag_u64("chan_data_unopened:", *chan_id);
                     self.audit
-                        .append(&self.server_id, now_us, cid, actor, "cap_denied", &d);
+                        .append_with_signer(&self.server_id, now_us, cid, actor, "cap_denied", &d);
                     return Err(Mote2CryptoError::CapabilityDenied);
                 };
                 let req_cap = if rec.kind == CHAN_KIND_TCP_FWD
@@ -1307,7 +1332,7 @@ impl Mote2DaemonHub {
                 else {
                     let d = fmt_tag_u64("chan_close_unopened:", *chan_id);
                     self.audit
-                        .append(&self.server_id, now_us, cid, actor, "cap_denied", &d);
+                        .append_with_signer(&self.server_id, now_us, cid, actor, "cap_denied", &d);
                     return Err(Mote2CryptoError::CapabilityDenied);
                 };
                 self.clients[idx].open_channels.remove(pos);
@@ -1321,15 +1346,21 @@ impl Mote2DaemonHub {
                 if (caps & (CAP_COLLAB_WRITE | CAP_PTY)) == 0
                     || ((caps & CAP_PTY) == 0 && *new_owner != OWNER_HUMAN)
                 {
-                    self.audit
-                        .append(&self.server_id, now_us, cid, actor, "cap_denied", "handoff");
+                    self.audit.append_with_signer(
+                        &self.server_id,
+                        now_us,
+                        cid,
+                        actor,
+                        "cap_denied",
+                        "handoff",
+                    );
                     return Err(Mote2CryptoError::CapabilityDenied);
                 }
                 let sess_name = self.clients[idx].session_name.as_str();
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess_name) {
                     s.control_owner = *new_owner;
                 }
-                self.audit.append(
+                self.audit.append_with_signer(
                     &self.server_id,
                     now_us,
                     cid,
@@ -1347,7 +1378,7 @@ impl Mote2DaemonHub {
             | Mote2Frame::BlobNotice { .. }
             | Mote2Frame::BlobChunk { .. }
             | Mote2Frame::AgentSync { .. } => {
-                self.audit.append(
+                self.audit.append_with_signer(
                     &self.server_id,
                     now_us,
                     cid,

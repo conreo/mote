@@ -19,7 +19,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use crate::crypto::IdentityKey;
+use crate::privsep::HostSigner;
 use crate::mote2_crypto::{
     ct_eq_32, truncate_utf8, Mote2CryptoError, CAP_AGENT_STREAM, CAP_BULK_CP, CAP_COLLAB_WRITE,
     CAP_PTY, CAP_READ_ONLY,
@@ -343,7 +343,7 @@ fn authorize_handoff(
 #[inline(never)]
 fn audit_collab_event(
     audit_log: Option<&Arc<PersistentAuditLog>>,
-    audit_id: &IdentityKey,
+    audit_signer: &HostSigner,
     cid: u64,
     actor: &str,
     event: &str,
@@ -359,10 +359,10 @@ fn audit_collab_event(
         detail.push_str(session_name);
         detail.push(':');
         detail.push_str(oname);
-        alog.record(audit_id, wall_unix_seconds(), cid, actor, event, &detail);
+        alog.record_with_signer(audit_signer, wall_unix_seconds(), cid, actor, event, &detail);
     } else {
-        alog.record(
-            audit_id,
+        alog.record_with_signer(
+            audit_signer,
             wall_unix_seconds(),
             cid,
             actor,
@@ -400,7 +400,7 @@ struct CollabCtx<'a> {
     cert_valid_before_s: Option<u64>,
     cid: u64,
     actor: String,
-    audit_id: &'a IdentityKey,
+    audit_signer: &'a HostSigner,
     audit_log: Option<&'a Arc<PersistentAuditLog>>,
     collab: &'a SharedCollabHub,
 }
@@ -411,7 +411,7 @@ impl CollabCtx<'_> {
     fn audit(&self, event: &str, owner_opt: Option<u8>) {
         audit_collab_event(
             self.audit_log,
-            self.audit_id,
+            self.audit_signer,
             self.cid,
             &self.actor,
             event,
@@ -487,7 +487,7 @@ fn serve_collab_blob_fetch(
                 if denied_probe {
                     audit_collab_event(
                         ctx.audit_log,
-                        ctx.audit_id,
+                        ctx.audit_signer,
                         ctx.cid,
                         &ctx.actor,
                         "blob_denied",
@@ -815,7 +815,7 @@ pub(crate) fn serve_collab_channel(
     granted_caps: u32,
     used_cert: bool,
     cert_valid_before_s: Option<u64>,
-    audit_id: &IdentityKey,
+    audit_signer: &HostSigner,
     audit_log: Option<&Arc<PersistentAuditLog>>,
     collab: &SharedCollabHub,
     rev: &mut SessionRevocationGuard<'_>,
@@ -834,7 +834,7 @@ pub(crate) fn serve_collab_channel(
         cert_valid_before_s,
         cid: ch.keys.cid,
         actor: hex_encode(&client_pub[..8]),
-        audit_id,
+        audit_signer,
         audit_log,
         collab,
     };

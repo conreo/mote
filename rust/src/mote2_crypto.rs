@@ -1321,8 +1321,8 @@ pub fn decode_and_verify_client_hello2(raw: &[u8]) -> Result<ClientHello2, Mote2
     })
 }
 
-const SH2_UNSIGNED_LEN: usize = 2 + 8 + 32 + 32 + MLKEM768_CT_LEN + 16 + 4;
-const SH2_SIGN_IN_LEN: usize = 8 + 32 + SH2_UNSIGNED_LEN;
+pub const SH2_UNSIGNED_LEN: usize = 2 + 8 + 32 + 32 + MLKEM768_CT_LEN + 16 + 4;
+pub const SH2_SIGN_IN_LEN: usize = 8 + 32 + SH2_UNSIGNED_LEN;
 
 #[derive(Debug, Clone)]
 pub struct ServerHello2 {
@@ -1335,21 +1335,20 @@ pub struct ServerHello2 {
     pub signature: [u8; 64],
 }
 
-#[inline(never)]
-pub fn encode_server_hello2(
-    server_id: &IdentityKey,
+fn build_server_hello2_unsigned(
+    server_pub: &[u8; 32],
     ch_bytes: &[u8],
     cid: u64,
     server_x25519_pub: &[u8; 32],
     mlkem_ct: &[u8; MLKEM768_CT_LEN],
     server_nonce: &[u8; 16],
     granted_caps: u32,
-) -> Vec<u8> {
+) -> (Vec<u8>, [u8; SH2_SIGN_IN_LEN]) {
     let mut body = Vec::with_capacity(SH2_UNSIGNED_LEN + 64);
     body.push(PROTO_V2);
     body.push(CIPHER_SUITE_MLKEM768_X25519_ED25519);
     body.extend_from_slice(&cid.to_le_bytes());
-    body.extend_from_slice(&server_id.public);
+    body.extend_from_slice(server_pub);
     body.extend_from_slice(server_x25519_pub);
     body.extend_from_slice(mlkem_ct);
     body.extend_from_slice(server_nonce);
@@ -1360,9 +1359,58 @@ pub fn encode_server_hello2(
     sign_in[..8].copy_from_slice(b"MOTE2-SH");
     sign_in[8..40].copy_from_slice(&ch_hash);
     sign_in[40..].copy_from_slice(&body);
+    (body, sign_in)
+}
+
+#[inline(never)]
+pub fn encode_server_hello2(
+    server_id: &IdentityKey,
+    ch_bytes: &[u8],
+    cid: u64,
+    server_x25519_pub: &[u8; 32],
+    mlkem_ct: &[u8; MLKEM768_CT_LEN],
+    server_nonce: &[u8; 16],
+    granted_caps: u32,
+) -> Vec<u8> {
+    let (mut body, sign_in) = build_server_hello2_unsigned(
+        &server_id.public,
+        ch_bytes,
+        cid,
+        server_x25519_pub,
+        mlkem_ct,
+        server_nonce,
+        granted_caps,
+    );
     let sig = server_id.sign(&sign_in);
     body.extend_from_slice(&sig);
     body
+}
+
+#[inline(never)]
+pub fn encode_server_hello2_with_signer(
+    signer: &crate::privsep::HostSigner,
+    ch_bytes: &[u8],
+    cid: u64,
+    server_x25519_pub: &[u8; 32],
+    mlkem_ct: &[u8; MLKEM768_CT_LEN],
+    server_nonce: &[u8; 16],
+    granted_caps: u32,
+) -> Result<Vec<u8>, Mote2CryptoError> {
+    let server_pub = signer.public();
+    let (mut body, sign_in) = build_server_hello2_unsigned(
+        &server_pub,
+        ch_bytes,
+        cid,
+        server_x25519_pub,
+        mlkem_ct,
+        server_nonce,
+        granted_caps,
+    );
+    let sig = signer
+        .sign_server_hello2(&sign_in)
+        .map_err(|_| Mote2CryptoError::InvalidSignature)?;
+    body.extend_from_slice(&sig);
+    Ok(body)
 }
 
 #[inline(never)]
@@ -1754,6 +1802,38 @@ impl AuditLog {
         event_kind: &str,
         detail: &str,
     ) {
+        self.append_with_sign_fn(ts_us, cid, actor, event_kind, detail, |h| Ok(server_id.sign(h)));
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn append_with_signer(
+        &mut self,
+        signer: &crate::privsep::HostSigner,
+        ts_us: u64,
+        cid: u64,
+        actor: &str,
+        event_kind: &str,
+        detail: &str,
+    ) {
+        self.append_with_sign_fn(ts_us, cid, actor, event_kind, detail, |h| {
+            signer.sign_audit_entry(h)
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn append_with_sign_fn<F>(
+        &mut self,
+        ts_us: u64,
+        cid: u64,
+        actor: &str,
+        event_kind: &str,
+        detail: &str,
+        sign_fn: F,
+    ) where
+        F: FnOnce(&[u8; 32]) -> Result<[u8; 64], String>,
+    {
         if self.entries.len() >= MAX_AUDIT_ENTRIES {
             return;
         }
@@ -1763,7 +1843,9 @@ impl AuditLog {
         let seq = self.entries.len() as u64 + 1;
         let prev = self.head_hash;
         let entry_hash = compute_audit_hash(&prev, seq, ts_us, cid, a, e, d);
-        let sig = server_id.sign(&entry_hash);
+        let Ok(sig) = sign_fn(&entry_hash) else {
+            return;
+        };
         self.head_hash = entry_hash;
         self.entries.push(AuditEntry {
             seq,

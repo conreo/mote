@@ -50,7 +50,7 @@ use crate::openssh_compat::{
     format_openssh_fingerprint_sha256, parse_target_spec, resolve_host_addr, KeyUserBinding,
     OpenSshError, SkAuthorizedKey,
 };
-use crate::privsep::{ExecBrokerClient, ManagedPty};
+use crate::privsep::{ExecBrokerClient, HostSigner, ManagedPty};
 use crate::pty_sys::{read_stdin_nonblocking, LocalTty};
 use crate::varint::{hex_decode_32, hex_encode_into};
 
@@ -448,7 +448,7 @@ pub(crate) struct SessionRevocationGuard<'a> {
     pub identity: &'a SessionAuthIdentity,
     pub last_checked_epoch: u64,
     pub audit_log: &'a Option<Arc<PersistentAuditLog>>,
-    pub audit_id: &'a IdentityKey,
+    pub audit_signer: &'a HostSigner,
     pub cid: u64,
     pub actor: &'a str,
     pub detail: String,
@@ -462,7 +462,7 @@ impl<'a> SessionRevocationGuard<'a> {
         identity: &'a SessionAuthIdentity,
         last_checked_epoch: u64,
         audit_log: &'a Option<Arc<PersistentAuditLog>>,
-        audit_id: &'a IdentityKey,
+        audit_signer: &'a HostSigner,
         cid: u64,
         actor: &'a str,
         detail: String,
@@ -472,7 +472,7 @@ impl<'a> SessionRevocationGuard<'a> {
             identity,
             last_checked_epoch,
             audit_log,
-            audit_id,
+            audit_signer,
             cid,
             actor,
             detail,
@@ -502,8 +502,8 @@ impl<'a> SessionRevocationGuard<'a> {
     fn record_revoked(&mut self) {
         self.revoked_logged = true;
         if let Some(ref alog) = self.audit_log {
-            alog.record(
-                self.audit_id,
+            alog.record_with_signer(
+                self.audit_signer,
                 wall_unix_seconds(),
                 self.cid,
                 self.actor,
@@ -1076,6 +1076,40 @@ impl PersistentAuditLog {
         event_kind: &str,
         detail: &str,
     ) {
+        self.record_with_sign_fn(ts_us, cid, actor, event_kind, detail, |h| {
+            Ok(server_id.sign(h))
+        });
+    }
+
+    /// Append a tamper-evident Ed25519 hash-chained audit entry signed via `HostSigner`
+    /// (local `IdentityKey` or `--privsep` Monitor `MHS1` RPC). Fails closed if signing fails.
+    #[inline(never)]
+    pub fn record_with_signer(
+        &self,
+        signer: &HostSigner,
+        ts_us: u64,
+        cid: u64,
+        actor: &str,
+        event_kind: &str,
+        detail: &str,
+    ) {
+        self.record_with_sign_fn(ts_us, cid, actor, event_kind, detail, |h| {
+            signer.sign_audit_entry(h)
+        });
+    }
+
+    #[inline(never)]
+    fn record_with_sign_fn<F>(
+        &self,
+        ts_us: u64,
+        cid: u64,
+        actor: &str,
+        event_kind: &str,
+        detail: &str,
+        sign_fn: F,
+    ) where
+        F: FnOnce(&[u8; 32]) -> Result<[u8; 64], String>,
+    {
         if let Ok(mut st) = self.inner.lock() {
             let Some(next_seq) = st.seq.checked_add(1) else {
                 return;
@@ -1085,7 +1119,9 @@ impl PersistentAuditLog {
             let d = truncate_utf8(detail, u16::MAX as usize);
             let prev = st.head_hash;
             let entry_hash = compute_audit_hash(&prev, next_seq, ts_us, cid, a, e, d);
-            let sig = server_id.sign(&entry_hash);
+            let Ok(sig) = sign_fn(&entry_hash) else {
+                return;
+            };
             let line = format_audit_line_jsonl(next_seq, ts_us, cid, a, e, d, &prev, &entry_hash, &sig);
             let write_ok = if st.need_leading_nl {
                 st.file.write_all(b"\n").is_ok() && st.file.write_all(line.as_bytes()).is_ok()

@@ -38,6 +38,7 @@ use crate::openssh_compat::{
     ssh_agent_sign_sk_ed25519, verify_known_hosts, AgentIdentity, KeyUserBinding, OpenSshError,
     ParsedAuthorizedKeys, SkAuthorizedKey, SkEd25519PubKey,
 };
+use crate::privsep::HostSigner;
 use crate::session::ProtocolError;
 use crate::varint::{encode_varint, hex_decode_32, CodecError};
 
@@ -1669,6 +1670,23 @@ pub(crate) fn new_daemon_hub(
     )
 }
 
+#[inline(never)]
+pub(crate) fn new_daemon_hub_with_signer(
+    server_signer: HostSigner,
+    cookie_secret: [u8; 32],
+    require_cookie: bool,
+    authorized_clients: Vec<[u8; 32]>,
+    trusted_cas: Vec<[u8; 32]>,
+) -> Mote2DaemonHub {
+    Mote2DaemonHub::new_with_signer(
+        server_signer,
+        cookie_secret,
+        require_cookie,
+        authorized_clients,
+        trusted_cas,
+    )
+}
+
 impl TcpV2Channel {
     #[inline(never)]
     pub fn new(
@@ -1883,7 +1901,7 @@ pub(crate) struct ConfirmedClientMeta {
 #[allow(clippy::type_complexity)]
 pub(crate) fn accept_pq_tcp_handshake(
     mut conn: TcpStream,
-    server_id: IdentityKey,
+    server_signer: HostSigner,
     authorized_clients: Vec<[u8; 32]>,
     authorized_sk_clients: Vec<SkAuthorizedKey>,
     key_users: Vec<KeyUserBinding>,
@@ -1894,11 +1912,11 @@ pub(crate) fn accept_pq_tcp_handshake(
     let _ = conn.set_nodelay(true);
     let _ = conn.set_read_timeout(Some(EXEC_HANDSHAKE_TIMEOUT));
     let _ = conn.set_write_timeout(Some(EXEC_IO_TIMEOUT));
-    let server_pub = server_id.public;
+    let server_pub = server_signer.public();
 
     let cookie_sec = Zeroizing::new(random_bytes::<32>()?);
-    let mut hub = new_daemon_hub(
-        server_id,
+    let mut hub = new_daemon_hub_with_signer(
+        server_signer,
         *cookie_sec,
         false,
         authorized_clients,
@@ -2733,7 +2751,7 @@ fn run_mote2_tcp_exec_server_inner(
     let (conn, _) = listener.accept().map_err(|e| RtErr::Io("tcp accept", e))?;
     let Some((link, _mac, mut ch)) = accept_pq_tcp_handshake(
         conn,
-        server_id,
+        HostSigner::Local(server_id),
         authorized_clients,
         Vec::new(),
         Vec::new(),
