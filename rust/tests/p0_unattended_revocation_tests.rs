@@ -563,7 +563,7 @@ fn unattended_cli_flags_batch_timeout_stdin_null_tunnel_quiet_and_options_e2e() 
 
     // 4. Unknown `-o` options and invalid values fail closed clearly
     for bad in [
-        vec!["-o", "ForwardAgent=yes", &target],
+        vec!["-o", "ForwardX11=yes", &target],
         vec!["-o", "NoEquals", &target],
         vec!["-o", "BatchMode=maybe", &target],
         vec!["-o", "ConnectTimeout=0", &target],
@@ -585,7 +585,7 @@ fn unattended_cli_flags_batch_timeout_stdin_null_tunnel_quiet_and_options_e2e() 
         );
         let err_s = String::from_utf8_lossy(&out.stderr);
         assert!(!err_s.trim().is_empty(), "expected clear error for {bad:?}");
-        if bad[1] == "ForwardAgent=yes" {
+        if bad[1] == "ForwardX11=yes" {
             assert!(
                 err_s.contains("BatchMode") && err_s.contains("ConnectTimeout"),
                 "unknown -o must list supported options, got: {err_s}"

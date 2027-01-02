@@ -27,19 +27,21 @@ use crate::collab::{
 use crate::crypto::{random_bytes, IdentityKey};
 use crate::mote2_crypto::{
     authorize_capability, ct_eq_32, decode_client_confirm2, Mote2CryptoError, SessionKeysV2,
-    CAP_ALL_INTERACTIVE, CAP_BULK_CP, CAP_EXEC, CAP_PORT_FWD, CAP_PTY, HS2_MSG_CLIENT_CONFIRM,
-    HS2_MSG_CLIENT_HELLO, PKT_V2_DATA, PKT_V2_HANDSHAKE_FRAG,
+    CAP_ALL_INTERACTIVE, CAP_BULK_CP, CAP_EXEC, CAP_PORT_FWD, CAP_PTY, CAP_READ_ONLY,
+    HS2_MSG_CLIENT_CONFIRM, HS2_MSG_CLIENT_HELLO, PKT_V2_DATA, PKT_V2_HANDSHAKE_FRAG,
 };
 use crate::mote2_features::{
-    decode_mote2_frame, Mote2Frame, CHAN_KIND_BULK_CP, CHAN_KIND_COLLAB_ATTACH, CHAN_KIND_RAW_PTY,
-    CHAN_KIND_REV_FWD, CHAN_KIND_TCP_FWD, CHAN_KIND_UNIX_FWD, MAX_DAEMON_SESSIONS,
-    MAX_TCP_EXT_DATA,
+    decode_mote2_frame, Mote2Frame, CHAN_KIND_AGENT_FWD, CHAN_KIND_BULK_CP,
+    CHAN_KIND_COLLAB_ATTACH, CHAN_KIND_MUX_PING, CHAN_KIND_RAW_PTY, CHAN_KIND_REV_FWD,
+    CHAN_KIND_TCP_FWD, CHAN_KIND_UNIX_FWD, MAX_BLOB_SIZE, MAX_DAEMON_SESSIONS, MAX_TCP_EXT_DATA,
+    STREAM_STDERR, STREAM_STDIN, STREAM_STDOUT,
 };
 use crate::mote2_runtime::{
     accept_pq_tcp_handshake, addr_tag, client_connect_timeout, client_quiet_mode,
-    connect_pq_tcp_with_cert, connect_pq_tcp_with_cert_timeout, fmt_rt_err, is_would_block,
-    new_daemon_hub_with_signer, poll_tcp_nb, serve_tcp_exec_req_with_broker, wall_unix_seconds,
-    write_tcp_frame, RtErr, TcpV2Channel, EXEC_IO_TIMEOUT,
+    connect_pq_tcp_with_cert, connect_pq_tcp_with_cert_timeout, flush_tcp_tx, fmt_rt_err,
+    ignore_sigpipe, is_would_block, new_daemon_hub_with_signer, poll_tcp_nb,
+    serve_tcp_exec_req_with_broker, wall_unix_seconds, write_tcp_frame, ConfirmedClientMeta,
+    ExecBackend, RtErr, TcpV2Channel, EXEC_IO_TIMEOUT,
 };
 use crate::openssh_compat::{
     resolve_host_addr, KeyPolicyBinding, KeyUserBinding, SkAuthorizedKey,
@@ -3383,6 +3385,59 @@ fn handle_tcp_client(
             serve_tcp_rev_fwd(ch, chan_id, &target_host, target_port, &mut rev, session_stop)
         }
         Mote2Frame::ChanOpen {
+            chan_id: 0,
+            kind: CHAN_KIND_MUX_PING,
+            target_host,
+            target_port: 1,
+        } if target_host == "mux" => {
+            let mut rdet = String::with_capacity(4 + link.session_name.len());
+            rdet.push_str("mux:");
+            rdet.push_str(&link.session_name);
+            rev.set_detail(rdet);
+            if rev.is_revoked() {
+                let _ = ch.send_frame(&Mote2Frame::ChanClose {
+                    chan_id: 0,
+                    code: 0x1000_006F,
+                });
+                let _ = ch.conn.flush();
+                let _ = ch.conn.shutdown(Shutdown::Both);
+                return Ok(());
+            }
+            aud.rec("mux_open", &link.session_name);
+            serve_tcp_mux_session(
+                ch,
+                &link,
+                allow_root_users,
+                max_cp_bytes,
+                exec_broker.as_ref(),
+                &collab,
+                &aud,
+                &mut rev,
+                session_stop,
+            )
+        }
+        Mote2Frame::ChanOpen {
+            chan_id,
+            kind: CHAN_KIND_AGENT_FWD,
+            ..
+        } => {
+            if (link.granted_caps & (CAP_PTY | CAP_EXEC)) == 0
+                || (link.granted_caps & CAP_READ_ONLY) != 0
+            {
+                return Err(RtErr::V2(Mote2CryptoError::CapabilityDenied));
+            }
+            rev.set_detail("agent_fwd".to_owned());
+            aud.rec("agent_fwd_open", "standalone");
+            crate::agent_fwd::serve_standalone_agent_fwd_channel(
+                ch,
+                chan_id,
+                link.target_user.as_deref(),
+                allow_root_users,
+                &mut rev,
+                session_stop,
+            )
+        }
+        Mote2Frame::ChanOpen {
             chan_id,
             kind: CHAN_KIND_BULK_CP,
             target_host,
@@ -3432,6 +3487,1168 @@ fn handle_tcp_client(
         }
         _ => Err(RtErr::Msg("unsupported daemon TCP frame")),
     }
+}
+
+const MAX_MUX_EXECS: usize = 32;
+const MAX_MUX_FWDS: usize = 32;
+const MAX_MUX_CPS: usize = 8;
+const MAX_MUX_AGENTS: usize = 16;
+const MAX_MUX_TX_BUF: usize = 262_144;
+const MAX_MUX_STDIN_BUF: usize = 65_536;
+
+struct MuxExec {
+    req_id: u64,
+    command: String,
+    backend: ExecBackend,
+    pending_stdin: Vec<u8>,
+    stdin_off: usize,
+    client_stdin_eof: bool,
+    backend_stdin_closed: bool,
+    stdout_eof: bool,
+    stderr_eof: bool,
+    exit_code: Option<u32>,
+    blob_capture: Option<Vec<u8>>,
+}
+
+impl MuxExec {
+    fn flush_stdin(&mut self) -> bool {
+        if self.backend_stdin_closed {
+            return false;
+        }
+        let mut progressed = false;
+        while self.stdin_off < self.pending_stdin.len() {
+            match self
+                .backend
+                .write_stdin_nonblocking(&self.pending_stdin[self.stdin_off..])
+            {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.stdin_off += n;
+                    progressed = true;
+                }
+                Err(e) if is_would_block(&e) => break,
+                Err(_) => {
+                    self.backend.close_stdin();
+                    self.backend_stdin_closed = true;
+                    self.pending_stdin.clear();
+                    self.stdin_off = 0;
+                    progressed = true;
+                    break;
+                }
+            }
+        }
+        if self.stdin_off == self.pending_stdin.len() {
+            self.pending_stdin.clear();
+            self.stdin_off = 0;
+        } else if self.stdin_off >= 16_384 {
+            self.pending_stdin.drain(..self.stdin_off);
+            self.stdin_off = 0;
+        }
+        if self.client_stdin_eof && self.pending_stdin.is_empty() && !self.backend_stdin_closed {
+            self.backend.close_stdin();
+            self.backend_stdin_closed = true;
+            progressed = true;
+        }
+        progressed
+    }
+}
+
+struct MuxTcpFwd {
+    chan_id: u64,
+    stream: Option<TcpStream>,
+    tx_buf: Vec<u8>,
+    tx_off: usize,
+    peer_eof: bool,
+    mote_eof: bool,
+    shutdown_sent: bool,
+    aborted: bool,
+}
+
+impl MuxTcpFwd {
+    fn flush_to_peer(&mut self) -> bool {
+        let Some(ref mut s) = self.stream else {
+            return false;
+        };
+        let mut progressed = false;
+        while self.tx_off < self.tx_buf.len() {
+            match s.write(&self.tx_buf[self.tx_off..]) {
+                Ok(0) => {
+                    self.aborted = true;
+                    break;
+                }
+                Ok(n) => {
+                    self.tx_off += n;
+                    progressed = true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if is_would_block(&e) => break,
+                Err(_) => {
+                    self.aborted = true;
+                    break;
+                }
+            }
+        }
+        if self.tx_off >= self.tx_buf.len() {
+            self.tx_buf.clear();
+            self.tx_off = 0;
+        } else if self.tx_off >= 4096 {
+            self.tx_buf.drain(..self.tx_off);
+            self.tx_off = 0;
+        }
+        if self.mote_eof && self.tx_off >= self.tx_buf.len() && !self.shutdown_sent && !self.aborted
+        {
+            let _ = s.shutdown(Shutdown::Write);
+            self.shutdown_sent = true;
+        }
+        progressed
+    }
+
+    fn is_done(&self) -> bool {
+        self.aborted
+            || (self.stream.is_some()
+                && self.peer_eof
+                && self.mote_eof
+                && self.tx_off >= self.tx_buf.len())
+    }
+}
+
+enum MuxBulkCp {
+    Upload {
+        chan_id: u64,
+        dst_path: PathBuf,
+        guard: TempFileGuard,
+        file: Option<File>,
+        hasher: Sha256,
+        total: u64,
+    },
+    Download {
+        chan_id: u64,
+        file: File,
+        hasher: Sha256,
+        total: u64,
+    },
+}
+
+impl MuxBulkCp {
+    fn chan_id(&self) -> u64 {
+        match self {
+            Self::Upload { chan_id, .. } | Self::Download { chan_id, .. } => *chan_id,
+        }
+    }
+}
+
+struct MuxAgentFwd {
+    chan_id: u64,
+    bound_req_id: Option<u64>,
+    sock: crate::agent_fwd::RemoteAgentSocket,
+}
+
+fn seal_mux_exec_error(
+    ch: &mut TcpV2Channel,
+    tx_buf: &mut Vec<u8>,
+    req_id: u64,
+    code: u32,
+    msg: &str,
+) -> Result<(), RtErr> {
+    if !msg.is_empty() {
+        let mut line = msg.as_bytes().to_vec();
+        if !line.ends_with(b"\n") {
+            line.push(b'\n');
+        }
+        let take = line.len().min(MAX_TCP_EXT_DATA);
+        ch.seal_exec_data_into(req_id, STREAM_STDERR, false, &line[..take], tx_buf)?;
+    }
+    ch.seal_exec_data_into(req_id, STREAM_STDERR, true, &[], tx_buf)?;
+    ch.seal_exec_data_into(req_id, STREAM_STDOUT, true, &[], tx_buf)?;
+    ch.seal_frame_into(&Mote2Frame::ExecExit { req_id, exit_code: code }, false, tx_buf)
+}
+
+/// Persistent multi-request multiplexed MOTE/2 TCP session loop (`ControlMaster` & `-A`).
+/// Serves sequential or interleaved `ExecReq`, `CHAN_KIND_TCP_FWD`, `CHAN_KIND_BULK_CP`,
+/// `CHAN_KIND_AGENT_FWD`, and `CHAN_KIND_MUX_PING` over a single PQ-authenticated `TcpV2Channel`,
+/// enforcing `CAP_*` and live `SIGHUP` revocation on every request and mid-stream.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn serve_tcp_mux_session(
+    mut ch: TcpV2Channel,
+    link: &ConfirmedClientMeta,
+    allow_root_users: bool,
+    max_cp_bytes: u64,
+    exec_broker: Option<&ExecBrokerClient>,
+    collab: &SharedCollabHub,
+    aud: &ClientAudit<'_>,
+    rev: &mut SessionRevocationGuard<'_>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), RtErr> {
+    ignore_sigpipe();
+    ch.send_frame(&Mote2Frame::ChanData {
+        chan_id: 0,
+        offset: 0,
+        eof: true,
+        data: b"MUX1".to_vec(),
+    })?;
+    let _ = ch.conn.flush();
+
+    let _ = ch.conn.set_read_timeout(None);
+    let _ = ch.conn.set_write_timeout(None);
+    let _ = ch.conn.set_nodelay(true);
+    enable_tcp_keepalive(&ch.conn);
+    ch.conn
+        .set_nonblocking(true)
+        .map_err(|e| RtErr::Io("mux tcp nonblocking", e))?;
+
+    let mut tx_buf: Vec<u8> = Vec::with_capacity(65_536);
+    let mut tx_off = 0usize;
+    let mut execs: Vec<MuxExec> = Vec::new();
+    let mut tcp_fwds: Vec<MuxTcpFwd> = Vec::new();
+    let mut bulk_cps: Vec<MuxBulkCp> = Vec::new();
+    let mut agent_fwds: Vec<MuxAgentFwd> = Vec::new();
+    let (fwd_conn_tx, fwd_conn_rx) =
+        std::sync::mpsc::channel::<(u64, Result<TcpStream, String>)>();
+
+    let mut io_chunk = [0u8; MAX_TCP_EXT_DATA];
+    let mut rx_tmp = [0u8; 16_384];
+    let mut ag_chunks: Vec<(u64, bool, Vec<u8>)> = Vec::new();
+    let mut session_closed = false;
+
+    while !stop.load(Ordering::Relaxed) && !session_closed {
+        if rev.is_revoked() {
+            // Immediately drop all child processes, forwards, temp files, and remote agent sockets.
+            execs.clear();
+            tcp_fwds.clear();
+            bulk_cps.clear();
+            agent_fwds.clear();
+            let _ = ch.conn.set_nonblocking(false);
+            let _ = ch.send_frame(&Mote2Frame::ChanClose {
+                chan_id: 0,
+                code: 0x1000_006F,
+            });
+            let _ = ch.conn.flush();
+            let _ = ch.conn.shutdown(Shutdown::Both);
+            return Ok(());
+        }
+
+        let mut did_work = false;
+
+        // 1. Collect completed async outbound TCP forward connections.
+        while let Ok((cid, res)) = fwd_conn_rx.try_recv() {
+            did_work = true;
+            if let Some(pos) = tcp_fwds.iter().position(|f| f.chan_id == cid) {
+                match res {
+                    Ok(stream) => {
+                        let _ = stream.set_nodelay(true);
+                        enable_tcp_keepalive(&stream);
+                        let _ = stream.set_nonblocking(true);
+                        tcp_fwds[pos].stream = Some(stream);
+                        let _ = tcp_fwds[pos].flush_to_peer();
+                    }
+                    Err(_) => {
+                        tcp_fwds.swap_remove(pos);
+                        let _ = ch.seal_frame_into(
+                            &Mote2Frame::ChanClose {
+                                chan_id: cid,
+                                code: 1,
+                            },
+                            false,
+                            &mut tx_buf,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Flush encrypted TX bytes to client.
+        match flush_tcp_tx(&mut ch.conn, &mut tx_buf, &mut tx_off) {
+            Ok(p) => did_work |= p,
+            Err(_) => break,
+        }
+
+        // 3. Read encrypted frames from client (with bounded backpressure).
+        if ch.pending.len() < 8 {
+            match poll_tcp_nb(&mut ch.conn, &mut ch.tb, &mut ch.pending, &mut rx_tmp) {
+                Ok(None) | Err(_) => break,
+                Ok(Some(0)) => {}
+                Ok(Some(_)) => did_work = true,
+            }
+        }
+
+        while let Some(pkt) = ch.pending.pop_front() {
+            did_work = true;
+            if rev.is_revoked() {
+                execs.clear();
+                tcp_fwds.clear();
+                bulk_cps.clear();
+                agent_fwds.clear();
+                let _ = ch.conn.set_nonblocking(false);
+                let _ = ch.send_frame(&Mote2Frame::ChanClose {
+                    chan_id: 0,
+                    code: 0x1000_006F,
+                });
+                let _ = ch.conn.flush();
+                let _ = ch.conn.shutdown(Shutdown::Both);
+                return Ok(());
+            }
+            let frame = ch.open_pkt(&pkt)?;
+            match frame {
+                Mote2Frame::ExecReq { req_id, command } => {
+                    if let Err(e) = authorize_capability(
+                        link.granted_caps,
+                        CAP_EXEC,
+                        &link.allowed_cmd_prefix,
+                        &command,
+                    ) {
+                        aud.rec("exec_denied", &command);
+                        seal_mux_exec_error(&mut ch, &mut tx_buf, req_id, 126, &e.to_string())?;
+                        continue;
+                    }
+                    if execs.len() >= MAX_MUX_EXECS || execs.iter().any(|e| e.req_id == req_id) {
+                        seal_mux_exec_error(
+                            &mut ch,
+                            &mut tx_buf,
+                            req_id,
+                            126,
+                            "mux exec limit or duplicate req_id",
+                        )?;
+                        continue;
+                    }
+                    let agent_sock_path: Option<&str> = agent_fwds
+                        .iter()
+                        .find(|a| a.bound_req_id == Some(req_id))
+                        .or_else(|| agent_fwds.iter().find(|a| a.bound_req_id.is_none()))
+                        .map(|a| a.sock.path_str());
+                    let restricted = !link.allowed_cmd_prefix.is_empty();
+                    match ExecBackend::spawn_with_env(
+                        &command,
+                        restricted,
+                        exec_broker,
+                        link.target_user.as_deref(),
+                        allow_root_users,
+                        agent_sock_path,
+                    ) {
+                        Ok(backend) => {
+                            aud.rec("exec", &command);
+                            execs.push(MuxExec {
+                                req_id,
+                                command,
+                                backend,
+                                pending_stdin: Vec::new(),
+                                stdin_off: 0,
+                                client_stdin_eof: false,
+                                backend_stdin_closed: false,
+                                stdout_eof: false,
+                                stderr_eof: false,
+                                exit_code: None,
+                                blob_capture: Some(Vec::new()),
+                            });
+                        }
+                        Err(e) => {
+                            let msg = fmt_rt_err(e);
+                            if is_user_denied_err(&msg) {
+                                aud.rec("user_denied", &msg);
+                            }
+                            seal_mux_exec_error(&mut ch, &mut tx_buf, req_id, 127, &msg)?;
+                        }
+                    }
+                }
+                Mote2Frame::ExecData {
+                    req_id,
+                    stream: STREAM_STDIN,
+                    eof,
+                    data,
+                } => {
+                    if let Some(ex) = execs.iter_mut().find(|e| e.req_id == req_id) {
+                        if !data.is_empty() && !ex.backend_stdin_closed && !ex.client_stdin_eof {
+                            let queued = ex.pending_stdin.len().saturating_sub(ex.stdin_off);
+                            if queued.saturating_add(data.len()) <= MAX_MUX_STDIN_BUF * 2 {
+                                ex.pending_stdin.extend_from_slice(&data);
+                                ex.flush_stdin();
+                            }
+                        }
+                        if eof {
+                            ex.client_stdin_eof = true;
+                            ex.flush_stdin();
+                        }
+                    }
+                }
+                Mote2Frame::ExecSignal { req_id, signal } => {
+                    if let Some(ex) = execs.iter_mut().find(|e| e.req_id == req_id) {
+                        let _ = ex.backend.send_signal(signal);
+                    }
+                }
+                Mote2Frame::ChanOpen {
+                    chan_id,
+                    kind: CHAN_KIND_MUX_PING,
+                    ..
+                } => {
+                    ch.seal_frame_into(
+                        &Mote2Frame::ChanData {
+                            chan_id,
+                            offset: 0,
+                            eof: true,
+                            data: b"MUX1".to_vec(),
+                        },
+                        false,
+                        &mut tx_buf,
+                    )?;
+                }
+                Mote2Frame::ChanOpen {
+                    chan_id,
+                    kind: CHAN_KIND_TCP_FWD,
+                    target_host,
+                    target_port,
+                } => {
+                    let dup = chan_id == 0
+                        || tcp_fwds.iter().any(|f| f.chan_id == chan_id)
+                        || bulk_cps.iter().any(|c| c.chan_id() == chan_id)
+                        || agent_fwds.iter().any(|a| a.chan_id == chan_id);
+                    if dup
+                        || tcp_fwds.len() >= MAX_MUX_FWDS
+                        || (link.granted_caps & CAP_PORT_FWD) == 0
+                        || target_port == 0
+                        || validate_fwd_host(&target_host).is_err()
+                    {
+                        if (link.granted_caps & CAP_PORT_FWD) == 0
+                            && link.key_policy.no_port_forwarding
+                        {
+                            aud.rec("policy_denied", "no-port-forwarding");
+                        }
+                        ch.seal_frame_into(
+                            &Mote2Frame::ChanClose { chan_id, code: 13 },
+                            false,
+                            &mut tx_buf,
+                        )?;
+                        continue;
+                    }
+                    if !link
+                        .key_policy
+                        .allows_forward_target(&target_host, target_port)
+                    {
+                        let det = fmt_host_port_plain(&target_host, target_port);
+                        aud.rec("policy_denied", &format!("permitopen:{det}"));
+                        ch.seal_frame_into(
+                            &Mote2Frame::ChanClose { chan_id, code: 13 },
+                            false,
+                            &mut tx_buf,
+                        )?;
+                        continue;
+                    }
+                    let det = fmt_host_port_plain(&target_host, target_port);
+                    aud.rec("tcp_fwd", &det);
+                    tcp_fwds.push(MuxTcpFwd {
+                        chan_id,
+                        stream: None,
+                        tx_buf: Vec::new(),
+                        tx_off: 0,
+                        peer_eof: false,
+                        mote_eof: false,
+                        shutdown_sent: false,
+                        aborted: false,
+                    });
+                    let tx_c = fwd_conn_tx.clone();
+                    std::thread::spawn(move || {
+                        let res = resolve_host_addr(&target_host, target_port)
+                            .map_err(|e| e.to_string())
+                            .and_then(|addr| {
+                                TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+                                    .map_err(|e| e.to_string())
+                            });
+                        let _ = tx_c.send((chan_id, res));
+                    });
+                }
+                Mote2Frame::ChanOpen {
+                    chan_id,
+                    kind: CHAN_KIND_BULK_CP,
+                    target_host,
+                    target_port,
+                } => {
+                    let dup = chan_id == 0
+                        || tcp_fwds.iter().any(|f| f.chan_id == chan_id)
+                        || bulk_cps.iter().any(|c| c.chan_id() == chan_id)
+                        || agent_fwds.iter().any(|a| a.chan_id == chan_id);
+                    if dup
+                        || bulk_cps.len() >= MAX_MUX_CPS
+                        || (link.granted_caps & CAP_BULK_CP) == 0
+                    {
+                        if (link.granted_caps & CAP_BULK_CP) == 0 && link.key_policy.no_bulk_cp {
+                            aud.rec("policy_denied", "no-bulk-cp");
+                        }
+                        ch.seal_frame_into(
+                            &Mote2Frame::ChanClose {
+                                chan_id,
+                                code: CP_ERR_PERMISSION,
+                            },
+                            false,
+                            &mut tx_buf,
+                        )?;
+                        continue;
+                    }
+                    if let Some(ref u) = link.target_user {
+                        if let Err(e) = validate_in_process_target_user(u, allow_root_users) {
+                            aud.rec("user_denied", &e.to_string());
+                            ch.seal_frame_into(
+                                &Mote2Frame::ChanClose {
+                                    chan_id,
+                                    code: CP_ERR_PERMISSION,
+                                },
+                                false,
+                                &mut tx_buf,
+                            )?;
+                            continue;
+                        }
+                    }
+                    let cp_open_res: Result<MuxBulkCp, RtErr> = (|| {
+                        let path = validate_cp_path(&target_host)?;
+                        if target_port == CP_MODE_UPLOAD {
+                            let (guard, file) = open_exclusive_temp_sibling(path)?;
+                            Ok(MuxBulkCp::Upload {
+                                chan_id,
+                                dst_path: path.to_path_buf(),
+                                guard,
+                                file: Some(file),
+                                hasher: Sha256::new(),
+                                total: 0,
+                            })
+                        } else if target_port == CP_MODE_DOWNLOAD {
+                            let meta = fs::metadata(path).map_err(|e| RtErr::Io("cp stat", e))?;
+                            if !meta.is_file() {
+                                return Err(RtErr::Msg("cp source is not a regular file"));
+                            }
+                            if meta.len() > max_cp_bytes {
+                                return Err(RtErr::Msg("cp exceeds size limit"));
+                            }
+                            let file = File::open(path).map_err(|e| RtErr::Io("cp open", e))?;
+                            Ok(MuxBulkCp::Download {
+                                chan_id,
+                                file,
+                                hasher: Sha256::new(),
+                                total: 0,
+                            })
+                        } else {
+                            Err(RtErr::Msg("invalid cp mode"))
+                        }
+                    })();
+                    match cp_open_res {
+                        Ok(cp_state) => {
+                            aud.rec("bulk_cp", &target_host);
+                            bulk_cps.push(cp_state);
+                        }
+                        Err(e) => {
+                            let code = cp_err_to_code(&e).unwrap_or(CP_ERR_IO);
+                            ch.seal_frame_into(
+                                &Mote2Frame::ChanClose { chan_id, code },
+                                false,
+                                &mut tx_buf,
+                            )?;
+                        }
+                    }
+                }
+                Mote2Frame::ChanOpen {
+                    chan_id,
+                    kind: CHAN_KIND_AGENT_FWD,
+                    target_host,
+                    target_port: _,
+                } => {
+                    let dup = chan_id == 0
+                        || tcp_fwds.iter().any(|f| f.chan_id == chan_id)
+                        || bulk_cps.iter().any(|c| c.chan_id() == chan_id)
+                        || agent_fwds.iter().any(|a| a.chan_id == chan_id);
+                    if dup
+                        || agent_fwds.len() >= MAX_MUX_AGENTS
+                        || (link.granted_caps & (CAP_PTY | CAP_EXEC)) == 0
+                        || (link.granted_caps & CAP_READ_ONLY) != 0
+                    {
+                        ch.seal_frame_into(
+                            &Mote2Frame::ChanClose { chan_id, code: 1 },
+                            false,
+                            &mut tx_buf,
+                        )?;
+                        continue;
+                    }
+                    let bound_req_id = target_host
+                        .strip_prefix("req:")
+                        .and_then(|s| s.parse::<u64>().ok());
+                    match crate::agent_fwd::RemoteAgentSocket::create(
+                        link.target_user.as_deref(),
+                        allow_root_users,
+                    ) {
+                        Ok(sock) => {
+                            aud.rec("agent_fwd_open", "mux");
+                            ch.seal_frame_into(
+                                &Mote2Frame::ChanData {
+                                    chan_id,
+                                    offset: 0,
+                                    eof: false,
+                                    data: sock.path_str().as_bytes().to_vec(),
+                                },
+                                false,
+                                &mut tx_buf,
+                            )?;
+                            agent_fwds.push(MuxAgentFwd {
+                                chan_id,
+                                bound_req_id,
+                                sock,
+                            });
+                        }
+                        Err(_) => {
+                            ch.seal_frame_into(
+                                &Mote2Frame::ChanClose { chan_id, code: 1 },
+                                false,
+                                &mut tx_buf,
+                            )?;
+                        }
+                    }
+                }
+                Mote2Frame::ChanData {
+                    chan_id,
+                    offset,
+                    eof,
+                    data,
+                } => {
+                    if let Some(fwd) = tcp_fwds.iter_mut().find(|f| f.chan_id == chan_id) {
+                        if !data.is_empty() && !fwd.aborted {
+                            let queued = fwd.tx_buf.len().saturating_sub(fwd.tx_off);
+                            if queued.saturating_add(data.len()) > MAX_REV_STREAM_TX_BUF {
+                                fwd.aborted = true;
+                            } else {
+                                fwd.tx_buf.extend_from_slice(&data);
+                                let _ = fwd.flush_to_peer();
+                            }
+                        }
+                        if eof {
+                            fwd.mote_eof = true;
+                            let _ = fwd.flush_to_peer();
+                        }
+                    } else if let Some(ag) = agent_fwds.iter_mut().find(|a| a.chan_id == chan_id) {
+                        ag.sock.write_from_client(offset, eof, &data);
+                    } else if let Some(pos) = bulk_cps.iter().position(|c| c.chan_id() == chan_id) {
+                        let mut finished = false;
+                        let mut err_code: Option<u32> = None;
+                        if let MuxBulkCp::Upload {
+                            dst_path,
+                            guard,
+                            file,
+                            hasher,
+                            total,
+                            ..
+                        } = &mut bulk_cps[pos]
+                        {
+                            if offset != *total {
+                                err_code = Some(CP_ERR_IO);
+                            } else {
+                                let next_total = total.checked_add(data.len() as u64);
+                                if next_total.is_none_or(|t| t > max_cp_bytes) {
+                                    err_code = Some(CP_ERR_TOO_LARGE);
+                                } else {
+                                    let write_res: Result<(), RtErr> = (|| {
+                                        if !data.is_empty() {
+                                            hasher.update(&data);
+                                            if let Some(f) = file.as_mut() {
+                                                f.write_all(&data)
+                                                    .map_err(|e| RtErr::Io("cp write", e))?;
+                                            }
+                                            *total = next_total.unwrap();
+                                        }
+                                        if eof {
+                                            if let Some(mut f) = file.take() {
+                                                f.flush().map_err(|e| RtErr::Io("cp flush", e))?;
+                                            }
+                                            fs::rename(guard.path(), dst_path.as_path())
+                                                .map_err(|e| RtErr::Io("cp rename", e))?;
+                                            guard.disarm();
+                                            let digest: [u8; 32] = hasher.clone().finalize().into();
+                                            ch.seal_frame_into(
+                                                &Mote2Frame::ChanData {
+                                                    chan_id,
+                                                    offset: *total,
+                                                    eof: true,
+                                                    data: digest.to_vec(),
+                                                },
+                                                false,
+                                                &mut tx_buf,
+                                            )?;
+                                            finished = true;
+                                        }
+                                        Ok(())
+                                    })();
+                                    if let Err(e) = write_res {
+                                        err_code = Some(cp_err_to_code(&e).unwrap_or(CP_ERR_IO));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(code) = err_code {
+                            bulk_cps.swap_remove(pos);
+                            ch.seal_frame_into(
+                                &Mote2Frame::ChanClose { chan_id, code },
+                                false,
+                                &mut tx_buf,
+                            )?;
+                        } else if finished {
+                            bulk_cps.swap_remove(pos);
+                        }
+                    }
+                }
+                Mote2Frame::ChanClose { chan_id, .. } => {
+                    if chan_id == 0 {
+                        session_closed = true;
+                        break;
+                    }
+                    tcp_fwds.retain(|f| f.chan_id != chan_id);
+                    bulk_cps.retain(|c| c.chan_id() != chan_id);
+                    agent_fwds.retain(|a| a.chan_id != chan_id);
+                }
+                _ => {
+                    return Err(RtErr::Msg("unsupported frame in multiplexed session"));
+                }
+            }
+        }
+        if session_closed {
+            break;
+        }
+
+        // 4. Pump active multiplexed exec processes.
+        let mut idx = 0usize;
+        while idx < execs.len() {
+            let ex = &mut execs[idx];
+            ex.backend.pump();
+            if ex.flush_stdin() {
+                did_work = true;
+            }
+            if !ex.stdout_eof && tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF {
+                for _ in 0..8 {
+                    if tx_buf.len().saturating_sub(tx_off) >= MAX_MUX_TX_BUF {
+                        break;
+                    }
+                    match ex.backend.read_stdout_nonblocking(&mut io_chunk) {
+                        Ok(0) => {
+                            ex.stdout_eof = true;
+                            did_work = true;
+                            ch.seal_exec_data_into(
+                                ex.req_id,
+                                STREAM_STDOUT,
+                                true,
+                                &[],
+                                &mut tx_buf,
+                            )?;
+                            break;
+                        }
+                        Ok(n) => {
+                            did_work = true;
+                            if let Some(ref mut cap) = ex.blob_capture {
+                                if cap.len().saturating_add(n) <= MAX_BLOB_SIZE {
+                                    cap.extend_from_slice(&io_chunk[..n]);
+                                } else {
+                                    ex.blob_capture = None;
+                                }
+                            }
+                            ch.seal_exec_data_into(
+                                ex.req_id,
+                                STREAM_STDOUT,
+                                false,
+                                &io_chunk[..n],
+                                &mut tx_buf,
+                            )?;
+                        }
+                        Err(e) if is_would_block(&e) => break,
+                        Err(_) => {
+                            ex.stdout_eof = true;
+                            did_work = true;
+                            ch.seal_exec_data_into(
+                                ex.req_id,
+                                STREAM_STDOUT,
+                                true,
+                                &[],
+                                &mut tx_buf,
+                            )?;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !ex.stderr_eof && tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF {
+                for _ in 0..8 {
+                    if tx_buf.len().saturating_sub(tx_off) >= MAX_MUX_TX_BUF {
+                        break;
+                    }
+                    match ex.backend.read_stderr_nonblocking(&mut io_chunk) {
+                        Ok(0) => {
+                            ex.stderr_eof = true;
+                            did_work = true;
+                            ch.seal_exec_data_into(
+                                ex.req_id,
+                                STREAM_STDERR,
+                                true,
+                                &[],
+                                &mut tx_buf,
+                            )?;
+                            break;
+                        }
+                        Ok(n) => {
+                            did_work = true;
+                            ch.seal_exec_data_into(
+                                ex.req_id,
+                                STREAM_STDERR,
+                                false,
+                                &io_chunk[..n],
+                                &mut tx_buf,
+                            )?;
+                        }
+                        Err(e) if is_would_block(&e) => break,
+                        Err(_) => {
+                            ex.stderr_eof = true;
+                            did_work = true;
+                            ch.seal_exec_data_into(
+                                ex.req_id,
+                                STREAM_STDERR,
+                                true,
+                                &[],
+                                &mut tx_buf,
+                            )?;
+                            break;
+                        }
+                    }
+                }
+            }
+            if ex.exit_code.is_none() {
+                if let Some(code) = ex.backend.try_wait() {
+                    ex.exit_code = Some(code);
+                    did_work = true;
+                }
+            }
+            let done_exit = if ex.stdout_eof && ex.stderr_eof {
+                ex.exit_code.or_else(|| ex.backend.is_aborted().then_some(1))
+            } else {
+                None
+            };
+            if let Some(code) = done_exit {
+                let finished = execs.swap_remove(idx);
+                ch.seal_frame_into(
+                    &Mote2Frame::ExecExit {
+                        req_id: finished.req_id,
+                        exit_code: code,
+                    },
+                    false,
+                    &mut tx_buf,
+                )?;
+                if let Some(out_b) = finished.blob_capture {
+                    if out_b.len() >= BLOB_AUTO_THRESHOLD {
+                        let _ = record_output_blob(
+                            collab,
+                            Some(&link.session_name),
+                            link.client_pub,
+                            &out_b,
+                            &finished.command,
+                        );
+                    }
+                }
+                // Reap any per-request agent socket bound exclusively to this finished req_id.
+                agent_fwds.retain(|a| a.bound_req_id != Some(finished.req_id));
+                did_work = true;
+            } else {
+                idx += 1;
+            }
+        }
+
+        // 5. Pump active multiplexed TCP port forwards.
+        let mut fidx = 0usize;
+        while fidx < tcp_fwds.len() {
+            let fwd = &mut tcp_fwds[fidx];
+            if fwd.flush_to_peer() {
+                did_work = true;
+            }
+            if !fwd.aborted
+                && !fwd.peer_eof
+                && tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF
+            {
+                if let Some(ref mut stream) = fwd.stream {
+                    for _ in 0..4 {
+                        if tx_buf.len().saturating_sub(tx_off) >= MAX_MUX_TX_BUF {
+                            break;
+                        }
+                        match stream.read(&mut io_chunk) {
+                            Ok(0) => {
+                                fwd.peer_eof = true;
+                                did_work = true;
+                                ch.seal_frame_into(
+                                    &Mote2Frame::ChanData {
+                                        chan_id: fwd.chan_id,
+                                        offset: 0,
+                                        eof: true,
+                                        data: Vec::new(),
+                                    },
+                                    false,
+                                    &mut tx_buf,
+                                )?;
+                                break;
+                            }
+                            Ok(n) => {
+                                did_work = true;
+                                ch.seal_frame_into(
+                                    &Mote2Frame::ChanData {
+                                        chan_id: fwd.chan_id,
+                                        offset: 0,
+                                        eof: false,
+                                        data: io_chunk[..n].to_vec(),
+                                    },
+                                    false,
+                                    &mut tx_buf,
+                                )?;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) if is_would_block(&e) => break,
+                            Err(_) => {
+                                fwd.aborted = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if fwd.is_done() {
+                let done = tcp_fwds.swap_remove(fidx);
+                ch.seal_frame_into(
+                    &Mote2Frame::ChanClose {
+                        chan_id: done.chan_id,
+                        code: u32::from(done.aborted),
+                    },
+                    false,
+                    &mut tx_buf,
+                )?;
+                did_work = true;
+            } else {
+                fidx += 1;
+            }
+        }
+
+        // 6. Pump active multiplexed bulk_cp downloads.
+        let mut cidx = 0usize;
+        while cidx < bulk_cps.len() {
+            let mut remove_cp = false;
+            if tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF {
+                if let MuxBulkCp::Download {
+                    chan_id,
+                    file,
+                    hasher,
+                    total,
+                } = &mut bulk_cps[cidx]
+                {
+                    let cid = *chan_id;
+                    for _ in 0..4 {
+                        if tx_buf.len().saturating_sub(tx_off) >= MAX_MUX_TX_BUF {
+                            break;
+                        }
+                        match file.read(&mut io_chunk) {
+                            Ok(0) => {
+                                let digest: [u8; 32] = hasher.clone().finalize().into();
+                                ch.seal_frame_into(
+                                    &Mote2Frame::ChanData {
+                                        chan_id: cid,
+                                        offset: *total,
+                                        eof: true,
+                                        data: digest.to_vec(),
+                                    },
+                                    false,
+                                    &mut tx_buf,
+                                )?;
+                                remove_cp = true;
+                                did_work = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                let next_total = total.checked_add(n as u64);
+                                if next_total.is_none_or(|t| t > max_cp_bytes) {
+                                    ch.seal_frame_into(
+                                        &Mote2Frame::ChanClose {
+                                            chan_id: cid,
+                                            code: CP_ERR_TOO_LARGE,
+                                        },
+                                        false,
+                                        &mut tx_buf,
+                                    )?;
+                                    remove_cp = true;
+                                    did_work = true;
+                                    break;
+                                }
+                                hasher.update(&io_chunk[..n]);
+                                ch.seal_frame_into(
+                                    &Mote2Frame::ChanData {
+                                        chan_id: cid,
+                                        offset: *total,
+                                        eof: false,
+                                        data: io_chunk[..n].to_vec(),
+                                    },
+                                    false,
+                                    &mut tx_buf,
+                                )?;
+                                *total = next_total.unwrap();
+                                did_work = true;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => {
+                                ch.seal_frame_into(
+                                    &Mote2Frame::ChanClose {
+                                        chan_id: cid,
+                                        code: CP_ERR_IO,
+                                    },
+                                    false,
+                                    &mut tx_buf,
+                                )?;
+                                remove_cp = true;
+                                did_work = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if remove_cp {
+                bulk_cps.swap_remove(cidx);
+            } else {
+                cidx += 1;
+            }
+        }
+
+        // 7. Pump active remote SSH agent sockets.
+        for ag in &mut agent_fwds {
+            ag_chunks.clear();
+            if ag.sock.pump_accept_and_read(&mut ag_chunks) {
+                did_work = true;
+                for (conn_id, eof, data) in ag_chunks.drain(..) {
+                    ch.seal_frame_into(
+                        &Mote2Frame::ChanData {
+                            chan_id: ag.chan_id,
+                            offset: conn_id,
+                            eof,
+                            data,
+                        },
+                        false,
+                        &mut tx_buf,
+                    )?;
+                }
+            }
+        }
+
+        // 8. Immediate low-latency TX flush.
+        if tx_off < tx_buf.len() {
+            match flush_tcp_tx(&mut ch.conn, &mut tx_buf, &mut tx_off) {
+                Ok(p) => did_work |= p,
+                Err(_) => break,
+            }
+        }
+
+        let has_ready_out = execs.iter().any(|e| e.backend.has_buffered_output())
+            && tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF;
+        let has_active_dl = bulk_cps
+            .iter()
+            .any(|c| matches!(c, MuxBulkCp::Download { .. }))
+            && tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF;
+
+        if !did_work && !has_ready_out && !has_active_dl {
+            let short_wait = execs
+                .iter()
+                .any(|e| e.stdout_eof && e.stderr_eof && e.exit_code.is_none())
+                || tcp_fwds.iter().any(|f| f.stream.is_none());
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(
+                    1 + execs.len() * 3 + tcp_fwds.len() + agent_fwds.len() * 2,
+                );
+                let mut conn_ev = libc::POLLIN;
+                if tx_off < tx_buf.len() {
+                    conn_ev |= libc::POLLOUT;
+                }
+                pfds.push(libc::pollfd {
+                    fd: ch.conn.as_raw_fd(),
+                    events: conn_ev,
+                    revents: 0,
+                });
+                let tx_room = tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF;
+                for ex in &execs {
+                    match &ex.backend {
+                        ExecBackend::Local(p) => {
+                            if !ex.backend_stdin_closed && ex.stdin_off < ex.pending_stdin.len() {
+                                if let Some(fd) = p.stdin_fd() {
+                                    pfds.push(libc::pollfd {
+                                        fd,
+                                        events: libc::POLLOUT,
+                                        revents: 0,
+                                    });
+                                }
+                            }
+                            if !ex.stdout_eof && tx_room {
+                                if let Some(fd) = p.stdout_fd() {
+                                    pfds.push(libc::pollfd {
+                                        fd,
+                                        events: libc::POLLIN,
+                                        revents: 0,
+                                    });
+                                }
+                            }
+                            if !ex.stderr_eof && tx_room {
+                                if let Some(fd) = p.stderr_fd() {
+                                    pfds.push(libc::pollfd {
+                                        fd,
+                                        events: libc::POLLIN,
+                                        revents: 0,
+                                    });
+                                }
+                            }
+                        }
+                        ExecBackend::Broker(b) => {
+                            let mut bev = 0i16;
+                            if b.wants_rx() {
+                                bev |= libc::POLLIN;
+                            }
+                            if b.has_pending_tx()
+                                || (!ex.backend_stdin_closed
+                                    && ex.stdin_off < ex.pending_stdin.len())
+                            {
+                                bev |= libc::POLLOUT;
+                            }
+                            if bev != 0 {
+                                pfds.push(libc::pollfd {
+                                    fd: b.raw_fd(),
+                                    events: bev,
+                                    revents: 0,
+                                });
+                            }
+                        }
+                    }
+                }
+                for fwd in &tcp_fwds {
+                    if let Some(ref s) = fwd.stream {
+                        let mut fev = 0i16;
+                        if !fwd.peer_eof && !fwd.aborted && tx_room {
+                            fev |= libc::POLLIN;
+                        }
+                        if fwd.tx_off < fwd.tx_buf.len() && !fwd.aborted {
+                            fev |= libc::POLLOUT;
+                        }
+                        if fev != 0 {
+                            pfds.push(libc::pollfd {
+                                fd: s.as_raw_fd(),
+                                events: fev,
+                                revents: 0,
+                            });
+                        }
+                    }
+                }
+                for ag in &agent_fwds {
+                    ag.sock.push_poll_fds(&mut pfds);
+                }
+                let timeout_ms: libc::c_int = if short_wait { 5 } else { 20 };
+                let _ = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = short_wait;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cold]

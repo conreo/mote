@@ -1390,7 +1390,21 @@ pub struct SshHostConfig {
     pub identity_file: String,
     pub identity_files: Vec<String>,
     pub proxy_jump: String,
+    pub forward_agent: Option<bool>,
+    pub control_master: Option<String>,
+    pub control_path: Option<String>,
+    pub control_persist: Option<String>,
+    pub connect_timeout: Option<u64>,
+    pub batch_mode: Option<bool>,
+    pub strict_host_key_checking: Option<String>,
+    pub local_forwards: Vec<String>,
+    pub remote_forwards: Vec<String>,
+    pub dynamic_forwards: Vec<String>,
 }
+
+const MAX_SSH_CONFIG_INCLUDE_DEPTH: usize = 8;
+const MAX_SSH_CONFIG_INCLUDE_FILES: usize = 64;
+const MAX_SSH_CONFIG_FILE_BYTES: usize = 1_048_576;
 
 fn wildcard_match_bytes(pat: &[u8], txt: &[u8], ascii_case_insensitive: bool) -> bool {
     let (mut p, mut t) = (0usize, 0usize);
@@ -1433,7 +1447,9 @@ fn match_pattern_iter<'a>(
     let tb = target.as_bytes();
     for p in patterns {
         if let Some(neg) = p.strip_prefix('!') {
-            if wildcard_match_bytes(neg.as_bytes(), tb, ascii_case_insensitive) {
+            if !neg.is_empty()
+                && wildcard_match_bytes(neg.as_bytes(), tb, ascii_case_insensitive)
+            {
                 return false;
             }
         } else if !p.is_empty() && wildcard_match_bytes(p.as_bytes(), tb, ascii_case_insensitive) {
@@ -1496,10 +1512,149 @@ fn parse_ssh_config_line(line: &str) -> Option<(String, Vec<String>)> {
     (!args.is_empty()).then_some((kw, args))
 }
 
+fn parse_ssh_yes_no(val: &str) -> Option<bool> {
+    match val.to_ascii_lowercase().as_str() {
+        "yes" | "true" => Some(true),
+        "no" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn ssh_home_dir() -> Option<String> {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+fn expand_ssh_include_tilde(pat: &str) -> String {
+    if let Some(rest) = pat.strip_prefix("~/") {
+        if let Some(mut h) = ssh_home_dir() {
+            if !h.ends_with('/') && !h.ends_with('\\') {
+                h.push('/');
+            }
+            h.push_str(rest);
+            return h;
+        }
+    }
+    pat.to_owned()
+}
+
 #[cold]
 #[inline(never)]
-pub fn resolve_ssh_config(config_text: &str, alias: &str) -> SshHostConfig {
-    let mut res = SshHostConfig {
+fn expand_include_glob(pattern: &str, base_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    use std::path::{Component, Path, PathBuf};
+
+    if pattern.is_empty() || pattern.bytes().any(|b| b == 0) {
+        return Vec::new();
+    }
+    let expanded = expand_ssh_include_tilde(pattern);
+    let pat_path = Path::new(&expanded);
+    let full_pat: PathBuf = if pat_path.is_absolute() {
+        pat_path.to_path_buf()
+    } else {
+        base_dir.join(pat_path)
+    };
+
+    let mut frontier: Vec<PathBuf> = vec![PathBuf::new()];
+    for comp in full_pat.components() {
+        let mut next: Vec<PathBuf> = Vec::new();
+        match comp {
+            Component::Prefix(p) => {
+                for cur in frontier {
+                    let mut pb = cur;
+                    pb.push(p.as_os_str());
+                    next.push(pb);
+                }
+            }
+            Component::RootDir => {
+                for cur in frontier {
+                    let mut pb = cur;
+                    pb.push(Component::RootDir.as_os_str());
+                    next.push(pb);
+                }
+            }
+            Component::CurDir => {
+                next = frontier;
+            }
+            Component::ParentDir => {
+                for mut cur in frontier {
+                    cur.push("..");
+                    next.push(cur);
+                }
+            }
+            Component::Normal(seg) => {
+                let seg_str = seg.to_string_lossy();
+                let has_wild = seg_str.contains('*') || seg_str.contains('?');
+                if !has_wild {
+                    for mut cur in frontier {
+                        cur.push(seg);
+                        next.push(cur);
+                    }
+                } else {
+                    let allow_dot = seg_str.starts_with('.');
+                    for dir in frontier {
+                        let search_dir = if dir.as_os_str().is_empty() {
+                            Path::new(".")
+                        } else {
+                            dir.as_path()
+                        };
+                        let Ok(rd) = std::fs::read_dir(search_dir) else {
+                            continue;
+                        };
+                        let mut matched_names: Vec<String> = Vec::new();
+                        for ent in rd.flatten() {
+                            let Ok(name) = ent.file_name().into_string() else {
+                                continue;
+                            };
+                            if name.starts_with('.') && !allow_dot {
+                                continue;
+                            }
+                            if wildcard_match_bytes(seg_str.as_bytes(), name.as_bytes(), false) {
+                                matched_names.push(name);
+                            }
+                        }
+                        matched_names.sort();
+                        for name in matched_names {
+                            if next.len() >= MAX_SSH_CONFIG_INCLUDE_FILES {
+                                break;
+                            }
+                            next.push(dir.join(name));
+                        }
+                    }
+                }
+            }
+        }
+        frontier = next;
+        if frontier.is_empty() {
+            break;
+        }
+    }
+
+    frontier
+        .into_iter()
+        .filter(|p| std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false))
+        .collect()
+}
+
+fn read_ssh_config_bounded(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.take((MAX_SSH_CONFIG_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_SSH_CONFIG_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn empty_ssh_host_config(alias: &str) -> SshHostConfig {
+    SshHostConfig {
         host_alias: alias.to_owned(),
         hostname: String::new(),
         user: String::new(),
@@ -1507,14 +1662,54 @@ pub fn resolve_ssh_config(config_text: &str, alias: &str) -> SshHostConfig {
         identity_file: String::new(),
         identity_files: Vec::new(),
         proxy_jump: String::new(),
-    };
+        forward_agent: None,
+        control_master: None,
+        control_path: None,
+        control_persist: None,
+        connect_timeout: None,
+        batch_mode: None,
+        strict_host_key_checking: None,
+        local_forwards: Vec::new(),
+        remote_forwards: Vec::new(),
+        dynamic_forwards: Vec::new(),
+    }
+}
+
+fn finalize_ssh_host_config(res: &mut SshHostConfig, alias: &str) {
+    if res.hostname.is_empty() {
+        res.hostname = alias.to_owned();
+    }
+    if res.port == 0 {
+        res.port = 4242;
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn apply_ssh_config_text(
+    config_text: &str,
+    alias: &str,
+    res: &mut SshHostConfig,
+    root_base_dir: Option<&std::path::Path>,
+    current_dir: Option<&std::path::Path>,
+    depth: usize,
+    active_stack: &mut Vec<std::path::PathBuf>,
+    files_read: &mut usize,
+) {
     let mut active = true;
     for line in config_text.lines() {
         let Some((key, args)) = parse_ssh_config_line(line) else {
             continue;
         };
         if key == "host" {
-            active = match_pattern_iter(args.iter().map(String::as_str), alias, false);
+            active = match_pattern_iter(
+                args.iter()
+                    .flat_map(|a| a.split(','))
+                    .filter(|s| !s.is_empty()),
+                alias,
+                false,
+            );
             continue;
         }
         if key == "match" {
@@ -1524,6 +1719,53 @@ pub fn resolve_ssh_config(config_text: &str, alias: &str) -> SshHostConfig {
         if !active {
             continue;
         }
+        if key == "include" {
+            if depth >= MAX_SSH_CONFIG_INCLUDE_DEPTH {
+                continue;
+            }
+            let Some(root_dir) = root_base_dir else {
+                continue;
+            };
+            for pat in &args {
+                let mut matched = expand_include_glob(pat, root_dir);
+                if matched.is_empty() {
+                    if let Some(cur_dir) = current_dir {
+                        if cur_dir != root_dir {
+                            matched = expand_include_glob(pat, cur_dir);
+                        }
+                    }
+                }
+                for inc_path in matched {
+                    if *files_read >= MAX_SSH_CONFIG_INCLUDE_FILES {
+                        break;
+                    }
+                    let Ok(canon) = std::fs::canonicalize(&inc_path) else {
+                        continue;
+                    };
+                    if active_stack.contains(&canon) {
+                        continue;
+                    }
+                    let Some(inc_text) = read_ssh_config_bounded(&canon) else {
+                        continue;
+                    };
+                    *files_read += 1;
+                    active_stack.push(canon.clone());
+                    apply_ssh_config_text(
+                        &inc_text,
+                        alias,
+                        res,
+                        Some(root_dir),
+                        canon.parent(),
+                        depth + 1,
+                        active_stack,
+                        files_read,
+                    );
+                    active_stack.pop();
+                }
+            }
+            continue;
+        }
+
         let val = &args[0];
         match key.as_str() {
             "hostname" if res.hostname.is_empty() => res.hostname = val.clone(),
@@ -1542,15 +1784,124 @@ pub fn resolve_ssh_config(config_text: &str, alias: &str) -> SshHostConfig {
                 res.identity_files.push(val.clone());
             }
             "proxyjump" if res.proxy_jump.is_empty() => res.proxy_jump = val.clone(),
+            "forwardagent" if res.forward_agent.is_none() => {
+                res.forward_agent = parse_ssh_yes_no(val);
+            }
+            "controlmaster" if res.control_master.is_none() => {
+                let lc = val.to_ascii_lowercase();
+                if matches!(lc.as_str(), "yes" | "no" | "auto" | "autoask" | "ask") {
+                    res.control_master = Some(lc);
+                }
+            }
+            "controlpath" if res.control_path.is_none() => {
+                res.control_path = Some(val.clone());
+            }
+            "controlpersist" if res.control_persist.is_none() => {
+                res.control_persist = Some(val.clone());
+            }
+            "connecttimeout" if res.connect_timeout.is_none() => {
+                if let Ok(secs) = val.parse::<u64>() {
+                    if secs > 0 {
+                        res.connect_timeout = Some(secs);
+                    }
+                }
+            }
+            "batchmode" if res.batch_mode.is_none() => {
+                res.batch_mode = parse_ssh_yes_no(val);
+            }
+            "stricthostkeychecking" if res.strict_host_key_checking.is_none() => {
+                res.strict_host_key_checking = Some(val.to_ascii_lowercase());
+            }
+            "localforward" => {
+                let spec = if args.len() >= 2 {
+                    format!("{}:{}", args[0], args[1])
+                } else {
+                    val.clone()
+                };
+                res.local_forwards.push(spec);
+            }
+            "remoteforward" => {
+                let spec = if args.len() >= 2 {
+                    format!("{}:{}", args[0], args[1])
+                } else {
+                    val.clone()
+                };
+                res.remote_forwards.push(spec);
+            }
+            "dynamicforward" => {
+                res.dynamic_forwards.push(val.clone());
+            }
             _ => {}
         }
     }
-    if res.hostname.is_empty() {
-        res.hostname = alias.to_owned();
+}
+
+#[cold]
+#[inline(never)]
+pub fn resolve_ssh_config(config_text: &str, alias: &str) -> SshHostConfig {
+    let mut res = empty_ssh_host_config(alias);
+    let mut stack = Vec::new();
+    let mut files_read = 0usize;
+    apply_ssh_config_text(config_text, alias, &mut res, None, None, 0, &mut stack, &mut files_read);
+    finalize_ssh_host_config(&mut res, alias);
+    res
+}
+
+/// Resolve an `ssh_config(5)` text with `Include` patterns expanded relative to `base_dir`
+/// (supporting `~/`, `*`/`?` globbing, depth <= 8, and canonical-path cycle detection).
+#[cold]
+#[inline(never)]
+pub fn resolve_ssh_config_in_dir(
+    config_text: &str,
+    base_dir: &std::path::Path,
+    alias: &str,
+) -> SshHostConfig {
+    let mut res = empty_ssh_host_config(alias);
+    let mut stack = Vec::new();
+    let mut files_read = 0usize;
+    apply_ssh_config_text(
+        config_text,
+        alias,
+        &mut res,
+        Some(base_dir),
+        Some(base_dir),
+        0,
+        &mut stack,
+        &mut files_read,
+    );
+    finalize_ssh_host_config(&mut res, alias);
+    res
+}
+
+/// Read an OpenSSH config file (e.g. `~/.ssh/config`) and resolve `alias` with full `Include`
+/// globbing, bounded recursion depth (`<= 8`), canonical-path cycle protection, negated `Host`
+/// patterns, and first-match-wins scalar precedence.
+#[cold]
+#[inline(never)]
+pub fn lookup_ssh_config(config_path: &std::path::Path, alias: &str) -> SshHostConfig {
+    let mut res = empty_ssh_host_config(alias);
+    if let Some(txt) = read_ssh_config_bounded(config_path) {
+        let mut stack = Vec::new();
+        if let Ok(canon) = std::fs::canonicalize(config_path) {
+            stack.push(canon);
+        }
+        let base_dir = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut files_read = 1usize;
+        apply_ssh_config_text(
+            &txt,
+            alias,
+            &mut res,
+            Some(base_dir),
+            Some(base_dir),
+            0,
+            &mut stack,
+            &mut files_read,
+        );
     }
-    if res.port == 0 {
-        res.port = 4242;
-    }
+    finalize_ssh_host_config(&mut res, alias);
     res
 }
 

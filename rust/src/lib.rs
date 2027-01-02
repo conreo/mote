@@ -1,3 +1,4 @@
+pub mod agent_fwd;
 pub mod cli_ui;
 pub mod collab;
 pub mod crypto;
@@ -7,6 +8,7 @@ pub mod frame;
 pub mod mote2_crypto;
 pub mod mote2_features;
 pub mod mote2_runtime;
+pub mod mux;
 pub mod openssh_compat;
 pub mod pairing;
 pub mod privsep;

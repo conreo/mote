@@ -1896,6 +1896,18 @@ impl ExecBrokerClient {
         restricted: bool,
         target_user: Option<&str>,
     ) -> Result<BrokerExecStream, RtErr> {
+        self.spawn_exec_stream_with_env_inner(command, restricted, target_user, None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn spawn_exec_stream_with_env_inner(
+        &self,
+        command: &str,
+        restricted: bool,
+        target_user: Option<&str>,
+        agent_sock: Option<&str>,
+    ) -> Result<BrokerExecStream, RtErr> {
         if !self.addr.ip().is_loopback() || self.addr.port() == 0 {
             return Err(RtErr::Msg("privsep broker must be loopback"));
         }
@@ -1905,6 +1917,15 @@ impl ExecBrokerClient {
                     return Err(RtErr::Owned(format!("invalid target user '{u}'")));
                 }
                 u.as_bytes()
+            }
+            None => &[],
+        };
+        let agent_b: &[u8] = match agent_sock {
+            Some(s) => {
+                if s.is_empty() || s.len() > 104 || s.bytes().any(|b| b == 0) {
+                    return Err(RtErr::Msg("invalid agent socket path for privsep broker"));
+                }
+                s.as_bytes()
             }
             None => &[],
         };
@@ -1918,13 +1939,22 @@ impl ExecBrokerClient {
         let _ = conn.set_read_timeout(Some(Duration::from_secs(15)));
         let _ = conn.set_write_timeout(Some(Duration::from_secs(15)));
 
+        let flags = u8::from(restricted) | if agent_sock.is_some() { 0x02 } else { 0x00 };
         conn.write_all(IPC_EXEC_STREAM_MAGIC)
             .and_then(|_| conn.write_all(&*self.token))
-            .and_then(|_| conn.write_all(&[u8::from(restricted)]))
+            .and_then(|_| conn.write_all(&[flags]))
             .and_then(|_| conn.write_all(&(cmd_b.len() as u32).to_le_bytes()))
             .and_then(|_| conn.write_all(cmd_b))
             .and_then(|_| conn.write_all(&[user_b.len() as u8]))
             .and_then(|_| conn.write_all(user_b))
+            .and_then(|_| {
+                if agent_sock.is_some() {
+                    conn.write_all(&(agent_b.len() as u16).to_le_bytes())
+                        .and_then(|_| conn.write_all(agent_b))
+                } else {
+                    Ok(())
+                }
+            })
             .and_then(|_| conn.flush())
             .map_err(|e| RtErr::Io("privsep broker", e))?;
 
@@ -2433,7 +2463,9 @@ fn handle_exec_stream_broker_req(
     if !ct_eq_32(&tok, expected_token) {
         return;
     }
-    let restricted = hdr[32] != 0;
+    let flags = hdr[32];
+    let restricted = (flags & 0x01) != 0;
+    let has_agent_sock = (flags & 0x02) != 0;
     let cmd_len = u32::from_le_bytes([hdr[33], hdr[34], hdr[35], hdr[36]]) as usize;
     if cmd_len == 0 || cmd_len > MAX_IPC_CMD_LEN {
         return;
@@ -2479,9 +2511,40 @@ fn handle_exec_stream_broker_req(
         None
     };
 
-    let mut proc =
-        match StreamingExecProcess::spawn(&cmd, restricted, target_user.as_deref(), allow_root_users)
-        {
+    let agent_sock = if has_agent_sock {
+        let mut alen_b = [0u8; 2];
+        if !read_exact_deadline(&mut conn, &mut alen_b, deadline) {
+            return;
+        }
+        let alen = u16::from_le_bytes(alen_b) as usize;
+        if alen == 0 || alen > 104 {
+            write_broker_err(&mut conn, "invalid agent socket path length");
+            return;
+        }
+        let mut ab = vec![0u8; alen];
+        if !read_exact_deadline(&mut conn, &mut ab, deadline) {
+            return;
+        }
+        let Ok(s) = String::from_utf8(ab) else {
+            write_broker_err(&mut conn, "invalid agent socket path utf8");
+            return;
+        };
+        if s.bytes().any(|b| b == 0) {
+            write_broker_err(&mut conn, "invalid agent socket path");
+            return;
+        }
+        Some(s)
+    } else {
+        None
+    };
+
+    let mut proc = match StreamingExecProcess::spawn_with_env(
+        &cmd,
+        restricted,
+        target_user.as_deref(),
+        allow_root_users,
+        agent_sock.as_deref(),
+    ) {
             Ok(p) => p,
             Err(e) => {
                 write_broker_err(&mut conn, &fmt_rt_err(e));

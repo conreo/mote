@@ -55,6 +55,8 @@ pub const CHAN_KIND_REV_FWD: u8 = 3;
 pub const CHAN_KIND_UNIX_FWD: u8 = 4;
 pub const CHAN_KIND_RAW_PTY: u8 = 5;
 pub const CHAN_KIND_COLLAB_ATTACH: u8 = 6;
+pub const CHAN_KIND_AGENT_FWD: u8 = 7;
+pub const CHAN_KIND_MUX_PING: u8 = 8;
 
 pub const OWNER_HUMAN: u8 = 0;
 pub const OWNER_AGENT: u8 = 1;
@@ -357,6 +359,8 @@ pub fn decode_mote2_frame(buf: &[u8]) -> Result<Mote2Frame, CodecError> {
                 && kind != CHAN_KIND_UNIX_FWD
                 && kind != CHAN_KIND_RAW_PTY
                 && kind != CHAN_KIND_COLLAB_ATTACH
+                && kind != CHAN_KIND_AGENT_FWD
+                && kind != CHAN_KIND_MUX_PING
             {
                 return Err(CodecError::InvalidTag(kind));
             }
@@ -1433,6 +1437,10 @@ impl Mote2DaemonHub {
                     CAP_PTY
                 } else if *kind == CHAN_KIND_COLLAB_ATTACH {
                     CAP_READ_ONLY | CAP_AGENT_STREAM | CAP_COLLAB_WRITE | CAP_PTY
+                } else if *kind == CHAN_KIND_AGENT_FWD {
+                    CAP_PTY | CAP_EXEC
+                } else if *kind == CHAN_KIND_MUX_PING {
+                    CAP_ALL_INTERACTIVE | CAP_READ_ONLY
                 } else {
                     return Err(Mote2CryptoError::BadPacket);
                 };
@@ -1496,6 +1504,10 @@ impl Mote2DaemonHub {
                     CAP_PTY
                 } else if rec.kind == CHAN_KIND_COLLAB_ATTACH {
                     CAP_READ_ONLY | CAP_AGENT_STREAM | CAP_COLLAB_WRITE | CAP_PTY
+                } else if rec.kind == CHAN_KIND_AGENT_FWD {
+                    CAP_PTY | CAP_EXEC
+                } else if rec.kind == CHAN_KIND_MUX_PING {
+                    CAP_ALL_INTERACTIVE | CAP_READ_ONLY
                 } else {
                     CAP_BULK_CP
                 };
