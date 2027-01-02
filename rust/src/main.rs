@@ -53,7 +53,7 @@ use mote::openssh_compat::{
 };
 use mote::privsep::{
     mark_mote_cli_binary, read_privsep_bootstrap_from_stdin, run_privsep_cp_helper,
-    spawn_privsep_broker_all, spawn_privsep_worker_as_user, validate_worker_user,
+    spawn_privsep_broker_with_audit, spawn_privsep_worker_as_user, validate_worker_user,
 };
 use mote::pty_sys::resolve_default_shell;
 use mote::runtime::{
@@ -64,7 +64,7 @@ use mote::v03_ops::{
     apply_process_hardening, fmt_sock_addr, format_caps_mask, issue_cert_to_file, load_cert_file,
     load_subject_pubkey, open_proxy_jump_tunnel, parse_caps_csv, probe_server_pub_tcp,
     push_u64_str, run_raw_pty_client, run_socks5_proxy, run_unix_socket_forward,
-    tofu_confirm_and_save, verify_audit_jsonl, AuthCmdConfig,
+    tofu_confirm_and_save, verify_audit_jsonl, AuthCmdConfig, PersistentAuditLog,
 };
 use mote::varint::{hex_encode, CodecError};
 use mote::vt::VirtualTerminal;
@@ -1605,15 +1605,24 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
     if privsep && !is_privsep_worker {
         let kp = key_path.ok_or(usage)?;
         let srv_id = load_identity_any(kp)?;
+        let monitor_audit_log = match audit_log_path {
+            Some(ref p) => Some(Arc::new(PersistentAuditLog::open_verified(
+                p,
+                &srv_id.public,
+            )?)),
+            None => None,
+        };
         apply_process_hardening(false)?;
         let stop = Arc::new(AtomicBool::new(false));
-        let (broker_client, broker_h) = spawn_privsep_broker_all(
+        let (broker_client, broker_h) = spawn_privsep_broker_with_audit(
             stop.clone(),
             shell.clone(),
             allow_root_users,
             Some(srv_id),
             max_cp_bytes,
             auth_cmd,
+            monitor_audit_log,
+            worker_user.as_deref(),
         )?;
         let code = spawn_privsep_worker_as_user(args, &broker_client, worker_user.as_deref())?;
         stop.store(true, std::sync::atomic::Ordering::Relaxed);

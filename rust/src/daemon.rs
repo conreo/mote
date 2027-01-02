@@ -703,6 +703,24 @@ pub(crate) fn open_or_create_part_file_0600(part_path: &Path) -> Result<File, Rt
     if !meta.is_file() {
         return Err(RtErr::Msg("cp partial path is not a regular file"));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(RtErr::Msg("cp partial file must be owned by current user"));
+        }
+        if meta.nlink() != 1 {
+            return Err(RtErr::Msg(
+                "cp partial file must not be hardlinked (nlink != 1)",
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            return Err(RtErr::Msg(
+                "cp partial file has overly permissive permissions (must be 0600)",
+            ));
+        }
+    }
     Ok(file)
 }
 
@@ -6008,11 +6026,19 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
         None
     };
 
-    let audit_log = match opts.audit_log_path {
-        Some(ref p) => Some(Arc::new(
-            PersistentAuditLog::open_verified(p, &server_pub).map_err(RtErr::Owned)?,
-        )),
-        None => None,
+    let audit_log = if opts.strict_worker_sandbox {
+        // Under --privsep, the Monitor owns `audit.jsonl` and its `(seq, prev_hash)` chain;
+        // the worker never opens `--audit-log` and routes structured audit events over `MAU1`.
+        opts.exec_broker
+            .as_ref()
+            .map(|brk| Arc::new(PersistentAuditLog::from_broker(brk.clone())))
+    } else {
+        match opts.audit_log_path {
+            Some(ref p) => Some(Arc::new(
+                PersistentAuditLog::open_verified(p, &server_pub).map_err(RtErr::Owned)?,
+            )),
+            None => None,
+        }
     };
 
     if let Some(ref user) = opts.run_as_user {

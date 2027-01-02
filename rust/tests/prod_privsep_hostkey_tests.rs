@@ -15,6 +15,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 #[cfg(unix)]
 use std::net::{SocketAddr, TcpListener, UdpSocket};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::{Command, Stdio};
@@ -46,7 +48,8 @@ use mote::openssh_compat::{
 };
 use mote::privsep::{
     decode_privsep_bootstrap, encode_privsep_bootstrap, spawn_exec_broker,
-    spawn_privsep_broker_with_host_key, HostSigner, DOMAIN_AUDIT_ENTRY, DOMAIN_SERVER_HELLO2,
+    spawn_privsep_broker_with_audit, spawn_privsep_broker_with_host_key, HostSigner,
+    DOMAIN_AUDIT_ENTRY, DOMAIN_SERVER_HELLO2,
 };
 use mote::pty_sys::resolve_default_shell;
 use mote::v03_ops::{verify_audit_jsonl, PersistentAuditLog};
@@ -145,19 +148,36 @@ fn mhs1_protocol_security_bounds_domain_and_wire_parity() {
     )
     .expect("spawn Monitor broker with host key");
 
-    // 1a. Bootstrap pipe (`MPB2`) carries ONLY the 32-byte host public key, NEVER the private seed
+    // 1a. Bootstrap pipe (`MPB3` on Unix / `MPB2` on non-Unix) carries ONLY the 32-byte host
+    //     public key, NEVER the private seed!
     assert_eq!(broker.host_public_key(), Some(srv_pub));
-    let mpb2 = encode_privsep_bootstrap(&broker).expect("encode MPB2");
-    assert_eq!(&mpb2[..4], b"MPB2");
-    assert_eq!(mpb2.len(), 75, "IPv4 MPB2 frame must be 75 bytes");
+    let mpb = encode_privsep_bootstrap(&broker).expect("encode bootstrap");
+    #[cfg(unix)]
+    {
+        assert_eq!(&mpb[..4], b"MPB3");
+        assert!(broker.unix_socket_path().is_some());
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(&mpb[..4], b"MPB2");
+        assert_eq!(mpb.len(), 75, "IPv4 MPB2 frame must be 75 bytes");
+    }
     assert!(
-        !mpb2.windows(32).any(|w| w == srv_seed),
-        "MPB2 bootstrap pipe must NEVER contain the host private seed!"
+        !mpb.windows(32).any(|w| w == srv_seed),
+        "bootstrap pipe must NEVER contain the host private seed!"
     );
-    let dec = decode_privsep_bootstrap(&mpb2).expect("decode MPB2");
+    let dec = decode_privsep_bootstrap(&mpb).expect("decode bootstrap");
     assert_eq!(dec.addr, broker.addr);
     assert_eq!(*dec.token, *broker.token);
     assert_eq!(dec.host_public_key(), Some(srv_pub));
+    assert_eq!(dec.unix_socket_path(), broker.unix_socket_path());
+
+    // Helper valid SH2 payload for negative auth/bounds checks
+    let mut sample_sh2 = vec![0u8; SH2_SIGN_IN_LEN];
+    sample_sh2[..8].copy_from_slice(b"MOTE2-SH");
+    sample_sh2[40] = PROTO_V2;
+    sample_sh2[41] = CIPHER_SUITE_MLKEM768_X25519_ED25519;
+    sample_sh2[50..82].copy_from_slice(&srv_pub);
 
     // 1b. Bad bearer token rejected fail-closed (no signature returned)
     let mut bad_tok = broker.clone();
@@ -165,24 +185,28 @@ fn mhs1_protocol_security_bounds_domain_and_wire_parity() {
     assert_eq!(bad_tok.host_public_key(), None);
     assert!(
         bad_tok
-            .sign_host_message(DOMAIN_AUDIT_ENTRY, &[0x11; 32])
+            .sign_host_message(DOMAIN_SERVER_HELLO2, &sample_sh2)
             .is_err(),
         "MHS1 must reject wrong bearer token"
     );
 
-    // 1c. Oversized message rejected both client-side AND server-side (raw TCP bypass check)
+    // 1c. Oversized message rejected both client-side AND server-side (raw socket bypass check)
     assert!(
         broker
-            .sign_host_message(DOMAIN_AUDIT_ENTRY, &[0xAB; 2049])
+            .sign_host_message(DOMAIN_SERVER_HELLO2, &[0xAB; 2049])
             .is_err(),
         "client must reject >2048-byte MHS1 payload"
     );
     {
-        let mut raw = TcpStream::connect(broker.addr).expect("connect broker");
+        #[cfg(unix)]
+        let mut raw = UnixStream::connect(broker.unix_socket_path().expect("unix sock path"))
+            .expect("connect unix broker");
+        #[cfg(not(unix))]
+        let mut raw = TcpStream::connect(broker.addr).expect("connect tcp broker");
         raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         raw.write_all(b"MHS1").unwrap();
         raw.write_all(&*broker.token).unwrap();
-        raw.write_all(&[DOMAIN_AUDIT_ENTRY]).unwrap();
+        raw.write_all(&[DOMAIN_SERVER_HELLO2]).unwrap();
         raw.write_all(&(2049u32).to_le_bytes()).unwrap();
         let _ = raw.write_all(&[0xAB; 2049]);
         let _ = raw.flush();
@@ -202,15 +226,18 @@ fn mhs1_protocol_security_bounds_domain_and_wire_parity() {
         );
     }
 
-    // 1e. DOMAIN_AUDIT_ENTRY enforces exact 32-byte SHA-256 hash length
+    // 1e. SEC-10: Raw DOMAIN_AUDIT_ENTRY digest signing is disabled on MHS1 (must use MAU1)
     assert!(broker.sign_host_message(DOMAIN_AUDIT_ENTRY, &[0u8; 31]).is_err());
     assert!(broker.sign_host_message(DOMAIN_AUDIT_ENTRY, &[0u8; 33]).is_err());
     assert!(broker.sign_host_message(DOMAIN_AUDIT_ENTRY, &[]).is_err());
     let audit_hash = [0x5Au8; 32];
-    let audit_sig = broker
+    let audit_err = broker
         .sign_host_message(DOMAIN_AUDIT_ENTRY, &audit_hash)
-        .expect("valid 32-byte audit entry hash must sign");
-    assert_eq!(audit_sig, srv_id_local.sign(&audit_hash));
+        .expect_err("raw DOMAIN_AUDIT_ENTRY must be disabled on MHS1");
+    assert!(
+        audit_err.contains("raw audit digest signing disabled; use MAU1 structured audit append"),
+        "unexpected DOMAIN_AUDIT_ENTRY error: {audit_err}"
+    );
 
     // 1f. DOMAIN_SERVER_HELLO2 enforces exact prefix (`MOTE2-SH`), exact length (`SH2_SIGN_IN_LEN`),
     //     protocol/suite bytes, AND embedded host pubkey match!
@@ -274,16 +301,38 @@ fn mhs1_protocol_security_bounds_domain_and_wire_parity() {
         "MHS1 ServerHello2 wire encoding must be 100% byte-identical to local signing"
     );
 
-    // 1h. PersistentAuditLog signed via HostSigner::Broker passes verify_audit_jsonl
+    // 1h. Monitor-owned PersistentAuditLog via MAU1 passes verify_audit_jsonl
     let dir = unique_tmp_dir("mhs1_audit");
     let audit_path = dir.join("audit.jsonl");
-    let alog = PersistentAuditLog::open_verified(&audit_path, &srv_pub).expect("open audit");
-    alog.record_with_signer(&broker_signer, 1_700_000_001, 10, "tester", "exec", "uname -a");
-    alog.record_with_signer(&broker_signer, 1_700_000_002, 11, "tester", "bulk_cp", "mode=1:/tmp/a");
-    drop(alog);
+    let stop_aud = Arc::new(AtomicBool::new(false));
+    let mon_alog = Arc::new(PersistentAuditLog::open_verified(&audit_path, &srv_pub).expect("open audit"));
+    let (aud_broker, aud_bh) = spawn_privsep_broker_with_audit(
+        stop_aud.clone(),
+        resolve_default_shell(),
+        false,
+        Some(IdentityKey::from_seed(srv_seed)),
+        None,
+        None,
+        Some(mon_alog),
+        None,
+    )
+    .expect("spawn Monitor broker with audit log");
+    let worker_alog = PersistentAuditLog::from_broker(aud_broker);
+    worker_alog.record_with_signer(&broker_signer, 1_700_000_001, 10, "tester", "exec", "uname -a");
+    worker_alog.record_with_signer(
+        &broker_signer,
+        1_700_000_002,
+        11,
+        "tester",
+        "bulk_cp",
+        "mode=1:/tmp/a",
+    );
+    drop(worker_alog);
+    stop_aud.store(true, Ordering::Relaxed);
+    let _ = aud_bh.join();
     let txt = fs::read_to_string(&audit_path).expect("read audit");
     assert_eq!(
-        verify_audit_jsonl(&txt, &srv_pub).expect("verify broker-signed audit log"),
+        verify_audit_jsonl(&txt, &srv_pub).expect("verify MAU1 Monitor-signed audit log"),
         2
     );
 
@@ -293,7 +342,7 @@ fn mhs1_protocol_security_bounds_domain_and_wire_parity() {
     assert_eq!(legacy_brk.host_public_key(), None);
     assert!(
         legacy_brk
-            .sign_host_message(DOMAIN_AUDIT_ENTRY, &[0x11; 32])
+            .sign_host_message(DOMAIN_SERVER_HELLO2, &sample_sh2)
             .is_err(),
         "broker without host key must reject MHS1 fail-closed"
     );
@@ -344,18 +393,24 @@ fn privsep_worker_never_opens_host_key_and_signs_udp_tcp_audit_via_mhs1() {
 
     let bin = env!("CARGO_BIN_EXE_mote");
 
-    // Part A: Launch `_privsep-worker` directly with ONLY `MPB2` (host pubkey + token) on stdin
-    //         and pass the chmod-0000 garbage `--host-key` file!
+    // Part A: Launch `_privsep-worker` directly with ONLY `MPB3` (host pubkey + token + unix sock)
+    //         on stdin and pass the chmod-0000 garbage `--host-key` file! Monitor owns `audit_direct`.
     let stop = Arc::new(AtomicBool::new(false));
-    let (broker, bh) = spawn_privsep_broker_with_host_key(
+    let direct_alog = Arc::new(
+        PersistentAuditLog::open_verified(&audit_direct, &srv_pub).expect("open monitor audit"),
+    );
+    let (broker, bh) = spawn_privsep_broker_with_audit(
         stop.clone(),
         "/bin/sh".to_owned(),
         false,
         Some(IdentityKey::from_seed(srv_seed)),
         None,
+        None,
+        Some(direct_alog),
+        None,
     )
     .expect("spawn Monitor broker");
-    let mpb2 = encode_privsep_bootstrap(&broker).expect("encode MPB2");
+    let mpb3 = encode_privsep_bootstrap(&broker).expect("encode MPB3");
 
     let udp_addr = free_udp_addr();
     let tcp_addr = free_tcp_addr();
@@ -371,8 +426,6 @@ fn privsep_worker_never_opens_host_key_and_signs_udp_tcp_audit_via_mhs1() {
             &udp_addr.to_string(),
             "--listen-tcp",
             &tcp_addr.to_string(),
-            "--audit-log",
-            audit_direct.to_str().unwrap(),
             "--shell",
             "/bin/sh",
         ])
@@ -384,7 +437,7 @@ fn privsep_worker_never_opens_host_key_and_signs_udp_tcp_audit_via_mhs1() {
 
     {
         let mut sin = worker.stdin.take().unwrap();
-        sin.write_all(&mpb2).expect("write MPB2 to worker stdin");
+        sin.write_all(&mpb3).expect("write MPB3 to worker stdin");
         sin.flush().unwrap();
     }
     wait_tcp_ready(tcp_addr);
@@ -904,9 +957,14 @@ fn privsep_mpc1_per_user_cp_all_modes_denial_and_quota_e2e() {
     assert_eq!(fs::read(&local_dn).unwrap(), payload);
 
     // 4c. Resumable upload via MPC1 (`--resume`) + fail-closed prefix mismatch
+    let write_part_0600 = |p: &std::path::Path, data: &[u8]| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(p, data).unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
+    };
     let remote_res_up = dir.join("remote_resume_up.bin");
     let remote_part = cp_part_path(&remote_res_up);
-    fs::write(&remote_part, &payload[..65_536]).unwrap();
+    write_part_0600(&remote_part, &payload[..65_536]);
     let (res_off, res_total, res_sha) = run_cp_upload_resume(
         local_src.to_str().unwrap(),
         &target,
@@ -925,7 +983,7 @@ fn privsep_mpc1_per_user_cp_all_modes_denial_and_quota_e2e() {
     let remote_bad_up = dir.join("remote_bad_up.bin");
     let mut bad_prefix = payload[..32_768].to_vec();
     bad_prefix[100] ^= 0xFF;
-    fs::write(cp_part_path(&remote_bad_up), &bad_prefix).unwrap();
+    write_part_0600(&cp_part_path(&remote_bad_up), &bad_prefix);
     assert!(
         run_cp_upload_resume(
             local_src.to_str().unwrap(),
@@ -942,7 +1000,7 @@ fn privsep_mpc1_per_user_cp_all_modes_denial_and_quota_e2e() {
     // 4d. Resumable download via MPC1 (`--resume`) + fail-closed prefix mismatch
     let local_res_dn = dir.join("local_resume_dn.bin");
     let local_part = cp_part_path(&local_res_dn);
-    fs::write(&local_part, &payload[..65_536]).unwrap();
+    write_part_0600(&local_part, &payload[..65_536]);
     let (dn_off, dn_tot, dn_rsha) = run_cp_download_resume(
         &target,
         remote_up.to_str().unwrap(),
@@ -959,7 +1017,7 @@ fn privsep_mpc1_per_user_cp_all_modes_denial_and_quota_e2e() {
 
     // Corrupted local .mote-part prefix must fail closed on download --resume!
     let local_bad_dn = dir.join("local_bad_dn.bin");
-    fs::write(cp_part_path(&local_bad_dn), &bad_prefix).unwrap();
+    write_part_0600(&cp_part_path(&local_bad_dn), &bad_prefix);
     assert!(
         run_cp_download_resume(
             &target,
@@ -1175,10 +1233,11 @@ fn privsep_mpc1_per_user_cp_all_modes_denial_and_quota_e2e() {
     .expect("spawn quota broker");
 
     // Raw MPC1 with `target_user = "root"` when Monitor has `allow_root_users = false` MUST fail closed!
+    let brk_sock = brk.unix_socket_path().expect("unix broker sock path");
     {
         let root_dst = dir.join("must_not_create_root_mpc1.bin");
         let path_s = root_dst.to_str().unwrap();
-        let mut raw = TcpStream::connect(brk.addr).unwrap();
+        let mut raw = UnixStream::connect(&brk_sock).unwrap();
         raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         raw.write_all(b"MPC1").unwrap();
         raw.write_all(&*brk.token).unwrap();
@@ -1207,7 +1266,7 @@ fn privsep_mpc1_per_user_cp_all_modes_denial_and_quota_e2e() {
 
     // Bad token on raw MPC1 silently drops / fails
     {
-        let mut raw = TcpStream::connect(brk.addr).unwrap();
+        let mut raw = UnixStream::connect(&brk_sock).unwrap();
         raw.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         raw.write_all(b"MPC1").unwrap();
         raw.write_all(&[0xFA; 32]).unwrap();
@@ -1221,7 +1280,7 @@ fn privsep_mpc1_per_user_cp_all_modes_denial_and_quota_e2e() {
     {
         let monitor_dst = dir.join("monitor_capped.bin");
         let path_s = monitor_dst.to_str().unwrap();
-        let mut raw = TcpStream::connect(brk.addr).unwrap();
+        let mut raw = UnixStream::connect(&brk_sock).unwrap();
         raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         raw.write_all(b"MPC1").unwrap();
         raw.write_all(&*brk.token).unwrap();

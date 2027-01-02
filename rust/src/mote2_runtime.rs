@@ -328,13 +328,9 @@ mod exec_sys {
     }
 
     fn make_pipe_cloexec() -> Result<[libc::c_int; 2], RtErr> {
-        let mut fds = [-1 as libc::c_int; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(RtErr::Io("pipe exec", io::Error::last_os_error()));
-        }
-        set_cloexec(fds[0]);
-        set_cloexec(fds[1]);
-        Ok(fds)
+        let (r, w) = crate::pty_sys::make_cloexec_pipe()
+            .map_err(|e| RtErr::Io("pipe exec", e))?;
+        Ok([r, w])
     }
 
     fn reap_child(pid: libc::pid_t) -> Result<libc::c_int, RtErr> {
@@ -414,6 +410,12 @@ mod exec_sys {
         if cancel.as_deref_mut().is_some_and(|c| c()) {
             return Err(RtErr::Msg("session revoked"));
         }
+        crate::pty_sys::validate_root_exec_target(
+            unsafe { libc::geteuid() },
+            target_user,
+            allow_root,
+        )
+        .map_err(RtErr::Msg)?;
         let user_creds = match target_user {
             Some(u) => Some(
                 crate::pty_sys::resolve_target_user_creds(u, allow_root)
@@ -507,6 +509,7 @@ mod exec_sys {
                 libc::close(ow);
                 libc::close(ew);
 
+                crate::pty_sys::close_fds_except(&[xw]);
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                 if let Some(ref creds) = user_creds {
                     if let Err(errno) = crate::pty_sys::apply_target_user_in_child(creds) {
@@ -765,6 +768,12 @@ mod exec_sys {
                 ),
                 None => None,
             };
+            crate::pty_sys::validate_root_exec_target(
+                unsafe { libc::geteuid() },
+                target_user,
+                allow_root,
+            )
+            .map_err(RtErr::Msg)?;
             let user_creds = match target_user {
                 Some(u) => Some(
                     crate::pty_sys::resolve_target_user_creds(u, allow_root)
@@ -846,6 +855,7 @@ mod exec_sys {
                     libc::close(ow);
                     libc::close(ew);
 
+                    crate::pty_sys::close_fds_except(&[xw]);
                     libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                     if let Some(ref creds) = user_creds {
                         if let Err(errno) = crate::pty_sys::apply_target_user_in_child(creds) {
@@ -2953,23 +2963,16 @@ impl Drop for WakeWriteGuard {
 
 #[cfg(unix)]
 fn make_wake_pipe() -> Option<(WakeReadGuard, WakeWriteGuard)> {
-    let mut fds = [-1 as libc::c_int; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    for fd in fds {
+    let (r, w) = crate::pty_sys::make_cloexec_pipe().ok()?;
+    for fd in [r, w] {
         unsafe {
-            let fl = libc::fcntl(fd, libc::F_GETFD);
-            if fl >= 0 {
-                let _ = libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
-            }
             let fl2 = libc::fcntl(fd, libc::F_GETFL);
             if fl2 >= 0 {
                 let _ = libc::fcntl(fd, libc::F_SETFL, fl2 | libc::O_NONBLOCK);
             }
         }
     }
-    Some((WakeReadGuard(fds[0]), WakeWriteGuard(fds[1])))
+    Some((WakeReadGuard(r), WakeWriteGuard(w)))
 }
 
 enum StdinChunkMsg {

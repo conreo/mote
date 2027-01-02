@@ -690,10 +690,19 @@ fn mote_cp_resume_upload_download_and_corrupted_prefix_fail_closed() {
     let src_file = dir.join("source_512k.bin");
     fs::write(&src_file, &full_data).unwrap();
 
+    let write_part_0600 = |p: &std::path::Path, data: &[u8]| {
+        fs::write(p, data).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    };
+
     // 1. Upload `--resume` from 50% partial `.mote-part` file
     let remote_up_dst = dir.join("remote_uploaded.bin");
     let remote_up_part = cp_part_path(&remote_up_dst);
-    fs::write(&remote_up_part, &full_data[..half_len]).unwrap();
+    write_part_0600(&remote_up_part, &full_data[..half_len]);
 
     let (resumed_off, up_bytes, up_sha) = run_cp_upload_resume(
         src_file.to_str().unwrap(),
@@ -717,7 +726,7 @@ fn mote_cp_resume_upload_download_and_corrupted_prefix_fail_closed() {
     let remote_bad_part = cp_part_path(&remote_bad_dst);
     let mut bad_half = full_data[..half_len].to_vec();
     bad_half[12_345] ^= 0x01;
-    fs::write(&remote_bad_part, &bad_half).unwrap();
+    write_part_0600(&remote_bad_part, &bad_half);
 
     let up_bad_err = run_cp_upload_resume(
         src_file.to_str().unwrap(),
@@ -739,7 +748,7 @@ fn mote_cp_resume_upload_download_and_corrupted_prefix_fail_closed() {
     // 3. Download `--resume` from 50% local `.mote-part` file
     let local_dl_dst = dir.join("local_downloaded.bin");
     let local_dl_part = cp_part_path(&local_dl_dst);
-    fs::write(&local_dl_part, &full_data[..half_len]).unwrap();
+    write_part_0600(&local_dl_part, &full_data[..half_len]);
 
     let (dl_resumed_off, dl_bytes, dl_sha) = run_cp_download_resume(
         &target,
@@ -764,7 +773,7 @@ fn mote_cp_resume_upload_download_and_corrupted_prefix_fail_closed() {
     fs::write(&local_bad_dst, b"EXISTING_GOOD_SENTINEL").unwrap();
     let mut bad_dl_half = full_data[..half_len].to_vec();
     bad_dl_half[99_999] ^= 0x80;
-    fs::write(&local_bad_part, &bad_dl_half).unwrap();
+    write_part_0600(&local_bad_part, &bad_dl_half);
 
     let dl_bad_err = run_cp_download_resume(
         &target,
@@ -786,7 +795,7 @@ fn mote_cp_resume_upload_download_and_corrupted_prefix_fail_closed() {
 
     // 5. CLI `mote cp --resume` works end-to-end and rejects `-r --resume`
     let cli_dl_dst = dir.join("cli_resumed.bin");
-    fs::write(cp_part_path(&cli_dl_dst), &full_data[..half_len]).unwrap();
+    write_part_0600(&cp_part_path(&cli_dl_dst), &full_data[..half_len]);
     let bin = env!("CARGO_BIN_EXE_mote");
     let out = Command::new(bin)
         .args([
