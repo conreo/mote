@@ -29,9 +29,13 @@ use crate::crypto::random_bytes;
 use crate::daemon::ActiveSlotGuard;
 use crate::mote2_crypto::ct_eq_32;
 use crate::mote2_features::MAX_TCP_EXT_DATA;
+#[cfg(unix)]
+use crate::mote2_runtime::run_noninteractive_exec_cancellable;
+#[cfg(not(unix))]
+use crate::mote2_runtime::run_noninteractive_exec_with_stdin;
 use crate::mote2_runtime::{
-    fmt_rt_err, graceful_drain_after_exit, ignore_sigpipe, is_would_block,
-    run_noninteractive_exec_with_stdin, RtErr, StreamingExecProcess, MAX_EXEC_CAPTURE_BYTES,
+    fmt_rt_err, graceful_drain_after_exit, ignore_sigpipe, is_would_block, RtErr,
+    StreamingExecProcess, MAX_EXEC_CAPTURE_BYTES,
 };
 use crate::pty_sys::{resolve_default_shell, LineMode, PtyExit, PtyProcess};
 
@@ -1347,7 +1351,19 @@ impl ExecBrokerClient {
         restricted: bool,
         stdin_data: &[u8],
     ) -> Result<(u32, Vec<u8>, Vec<u8>), String> {
-        self.run_exec_inner(command, restricted, stdin_data)
+        self.run_exec_inner(command, restricted, stdin_data, None)
+            .map_err(fmt_rt_err)
+    }
+
+    #[inline(never)]
+    pub(crate) fn run_exec_cancellable(
+        &self,
+        command: &str,
+        restricted: bool,
+        stdin_data: &[u8],
+        cancel: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<(u32, Vec<u8>, Vec<u8>), String> {
+        self.run_exec_inner(command, restricted, stdin_data, cancel)
             .map_err(fmt_rt_err)
     }
 
@@ -1358,7 +1374,11 @@ impl ExecBrokerClient {
         command: &str,
         restricted: bool,
         stdin_data: &[u8],
+        mut cancel: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<(u32, Vec<u8>, Vec<u8>), RtErr> {
+        if cancel.as_deref_mut().is_some_and(|c| c()) {
+            return Err(RtErr::Msg("session revoked"));
+        }
         if !self.addr.ip().is_loopback() || self.addr.port() == 0 {
             return Err(RtErr::Msg("privsep broker must be loopback"));
         }
@@ -1386,8 +1406,36 @@ impl ExecBrokerClient {
             .map_err(|e| RtErr::Io("privsep broker", e))?;
 
         let mut status_b = [0u8; 1];
-        conn.read_exact(&mut status_b)
-            .map_err(|e| RtErr::Io("privsep broker", e))?;
+        if let Some(ref mut check_cancel) = cancel {
+            let wait_start = Instant::now();
+            let _ = conn.set_read_timeout(Some(Duration::from_millis(50)));
+            loop {
+                if check_cancel() {
+                    let _ = conn.shutdown(Shutdown::Both);
+                    return Err(RtErr::Msg("session revoked"));
+                }
+                match conn.read(&mut status_b) {
+                    Ok(1) => break,
+                    Ok(0) => {
+                        return Err(RtErr::Io(
+                            "privsep broker",
+                            io::Error::from(io::ErrorKind::UnexpectedEof),
+                        ))
+                    }
+                    Ok(_) => break,
+                    Err(e) if is_would_block(&e) => {
+                        if wait_start.elapsed() >= Duration::from_secs(60) {
+                            return Err(RtErr::Io("privsep broker", e));
+                        }
+                    }
+                    Err(e) => return Err(RtErr::Io("privsep broker", e)),
+                }
+            }
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(60)));
+        } else {
+            conn.read_exact(&mut status_b)
+                .map_err(|e| RtErr::Io("privsep broker", e))?;
+        }
         if status_b[0] != 0 {
             let mut elen = [0u8; 4];
             conn.read_exact(&mut elen)
@@ -1612,7 +1660,34 @@ fn handle_exec_broker_req(mut conn: TcpStream, expected_token: &[u8; 32], deadli
         return;
     }
 
-    match run_noninteractive_exec_with_stdin(&cmd, restricted, &stdin_b) {
+    #[cfg(unix)]
+    let exec_res = {
+        let fd = conn.as_raw_fd();
+        let mut peer_closed = || -> bool {
+            let mut b = 0u8;
+            let rc = unsafe {
+                libc::recv(
+                    fd,
+                    (&mut b as *mut u8).cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if rc == 0 {
+                return true;
+            }
+            if rc < 0 {
+                let kind = io::Error::last_os_error().kind();
+                return !matches!(kind, io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted);
+            }
+            false
+        };
+        run_noninteractive_exec_cancellable(&cmd, restricted, &stdin_b, &mut peer_closed)
+    };
+    #[cfg(not(unix))]
+    let exec_res = run_noninteractive_exec_with_stdin(&cmd, restricted, &stdin_b);
+
+    match exec_res {
         Ok((code, out, err)) => {
             let _ = conn.write_all(&[0u8]);
             let _ = conn.write_all(&code.to_le_bytes());

@@ -10,7 +10,7 @@
 //! - `MoteCert` capability parser/formatter for `mote cert issue` & `mote cert inspect`.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -38,9 +38,10 @@ use crate::mote2_features::{
 #[cfg(unix)]
 use crate::mote2_features::CHAN_KIND_UNIX_FWD;
 use crate::mote2_runtime::{
+    client_batch_mode, client_connect_timeout, client_quiet_mode, client_stdin_null,
     connect_pq_tcp_with_cert, fmt_rt_err, is_would_block, load_authorized_keys_any,
     load_authorized_keys_full, read_text_bounded, wall_unix_seconds, write_tcp_frame, RtErr,
-    TcpV2Channel, EXEC_HANDSHAKE_TIMEOUT, MAX_AUTH_FILE_BYTES,
+    TcpV2Channel, MAX_AUTH_FILE_BYTES,
 };
 use crate::openssh_compat::{
     format_openssh_fingerprint_sha256, parse_target_spec,
@@ -349,6 +350,165 @@ pub struct AuthStore {
 
 pub type SharedAuthStore = Arc<RwLock<AuthStore>>;
 
+/// Authorization identity recorded at handshake time so established sessions can be
+/// revoked immediately when `SIGHUP` reloads `authorized_keys` or `trusted_ca`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionAuthIdentity {
+    Ed25519([u8; 32]),
+    SkEd25519 {
+        pub_key: [u8; 32],
+        application: String,
+        flags: u8,
+    },
+    CaCert {
+        issuer_pub: [u8; 32],
+    },
+}
+
+/// Constant-time check of whether `id` is permitted by raw authorization slices.
+#[inline(never)]
+pub(crate) fn auth_slices_allow_identity(
+    authorized_clients: &[[u8; 32]],
+    authorized_sk_clients: &[SkAuthorizedKey],
+    trusted_cas: &[[u8; 32]],
+    id: &SessionAuthIdentity,
+) -> bool {
+    match id {
+        SessionAuthIdentity::Ed25519(pk) => authorized_clients.iter().any(|k| ct_eq_32(k, pk)),
+        SessionAuthIdentity::SkEd25519 {
+            pub_key,
+            application,
+            flags,
+        } => authorized_sk_clients.iter().any(|entry| {
+            ct_eq_32(&entry.pub_key, pub_key)
+                && entry.application == *application
+                && (!entry.require_up
+                    || (*flags & crate::openssh_compat::SK_FLAG_USER_PRESENCE) != 0)
+                && (!entry.require_uv
+                    || (*flags & crate::openssh_compat::SK_FLAG_USER_VERIFIED) != 0)
+        }),
+        SessionAuthIdentity::CaCert { issuer_pub } => {
+            trusted_cas.iter().any(|ca| ct_eq_32(ca, issuer_pub))
+        }
+    }
+}
+
+/// Constant-time check of whether `id` is still authorized in `store`.
+pub fn auth_store_allows_identity(store: &AuthStore, id: &SessionAuthIdentity) -> bool {
+    auth_slices_allow_identity(
+        &store.authorized_clients,
+        &store.authorized_sk_clients,
+        &store.trusted_cas,
+        id,
+    )
+}
+
+/// Fast-path active session authorization check:
+/// - Steady state (no `SIGHUP` since `*last_epoch`): a single atomic load (`current_reload_epoch()`),
+///   zero lock contention!
+/// - After `SIGHUP` reloads `AuthStore`: acquires read lock, checks `id` using constant-time
+///   `ct_eq_32`, and advances `*last_epoch` only to `store.reloaded_epoch` (never skipping an
+///   in-flight reload). Fails closed on lock poisoning.
+#[inline]
+pub fn is_session_still_authorized(
+    store: &SharedAuthStore,
+    id: &SessionAuthIdentity,
+    last_epoch: &mut u64,
+) -> bool {
+    if current_reload_epoch() == *last_epoch {
+        return true;
+    }
+    is_session_still_authorized_slow(store, id, last_epoch)
+}
+
+#[cold]
+#[inline(never)]
+fn is_session_still_authorized_slow(
+    store: &SharedAuthStore,
+    id: &SessionAuthIdentity,
+    last_epoch: &mut u64,
+) -> bool {
+    let Ok(g) = store.read() else {
+        return false;
+    };
+    let ok = auth_store_allows_identity(&g, id);
+    *last_epoch = g.reloaded_epoch;
+    ok
+}
+
+/// Per-session revocation watcher used by TCP daemon loops (`exec`, `--raw`, TCP PTY,
+/// port forwards, collab). Writes a signed `"session_revoked"` audit entry once on revocation.
+pub(crate) struct SessionRevocationGuard<'a> {
+    pub auth_store: &'a SharedAuthStore,
+    pub identity: &'a SessionAuthIdentity,
+    pub last_checked_epoch: u64,
+    pub audit_log: &'a Option<Arc<PersistentAuditLog>>,
+    pub audit_id: &'a IdentityKey,
+    pub cid: u64,
+    pub actor: &'a str,
+    pub detail: String,
+    revoked_logged: bool,
+}
+
+impl<'a> SessionRevocationGuard<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        auth_store: &'a SharedAuthStore,
+        identity: &'a SessionAuthIdentity,
+        last_checked_epoch: u64,
+        audit_log: &'a Option<Arc<PersistentAuditLog>>,
+        audit_id: &'a IdentityKey,
+        cid: u64,
+        actor: &'a str,
+        detail: String,
+    ) -> Self {
+        Self {
+            auth_store,
+            identity,
+            last_checked_epoch,
+            audit_log,
+            audit_id,
+            cid,
+            actor,
+            detail,
+            revoked_logged: false,
+        }
+    }
+
+    pub fn set_detail(&mut self, detail: String) {
+        self.detail = detail;
+    }
+
+    #[inline]
+    pub fn is_revoked(&mut self) -> bool {
+        if self.revoked_logged {
+            return true;
+        }
+        if is_session_still_authorized(self.auth_store, self.identity, &mut self.last_checked_epoch)
+        {
+            return false;
+        }
+        self.record_revoked();
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_revoked(&mut self) {
+        self.revoked_logged = true;
+        if let Some(ref alog) = self.audit_log {
+            alog.record(
+                self.audit_id,
+                wall_unix_seconds(),
+                self.cid,
+                self.actor,
+                "session_revoked",
+                &self.detail,
+            );
+        }
+    }
+}
+
 // `AtomicUsize` is guaranteed lock-free (async-signal-safe) on both 32-bit and 64-bit targets.
 static SIGHUP_RELOAD_EPOCH: AtomicUsize = AtomicUsize::new(0);
 
@@ -415,10 +575,14 @@ pub fn reload_auth_store_now(store: &SharedAuthStore) -> Result<(usize, usize), 
     let mut g = store
         .write()
         .map_err(|_| "auth store poisoned".to_owned())?;
+    let mut target_epoch = current_reload_epoch();
+    if target_epoch <= g.reloaded_epoch {
+        target_epoch = (SIGHUP_RELOAD_EPOCH.fetch_add(1, Ordering::AcqRel) as u64).saturating_add(1);
+    }
     g.authorized_clients = new_auth;
     g.authorized_sk_clients = new_sk;
     g.trusted_cas = new_cas;
-    g.reloaded_epoch = current_reload_epoch();
+    g.reloaded_epoch = target_epoch;
     Ok(counts)
 }
 
@@ -449,13 +613,22 @@ pub fn snapshot_auth(store: &SharedAuthStore) -> (Vec<[u8; 32]>, Vec<[u8; 32]>) 
 pub fn snapshot_auth_full(
     store: &SharedAuthStore,
 ) -> (Vec<[u8; 32]>, Vec<SkAuthorizedKey>, Vec<[u8; 32]>) {
+    let (a, sk, c, _) = snapshot_auth_full_with_epoch(store);
+    (a, sk, c)
+}
+
+#[allow(clippy::type_complexity)]
+pub fn snapshot_auth_full_with_epoch(
+    store: &SharedAuthStore,
+) -> (Vec<[u8; 32]>, Vec<SkAuthorizedKey>, Vec<[u8; 32]>, u64) {
     match store.read() {
         Ok(g) => (
             g.authorized_clients.clone(),
             g.authorized_sk_clients.clone(),
             g.trusted_cas.clone(),
+            g.reloaded_epoch,
         ),
-        Err(_) => (Vec::new(), Vec::new(), Vec::new()),
+        Err(_) => (Vec::new(), Vec::new(), Vec::new(), current_reload_epoch()),
     }
 }
 
@@ -901,16 +1074,28 @@ pub fn probe_server_pub_tcp(target_spec: &str, default_port: u16) -> Result<[u8;
 fn probe_server_pub_tcp_inner(target_spec: &str, default_port: u16) -> Result<[u8; 32], RtErr> {
     let pt = parse_target_spec(target_spec, default_port)?;
     let addr = resolve_host_addr(&pt.host, pt.port)?;
-    let mut conn = TcpStream::connect_timeout(&addr, EXEC_HANDSHAKE_TIMEOUT)
+    let timeout = client_connect_timeout();
+    let start = Instant::now();
+    let mut conn = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| RtErr::Io("tofu tcp connect", e))?;
-    let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = conn.set_write_timeout(Some(Duration::from_secs(5)));
+    let rem = timeout.saturating_sub(start.elapsed());
+    if rem.is_zero() {
+        return Err(RtErr::Msg("tofu tcp probe timeout"));
+    }
+    let io_timeout = rem.min(Duration::from_secs(5));
+    let _ = conn.set_read_timeout(Some(io_timeout));
+    let _ = conn.set_write_timeout(Some(io_timeout));
     write_tcp_frame(&mut conn, &[PKT_V2_PUBKEY_PROBE, PROTO_V2])?;
     let _ = conn.flush();
 
     let mut tb = TcpFrameBuffer::new();
     let mut rx = [0u8; 256];
     for _ in 0..8 {
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err(RtErr::Msg("tofu tcp probe timeout"));
+        }
+        let _ = conn.set_read_timeout(Some(left.min(Duration::from_secs(5))));
         let n = conn
             .read(&mut rx)
             .map_err(|e| RtErr::Io("tofu tcp recv", e))?;
@@ -1037,6 +1222,16 @@ pub fn tofu_confirm_and_save_ports(
     let fp = format_openssh_fingerprint_sha256(pub_key);
     let t = crate::cli_ui::Theme::stderr();
     if !auto_accept {
+        if client_batch_mode() {
+            return Err(
+                "refusing interactive TOFU prompt in batch mode (pin host key in known_hosts, pass --server-pub, or use -o StrictHostKeyChecking=accept-new)".into(),
+            );
+        }
+        if client_stdin_null() || !io::stdin().is_terminal() {
+            return Err(
+                "cannot prompt for TOFU host-key confirmation without an interactive TTY (pin host key in known_hosts, pass --server-pub, or use -o StrictHostKeyChecking=accept-new)".into(),
+            );
+        }
         eprintln!(
             "{y}!{r} {b}Verify new host '{host}' (port {display_port}){r}",
             y = t.yellow(),
@@ -1081,11 +1276,13 @@ pub fn tofu_confirm_and_save_ports(
     // Pass ALL requested ports so append_known_hosts_ed25519_atomic revalidates every port
     // (including already-pinned ports) under the file lock before committing, closing TOCTOU.
     crate::openssh_compat::append_known_hosts_ed25519_atomic(kh_path, host, ports, pub_key)?;
-    eprintln!(
-        "{g}✓{r} Permanently pinned '{host}' (ED25519 {fp}) to known_hosts.",
-        g = t.green(),
-        r = t.reset(),
-    );
+    if !client_quiet_mode() {
+        eprintln!(
+            "{g}✓{r} Permanently pinned '{host}' (ED25519 {fp}) to known_hosts.",
+            g = t.green(),
+            r = t.reset(),
+        );
+    }
     Ok(())
 }
 
@@ -1678,7 +1875,9 @@ fn run_socks5_proxy_inner(
     let actual = listener
         .local_addr()
         .map_err(|e| RtErr::Io("socks5 local_addr", e))?;
-    eprintln!("mote-socks5: -D {}", fmt_sock_addr(actual));
+    if !client_quiet_mode() {
+        eprintln!("mote-socks5: -D {}", fmt_sock_addr(actual));
+    }
     let active = Arc::new(AtomicUsize::new(0));
 
     while !stop.load(Ordering::Relaxed) {
@@ -1725,7 +1924,7 @@ fn run_socks5_proxy_inner(
                     if write_socks5_reply(&mut local_conn, 0x00).is_err() {
                         return;
                     }
-                    let _ = relay_encrypted_peer(ch, RelayPeer::Tcp(local_conn), 1, st);
+                    let _ = relay_encrypted_peer(ch, RelayPeer::Tcp(local_conn), 1, st, None);
                 });
             }
             Err(e) if is_would_block(&e) => {
@@ -1938,7 +2137,9 @@ fn run_unix_socket_forward_inner(
         validate_unix_sock_path(remote_sock_path)?;
         let listener = bind_unix_socket_0600(local_sock_path)?;
         let _ = listener.set_nonblocking(true);
-        eprintln!("mote-forward: -L {local_sock_path} -> {remote_sock_path}");
+        if !client_quiet_mode() {
+            eprintln!("mote-forward: -L {local_sock_path} -> {remote_sock_path}");
+        }
         let active = Arc::new(AtomicUsize::new(0));
 
         while !stop.load(Ordering::Relaxed) {
@@ -2045,6 +2246,7 @@ fn send_raw_pty_chunk(ch: &mut TcpV2Channel, chan_id: u64, data: &[u8]) -> bool 
 /// encrypted TCP records without VT stripping (supports Kitty/Sixel/OSC 52/OSC 8/mouse).
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn serve_raw_pty_channel(
     mut ch: TcpV2Channel,
     chan_id: u64,
@@ -2052,8 +2254,18 @@ pub(crate) fn serve_raw_pty_channel(
     shell: &str,
     strict_worker_sandbox: bool,
     exec_broker: Option<&ExecBrokerClient>,
+    mut rev: Option<&mut SessionRevocationGuard<'_>>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), RtErr> {
+    if rev.as_deref_mut().is_some_and(SessionRevocationGuard::is_revoked) {
+        let _ = ch.send_frame(&Mote2Frame::ChanClose {
+            chan_id,
+            code: 0x1000_006F,
+        });
+        let _ = ch.conn.flush();
+        let _ = ch.conn.shutdown(std::net::Shutdown::Both);
+        return Ok(());
+    }
     let (rows, cols) = parse_raw_pty_size(size_spec);
     let mut proc = ManagedPty::spawn(shell, rows, cols, strict_worker_sandbox, exec_broker)
         .map_err(|e| RtErr::Io("spawn raw pty", e))?;
@@ -2065,6 +2277,17 @@ pub(crate) fn serve_raw_pty_channel(
     let mut eof_seen_at: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
+        if rev.as_deref_mut().is_some_and(SessionRevocationGuard::is_revoked) {
+            let _ = ch.conn.set_nonblocking(false);
+            let _ = ch.send_frame(&Mote2Frame::ChanClose {
+                chan_id,
+                code: 0x1000_006F,
+            });
+            let _ = ch.conn.flush();
+            let _ = ch.conn.shutdown(std::net::Shutdown::Both);
+            drop(proc);
+            return Ok(());
+        }
         let mut did_work = flush_raw_pty_input(&mut proc, &mut pending_in, &mut in_off);
         let queued = pending_in.len() - in_off;
 
@@ -2282,7 +2505,20 @@ fn run_raw_pty_client_inner(
             did_work = true;
         }
         if !stdin_eof {
-            if let Ok(n) = read_stdin_nonblocking(&mut in_buf) {
+            if client_stdin_null() {
+                stdin_eof = true;
+                let _ = ch.conn.set_nonblocking(false);
+                let send_res = ch.send_frame(&Mote2Frame::ChanData {
+                    chan_id: 1,
+                    offset: 0,
+                    eof: true,
+                    data: Vec::new(),
+                });
+                let _ = ch.conn.set_nonblocking(true);
+                if send_res.is_err() {
+                    break;
+                }
+            } else if let Ok(n) = read_stdin_nonblocking(&mut in_buf) {
                 did_work = true;
                 let _ = ch.conn.set_nonblocking(false);
                 let send_res = if n == 0 {
@@ -2341,6 +2577,9 @@ fn run_raw_pty_client_inner(
                     }
                     if code == 0x1000_006E {
                         return Err(RtErr::Msg("session closed: certificate or grant expired"));
+                    }
+                    if code == 0x1000_006F {
+                        return Err(RtErr::Msg("session closed: authorization revoked"));
                     }
                     exit_code = code;
                     done = true;

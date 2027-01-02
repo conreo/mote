@@ -8,11 +8,11 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
@@ -55,6 +55,49 @@ pub fn ignore_sigpipe() {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
+}
+
+static CLIENT_BATCH_MODE: AtomicBool = AtomicBool::new(false);
+static CLIENT_QUIET_MODE: AtomicBool = AtomicBool::new(false);
+static CLIENT_STDIN_NULL: AtomicBool = AtomicBool::new(false);
+static CLIENT_CONNECT_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_client_batch_mode(enabled: bool) {
+    CLIENT_BATCH_MODE.store(enabled, Ordering::Release);
+}
+
+pub fn client_batch_mode() -> bool {
+    CLIENT_BATCH_MODE.load(Ordering::Acquire)
+}
+
+pub fn set_client_quiet_mode(enabled: bool) {
+    CLIENT_QUIET_MODE.store(enabled, Ordering::Release);
+}
+
+pub fn client_quiet_mode() -> bool {
+    CLIENT_QUIET_MODE.load(Ordering::Acquire)
+}
+
+pub fn set_client_stdin_null(enabled: bool) {
+    CLIENT_STDIN_NULL.store(enabled, Ordering::Release);
+}
+
+pub fn client_stdin_null() -> bool {
+    CLIENT_STDIN_NULL.load(Ordering::Acquire)
+}
+
+pub fn set_client_connect_timeout(timeout: Option<Duration>) {
+    let secs = timeout.map(|d| d.as_secs().clamp(1, 3600)).unwrap_or(0);
+    CLIENT_CONNECT_TIMEOUT_SECS.store(secs, Ordering::Release);
+}
+
+pub fn client_connect_timeout_override() -> Option<Duration> {
+    let secs = CLIENT_CONNECT_TIMEOUT_SECS.load(Ordering::Acquire);
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+pub fn client_connect_timeout() -> Duration {
+    client_connect_timeout_override().unwrap_or(EXEC_HANDSHAKE_TIMEOUT)
 }
 
 pub(crate) enum RtErr {
@@ -201,9 +244,20 @@ pub fn load_identity_any(path: &str) -> Result<IdentityKey, String> {
         .lines()
         .any(|l| l.trim() == "-----BEGIN OPENSSH PRIVATE KEY-----");
     let res = if is_openssh {
+        let mut prompt_blocked: Option<&'static str> = None;
         let mut get_pass = || {
             if let Ok(env_p) = std::env::var("MOTE_KEY_PASSPHRASE") {
                 Some(Zeroizing::new(env_p))
+            } else if client_batch_mode() {
+                prompt_blocked = Some(
+                    "encrypted private key cannot prompt for passphrase in batch mode (set MOTE_KEY_PASSPHRASE or use ssh-agent)",
+                );
+                None
+            } else if client_stdin_null() || !io::stdin().is_terminal() {
+                prompt_blocked = Some(
+                    "encrypted private key cannot prompt for passphrase without an interactive TTY (set MOTE_KEY_PASSPHRASE or use ssh-agent)",
+                );
+                None
             } else {
                 let mut prompt = String::with_capacity(28 + path.len());
                 prompt.push_str("Enter passphrase for key '");
@@ -212,8 +266,14 @@ pub fn load_identity_any(path: &str) -> Result<IdentityKey, String> {
                 crate::pty_sys::read_passphrase_no_echo(&prompt).ok()
             }
         };
-        parse_openssh_ed25519_private_key_prompt(&text, &mut get_pass)
-            .map_err(|e| fmt_rt_err(e.into()))
+        match parse_openssh_ed25519_private_key_prompt(&text, &mut get_pass) {
+            Ok(id) => Ok(id),
+            Err(OpenSshError::EncryptedKeyRequiresAgent) => match prompt_blocked {
+                Some(msg) => Err(msg.to_owned()),
+                None => Err(fmt_rt_err(OpenSshError::EncryptedKeyRequiresAgent.into())),
+            },
+            Err(e) => Err(fmt_rt_err(e.into())),
+        }
     } else {
         hex_decode_32(&text)
             .map(IdentityKey::from_seed)
@@ -336,7 +396,11 @@ mod exec_sys {
         command: &str,
         restricted: bool,
         stdin_data: &[u8],
+        mut cancel: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<(u32, Vec<u8>, Vec<u8>), RtErr> {
+        if cancel.as_deref_mut().is_some_and(|c| c()) {
+            return Err(RtErr::Msg("session revoked"));
+        }
         let mut cargs: Vec<CString> = Vec::new();
         let mut ptrs: Vec<*const libc::c_char> = Vec::new();
         if restricted {
@@ -493,7 +557,12 @@ mod exec_sys {
         let mut chunk = [0u8; 8192];
         let mut drain_err: Option<&'static str> = None;
 
+        let poll_timeout_ms = if cancel.is_some() { 50 } else { -1 };
         while (in_fd.is_some() || out_open || err_open) && drain_err.is_none() {
+            if cancel.as_deref_mut().is_some_and(|c| c()) {
+                drain_err = Some("session revoked");
+                break;
+            }
             let mut pfds = [
                 libc::pollfd {
                     fd: -1,
@@ -539,7 +608,10 @@ mod exec_sys {
             } else {
                 None
             };
-            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, -1) };
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, poll_timeout_ms) };
+            if rc == 0 {
+                continue;
+            }
             if rc < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
@@ -1002,7 +1074,11 @@ mod exec_sys {
         command: &str,
         restricted: bool,
         stdin_data: &[u8],
+        mut cancel: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<(u32, Vec<u8>, Vec<u8>), RtErr> {
+        if cancel.as_deref_mut().is_some_and(|c| c()) {
+            return Err(RtErr::Msg("session revoked"));
+        }
         let mut cmd = if restricted {
             let argv = split_safe_argv(command)?;
             let mut c = Command::new(argv[0]);
@@ -1268,7 +1344,7 @@ pub fn run_noninteractive_exec(
     command: &str,
     restricted: bool,
 ) -> Result<(u32, Vec<u8>, Vec<u8>), String> {
-    exec_sys::run_exec_inner(command, restricted, &[]).map_err(fmt_rt_err)
+    exec_sys::run_exec_inner(command, restricted, &[], None).map_err(fmt_rt_err)
 }
 
 pub fn run_noninteractive_exec_with_stdin(
@@ -1276,7 +1352,17 @@ pub fn run_noninteractive_exec_with_stdin(
     restricted: bool,
     stdin_data: &[u8],
 ) -> Result<(u32, Vec<u8>, Vec<u8>), String> {
-    exec_sys::run_exec_inner(command, restricted, stdin_data).map_err(fmt_rt_err)
+    exec_sys::run_exec_inner(command, restricted, stdin_data, None).map_err(fmt_rt_err)
+}
+
+#[cfg(unix)]
+pub(crate) fn run_noninteractive_exec_cancellable(
+    command: &str,
+    restricted: bool,
+    stdin_data: &[u8],
+    cancel: &mut dyn FnMut() -> bool,
+) -> Result<(u32, Vec<u8>, Vec<u8>), String> {
+    exec_sys::run_exec_inner(command, restricted, stdin_data, Some(cancel)).map_err(fmt_rt_err)
 }
 
 static LOOPBACK_JUMP_MAP: std::sync::OnceLock<
@@ -1698,6 +1784,7 @@ pub(crate) fn poll_tcp_nb(
 
 pub(crate) struct ConfirmedClientMeta {
     pub client_pub: [u8; 32],
+    pub auth_identity: crate::v03_ops::SessionAuthIdentity,
     pub session_name: String,
     pub granted_caps: u32,
     pub allowed_cmd_prefix: String,
@@ -1804,6 +1891,7 @@ pub(crate) fn accept_pq_tcp_handshake(
     let confirm_mac = prov.confirm_mac;
     let meta = ConfirmedClientMeta {
         client_pub: prov.client_pub,
+        auth_identity: prov.auth_identity,
         session_name: prov.session_name,
         granted_caps: prov.granted_caps,
         allowed_cmd_prefix: prov.allowed_cmd_prefix,
@@ -1825,6 +1913,31 @@ pub(crate) fn connect_pq_tcp_with_cert(
     session_name: &str,
     cert_bytes: &[u8],
 ) -> Result<(TcpV2Channel, Vec<u8>), RtErr> {
+    connect_pq_tcp_with_cert_timeout(
+        target_spec,
+        default_port,
+        key_or_agent,
+        expected_server_pub,
+        requested_caps,
+        session_name,
+        cert_bytes,
+        None,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn connect_pq_tcp_with_cert_timeout(
+    target_spec: &str,
+    default_port: u16,
+    key_or_agent: &str,
+    expected_server_pub: [u8; 32],
+    requested_caps: u32,
+    session_name: &str,
+    cert_bytes: &[u8],
+    timeout_override: Option<Duration>,
+) -> Result<(TcpV2Channel, Vec<u8>), RtErr> {
     let pt = parse_target_spec(target_spec, default_port)?;
     verify_env_known_hosts(&pt.host, pt.port, &expected_server_pub)?;
     let addr = resolve_host_addr(&pt.host, pt.port)?;
@@ -1841,11 +1954,17 @@ pub(crate) fn connect_pq_tcp_with_cert(
         cert_bytes,
     )?;
 
-    let mut conn = TcpStream::connect_timeout(&addr, EXEC_HANDSHAKE_TIMEOUT)
+    let hs_timeout = timeout_override.unwrap_or_else(client_connect_timeout);
+    let hs_start = Instant::now();
+    let mut conn = TcpStream::connect_timeout(&addr, hs_timeout)
         .map_err(|e| RtErr::Io("tcp connect", e))?;
     let _ = conn.set_nodelay(true);
-    let _ = conn.set_read_timeout(Some(EXEC_HANDSHAKE_TIMEOUT));
-    let _ = conn.set_write_timeout(Some(EXEC_IO_TIMEOUT));
+    let rem_init = hs_timeout.saturating_sub(hs_start.elapsed());
+    if rem_init.is_zero() {
+        return Err(RtErr::Msg("MOTE/2 handshake timeout"));
+    }
+    let _ = conn.set_read_timeout(Some(rem_init));
+    let _ = conn.set_write_timeout(Some(rem_init));
 
     for f in &ch_frags {
         write_tcp_frame(&mut conn, f)?;
@@ -1856,11 +1975,11 @@ pub(crate) fn connect_pq_tcp_with_cert(
     let mut reasm = HandshakeReassembler::new();
     let mut rx = [0u8; 4096];
     let sh_bytes = loop {
-        let elapsed = epoch.elapsed();
-        if elapsed >= EXEC_HANDSHAKE_TIMEOUT {
+        let elapsed = hs_start.elapsed();
+        if elapsed >= hs_timeout {
             return Err(RtErr::Msg("MOTE/2 handshake timeout"));
         }
-        let _ = conn.set_read_timeout(Some(EXEC_HANDSHAKE_TIMEOUT - elapsed));
+        let _ = conn.set_read_timeout(Some(hs_timeout - elapsed));
         let n = conn.read(&mut rx).map_err(|e| RtErr::Io("tcp recv", e))?;
         if n == 0 {
             return Err(RtErr::Msg("unexpected EOF during MOTE/2 handshake"));
@@ -1892,6 +2011,7 @@ pub(crate) fn connect_pq_tcp_with_cert(
     }
     let cc_first = cc_frags.into_iter().next().unwrap_or_default();
     let _ = conn.set_read_timeout(Some(EXEC_IO_TIMEOUT));
+    let _ = conn.set_write_timeout(Some(EXEC_IO_TIMEOUT));
     Ok((
         TcpV2Channel::new(conn, keys, tb, VecDeque::new(), epoch, false),
         cc_first,
@@ -2088,7 +2208,7 @@ pub(crate) fn serve_tcp_exec_req(
     command: &str,
     restricted: bool,
 ) -> Result<(), RtErr> {
-    let _ = serve_tcp_exec_req_with_broker(ch, req_id, command, restricted, None)?;
+    let _ = serve_tcp_exec_req_with_broker(ch, req_id, command, restricted, None, None)?;
     Ok(())
 }
 
@@ -2100,8 +2220,15 @@ pub(crate) fn serve_tcp_exec_req_with_broker(
     command: &str,
     restricted: bool,
     broker: Option<&crate::privsep::ExecBrokerClient>,
+    mut rev: Option<&mut crate::v03_ops::SessionRevocationGuard<'_>>,
 ) -> Result<Vec<u8>, RtErr> {
     ignore_sigpipe();
+    if rev
+        .as_deref_mut()
+        .is_some_and(crate::v03_ops::SessionRevocationGuard::is_revoked)
+    {
+        return Err(RtErr::Msg("session revoked"));
+    }
     let mut backend = ExecBackend::spawn(command, restricted, broker)?;
 
     let _ = ch.conn.set_read_timeout(None);
@@ -2126,6 +2253,12 @@ pub(crate) fn serve_tcp_exec_req_with_broker(
     let mut rx_tmp = [0u8; 16_384];
 
     loop {
+        if rev
+            .as_deref_mut()
+            .is_some_and(crate::v03_ops::SessionRevocationGuard::is_revoked)
+        {
+            return Err(RtErr::Msg("session revoked"));
+        }
         let mut did_work = false;
         backend.pump();
 

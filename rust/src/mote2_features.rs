@@ -643,6 +643,7 @@ pub struct ProvisionalV2 {
     pub hs_id: u64,
     pub peer_tag: u64,
     pub client_pub: [u8; 32],
+    pub auth_identity: crate::v03_ops::SessionAuthIdentity,
     pub client_nonce: [u8; 16],
     pub ch_hash: [u8; 32],
     pub session_name: String,
@@ -829,7 +830,8 @@ impl Mote2DaemonHub {
             return Err(Mote2CryptoError::HandshakeReplay);
         }
 
-        let (granted_caps, allowed_prefix, cert_exp_opt) = if !ch.cert_bytes.is_empty() {
+        let (granted_caps, allowed_prefix, cert_exp_opt, auth_identity) = if !ch.cert_bytes.is_empty()
+        {
             let cert = MoteCert::decode(&ch.cert_bytes)?;
             if !ct_eq_32(&cert.subject_pub, &ch.client_pub) {
                 return Err(Mote2CryptoError::UnauthorizedPeer);
@@ -845,6 +847,9 @@ impl Mote2DaemonHub {
                 cert.caps_mask & ch.requested_caps,
                 cert.allowed_cmd_prefix,
                 Some(cert.valid_before_s),
+                crate::v03_ops::SessionAuthIdentity::CaCert {
+                    issuer_pub: cert.issuer_pub,
+                },
             )
         } else if let Some(ref sk) = ch.sk_auth {
             // Strict domain separation: hardware FIDO2 suite=3 ONLY matches authorized_sk_clients
@@ -862,6 +867,11 @@ impl Mote2DaemonHub {
                     ch.requested_caps & (CAP_ALL_INTERACTIVE | CAP_READ_ONLY),
                     String::new(),
                     None,
+                    crate::v03_ops::SessionAuthIdentity::SkEd25519 {
+                        pub_key: ch.client_pub,
+                        application: sk.application.clone(),
+                        flags: sk.flags,
+                    },
                 )
             } else {
                 self.audit.append(
@@ -883,6 +893,7 @@ impl Mote2DaemonHub {
                 ch.requested_caps & (CAP_ALL_INTERACTIVE | CAP_READ_ONLY),
                 String::new(),
                 None,
+                crate::v03_ops::SessionAuthIdentity::Ed25519(ch.client_pub),
             )
         } else {
             self.audit.append(
@@ -933,6 +944,7 @@ impl Mote2DaemonHub {
             hs_id,
             peer_tag,
             client_pub: ch.client_pub,
+            auth_identity,
             client_nonce: ch.client_nonce,
             ch_hash,
             session_name: if ch.session_name.is_empty() {

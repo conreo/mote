@@ -21,8 +21,8 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::collab::{
-    drain_collab_input, new_shared_collab_hub, publish_session_snapshot, record_output_blob,
-    serve_collab_channel, SharedCollabHub, BLOB_AUTO_THRESHOLD,
+    deactivate_collab_session, drain_collab_input, new_shared_collab_hub, publish_session_snapshot,
+    record_output_blob, serve_collab_channel, SharedCollabHub, BLOB_AUTO_THRESHOLD,
 };
 use crate::crypto::{random_bytes, IdentityKey};
 use crate::mote2_crypto::{
@@ -36,7 +36,8 @@ use crate::mote2_features::{
     MAX_TCP_EXT_DATA,
 };
 use crate::mote2_runtime::{
-    accept_pq_tcp_handshake, addr_tag, connect_pq_tcp_with_cert, fmt_rt_err, is_would_block,
+    accept_pq_tcp_handshake, addr_tag, client_connect_timeout, client_quiet_mode,
+    connect_pq_tcp_with_cert, connect_pq_tcp_with_cert_timeout, fmt_rt_err, is_would_block,
     new_daemon_hub, poll_tcp_nb, serve_tcp_exec_req_with_broker, wall_unix_seconds,
     write_tcp_frame, RtErr, TcpV2Channel, EXEC_IO_TIMEOUT,
 };
@@ -49,10 +50,12 @@ use crate::runtime::{handle_udp_client_hello2, pump_server_pty_step, ClientTtyDr
 use crate::session::{ClientSession, Lifecycle, ServerEvent, ServerSession};
 use crate::sync::StateSyncServer;
 use crate::v03_ops::{
-    apply_process_hardening, check_unpack_dst_dir, current_reload_epoch, drop_privileges_to_user,
-    fmt_sock_addr, install_sighup_handler, pack_dir_archive, poll_sighup_reload, push_u64_str,
-    serve_raw_pty_channel, snapshot_auth_full, unpack_dir_archive, validate_unix_sock_path,
-    AuthStore, PersistentAuditLog, SharedAuthStore,
+    apply_process_hardening, auth_slices_allow_identity, check_unpack_dst_dir,
+    current_reload_epoch, drop_privileges_to_user, fmt_sock_addr, install_sighup_handler,
+    is_session_still_authorized, pack_dir_archive, poll_sighup_reload, push_u64_str,
+    serve_raw_pty_channel, snapshot_auth_full_with_epoch, unpack_dir_archive,
+    validate_unix_sock_path, AuthStore, PersistentAuditLog, SessionAuthIdentity,
+    SessionRevocationGuard, SharedAuthStore,
 };
 use crate::varint::hex_encode;
 use crate::vt::VirtualTerminal;
@@ -253,7 +256,10 @@ fn deny_privsep_pty(aud: &ClientAudit<'_>, detail: &str) -> RtErr {
 
 struct DetachedPty {
     name: String,
+    cid: u64,
     owner_pub: [u8; 32],
+    auth_identity: SessionAuthIdentity,
+    last_checked_epoch: u64,
     proc: ManagedPty,
     sync: StateSyncServer,
     detached_at: Instant,
@@ -292,8 +298,71 @@ fn reap_detached(detached: &SharedDetached, pty_buf: &mut [u8]) {
     }
 }
 
+/// Immediately purge any `DetachedPty` whose static key, FIDO2 SK key, or CA issuer was
+/// revoked by `SIGHUP`, recording `"session_revoked"` in `audit.jsonl` and dropping `proc`.
+#[inline]
+fn purge_revoked_detached(
+    detached: &SharedDetached,
+    auth_store: &SharedAuthStore,
+    audit_log: &Option<Arc<PersistentAuditLog>>,
+    audit_id: &IdentityKey,
+    collab: &SharedCollabHub,
+    last_epoch: &mut u64,
+) {
+    if current_reload_epoch() == *last_epoch {
+        return;
+    }
+    purge_revoked_detached_slow(detached, auth_store, audit_log, audit_id, collab, last_epoch);
+}
+
+#[cold]
+#[inline(never)]
+fn purge_revoked_detached_slow(
+    detached: &SharedDetached,
+    auth_store: &SharedAuthStore,
+    audit_log: &Option<Arc<PersistentAuditLog>>,
+    audit_id: &IdentityKey,
+    collab: &SharedCollabHub,
+    last_epoch: &mut u64,
+) {
+    let store_epoch = match auth_store.read() {
+        Ok(g) => g.reloaded_epoch,
+        Err(_) => return,
+    };
+    if let Ok(mut list) = detached.lock() {
+        let mut i = 0;
+        while i < list.len() {
+            let revoked = {
+                let d = &mut list[i];
+                !is_session_still_authorized(auth_store, &d.auth_identity, &mut d.last_checked_epoch)
+            };
+            if revoked {
+                let d = list.swap_remove(i);
+                let actor = hex_encode(&d.owner_pub[..8]);
+                let mut detail = String::with_capacity(13 + d.name.len());
+                detail.push_str("detached_pty:");
+                detail.push_str(&d.name);
+                audit_rec(
+                    audit_log,
+                    Some(audit_id),
+                    d.cid,
+                    &actor,
+                    "session_revoked",
+                    &detail,
+                );
+                deactivate_collab_session(collab, &d.name, &d.owner_pub);
+                drop(d);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    *last_epoch = store_epoch;
+}
+
 fn take_detached(
     detached: &SharedDetached,
+    auth_store: &SharedAuthStore,
     name: &str,
     owner_pub: &[u8; 32],
     granted_caps: u32,
@@ -306,18 +375,32 @@ fn take_detached(
     let pos = list
         .iter()
         .position(|d| d.name == name && ct_eq_32(&d.owner_pub, owner_pub))?;
-    Some(list.swap_remove(pos))
+    let mut d = list.swap_remove(pos);
+    if !is_session_still_authorized(auth_store, &d.auth_identity, &mut d.last_checked_epoch) {
+        drop(d);
+        return None;
+    }
+    Some(d)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn store_detached(
     detached: &SharedDetached,
+    auth_store: &SharedAuthStore,
     name: String,
+    cid: u64,
     owner_pub: [u8; 32],
+    auth_identity: SessionAuthIdentity,
+    mut last_checked_epoch: u64,
     proc: ManagedPty,
     sync: StateSyncServer,
     stop: &AtomicBool,
 ) {
     if stop.load(Ordering::Relaxed) || !is_valid_session_name(&name) {
+        return;
+    }
+    if !is_session_still_authorized(auth_store, &auth_identity, &mut last_checked_epoch) {
+        drop(proc);
         return;
     }
     if let Ok(mut list) = detached.lock() {
@@ -331,7 +414,10 @@ fn store_detached(
         if list.len() < MAX_DAEMON_SESSIONS {
             list.push(DetachedPty {
                 name,
+                cid,
                 owner_pub,
+                auth_identity,
+                last_checked_epoch,
                 proc,
                 sync,
                 detached_at: Instant::now(),
@@ -400,11 +486,15 @@ fn send_cp_reader(
     reader: &mut dyn Read,
     chan_id: u64,
     send_sha_in_eof: bool,
+    mut rev: Option<&mut SessionRevocationGuard<'_>>,
 ) -> Result<(u64, [u8; 32]), RtErr> {
     let mut hasher = Sha256::new();
     let mut chunk = vec![0u8; MAX_TCP_EXT_DATA];
     let mut total: u64 = 0;
     loop {
+        if rev.as_deref_mut().is_some_and(SessionRevocationGuard::is_revoked) {
+            return Err(RtErr::Msg("session revoked"));
+        }
         let n = reader.read(&mut chunk).map_err(|e| RtErr::Io("cp read", e))?;
         if n == 0 {
             break;
@@ -446,6 +536,7 @@ fn send_cp_from_file(
     src_path: &Path,
     chan_id: u64,
     send_sha_in_eof: bool,
+    rev: Option<&mut SessionRevocationGuard<'_>>,
 ) -> Result<(u64, [u8; 32]), RtErr> {
     let meta = fs::metadata(src_path).map_err(|e| RtErr::Io("cp stat", e))?;
     if !meta.is_file() {
@@ -455,7 +546,7 @@ fn send_cp_from_file(
         return Err(RtErr::Msg("file exceeds 256 MiB cp limit"));
     }
     let mut file = File::open(src_path).map_err(|e| RtErr::Io("cp open", e))?;
-    send_cp_reader(ch, &mut file, chan_id, send_sha_in_eof)
+    send_cp_reader(ch, &mut file, chan_id, send_sha_in_eof, rev)
 }
 
 const CP_ERR_IO: u32 = 5;
@@ -523,10 +614,14 @@ fn recv_cp_writer(
     writer: &mut dyn Write,
     chan_id: u64,
     expect_sha_trailer: bool,
+    mut rev: Option<&mut SessionRevocationGuard<'_>>,
 ) -> Result<(u64, [u8; 32]), RtErr> {
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     loop {
+        if rev.as_deref_mut().is_some_and(SessionRevocationGuard::is_revoked) {
+            return Err(RtErr::Msg("session revoked"));
+        }
         let Some(frame) = ch.recv_frame()? else {
             return Err(RtErr::Msg("unexpected EOF during cp transfer"));
         };
@@ -587,9 +682,10 @@ fn recv_cp_to_file(
     dst_path: &Path,
     chan_id: u64,
     expect_sha_trailer: bool,
+    rev: Option<&mut SessionRevocationGuard<'_>>,
 ) -> Result<(u64, [u8; 32]), RtErr> {
     let (mut guard, mut file) = open_exclusive_temp_sibling(dst_path)?;
-    let res = recv_cp_writer(ch, &mut file, chan_id, expect_sha_trailer)?;
+    let res = recv_cp_writer(ch, &mut file, chan_id, expect_sha_trailer, rev)?;
     drop(file);
     fs::rename(guard.path(), dst_path).map_err(|e| RtErr::Io("cp rename", e))?;
     guard.disarm();
@@ -602,11 +698,12 @@ fn send_cp_from_bytes(
     mut bytes: &[u8],
     chan_id: u64,
     send_sha_in_eof: bool,
+    rev: Option<&mut SessionRevocationGuard<'_>>,
 ) -> Result<(u64, [u8; 32]), RtErr> {
     if bytes.len() as u64 > MAX_CP_FILE_BYTES {
         return Err(RtErr::Msg("archive exceeds 256 MiB cp limit"));
     }
-    send_cp_reader(ch, &mut bytes, chan_id, send_sha_in_eof)
+    send_cp_reader(ch, &mut bytes, chan_id, send_sha_in_eof, rev)
 }
 
 #[inline(never)]
@@ -614,9 +711,10 @@ fn recv_cp_to_bytes(
     ch: &mut TcpV2Channel,
     chan_id: u64,
     expect_sha_trailer: bool,
+    rev: Option<&mut SessionRevocationGuard<'_>>,
 ) -> Result<(Vec<u8>, [u8; 32]), RtErr> {
     let mut out = Vec::new();
-    let (_, sha) = recv_cp_writer(ch, &mut out, chan_id, expect_sha_trailer)?;
+    let (_, sha) = recv_cp_writer(ch, &mut out, chan_id, expect_sha_trailer, rev)?;
     Ok((out, sha))
 }
 
@@ -625,6 +723,7 @@ fn recv_cp_to_bytes(
 #[allow(clippy::too_many_arguments)]
 fn open_or_attach_pty(
     detached: &SharedDetached,
+    auth_store: &SharedAuthStore,
     session_name: &str,
     client_pub: [u8; 32],
     granted_caps: u32,
@@ -636,7 +735,7 @@ fn open_or_attach_pty(
     confirm_mac: [u8; 32],
     now: u64,
 ) -> Result<(ManagedPty, ServerSession), RtErr> {
-    if let Some(d) = take_detached(detached, session_name, &client_pub, granted_caps) {
+    if let Some(d) = take_detached(detached, auth_store, session_name, &client_pub, granted_caps) {
         return Ok((
             d.proc,
             ServerSession::from_v2_with_sync(keys, d.sync, peer_tag, client_pub, confirm_mac, now),
@@ -656,6 +755,8 @@ struct ActiveUdpPty {
     proc: ManagedPty,
     client_addr: SocketAddr,
     session_name: String,
+    auth_identity: SessionAuthIdentity,
+    last_checked_epoch: u64,
     unsent_udp: VecDeque<Vec<u8>>,
     vt_replies: VecDeque<Vec<u8>>,
     child_exit: Option<PtyExit>,
@@ -695,7 +796,9 @@ fn run_udp_daemon_loop(
 ) -> Result<(), RtErr> {
     let server_id = IdentityKey::from_seed(*server_id_seed);
     drop(server_id_seed);
-    let (init_auth, init_sk, init_cas) = snapshot_auth_full(&auth_store);
+    let (init_auth, init_sk, init_cas, mut hub_auth_epoch) =
+        snapshot_auth_full_with_epoch(&auth_store);
+    let mut last_detached_purge_epoch = hub_auth_epoch;
     let cookie_secret = Zeroizing::new(random_bytes::<32>()?);
     let mut hub = new_daemon_hub(server_id, *cookie_secret, true, init_auth, init_cas);
     hub.authorized_sk_clients = init_sk;
@@ -710,13 +813,33 @@ fn run_udp_daemon_loop(
         let now = epoch.elapsed().as_micros() as u64;
         let now_s = wall_unix_seconds();
         hub.expire_provisional(now, now_s);
-        if poll_and_log_sighup(&auth_store) || last_auth_sync.elapsed() >= Duration::from_millis(500) {
-            let (na, nsk, nc) = snapshot_auth_full(&auth_store);
+        if poll_and_log_sighup(&auth_store)
+            || current_reload_epoch() != hub_auth_epoch
+            || last_auth_sync.elapsed() >= Duration::from_millis(500)
+        {
+            let (na, nsk, nc, ep) = snapshot_auth_full_with_epoch(&auth_store);
             hub.authorized_clients = na;
             hub.authorized_sk_clients = nsk;
             hub.trusted_cas = nc;
+            hub.provisional.retain(|p| {
+                auth_slices_allow_identity(
+                    &hub.authorized_clients,
+                    &hub.authorized_sk_clients,
+                    &hub.trusted_cas,
+                    &p.auth_identity,
+                )
+            });
+            hub_auth_epoch = ep;
             last_auth_sync = Instant::now();
         }
+        purge_revoked_detached(
+            &detached,
+            &auth_store,
+            &audit_log,
+            &hub.server_id,
+            &collab,
+            &mut last_detached_purge_epoch,
+        );
 
         for _ in 0..64 {
             match sock.recv_from(&mut rx_buf) {
@@ -752,10 +875,23 @@ fn run_udp_daemon_loop(
                                 if active.len() >= MAX_UDP_SESSIONS {
                                     continue;
                                 }
-                                if let Ok((keys, cli_pub, confirm_mac, sess_name)) =
-                                    hub.take_confirmed_interactive_named(&body, tag, now, now_s)
+                                if let Ok(prov) =
+                                    hub.take_confirmed_provisional(&body, tag, now, now_s, true)
                                 {
+                                    let keys = prov.keys;
+                                    let cli_pub = prov.client_pub;
+                                    let confirm_mac = *prov.confirm_mac;
+                                    let sess_name = prov.session_name;
+                                    let auth_identity = prov.auth_identity;
                                     let cid = keys.cid;
+                                    let mut checked_ep = hub_auth_epoch;
+                                    if !is_session_still_authorized(
+                                        &auth_store,
+                                        &auth_identity,
+                                        &mut checked_ep,
+                                    ) {
+                                        continue;
+                                    }
                                     if strict_worker_sandbox && exec_broker.is_none() {
                                         eprintln!("mote-daemon: interactive UDP PTY denied under --privsep without Monitor broker");
                                         if let Some(ref alog) = audit_log {
@@ -772,6 +908,7 @@ fn run_udp_daemon_loop(
                                     }
                                     let Ok((proc, sess)) = open_or_attach_pty(
                                         &detached,
+                                        &auth_store,
                                         &sess_name,
                                         cli_pub,
                                         CAP_PTY,
@@ -801,6 +938,8 @@ fn run_udp_daemon_loop(
                                         proc,
                                         client_addr: src,
                                         session_name: sess_name,
+                                        auth_identity,
+                                        last_checked_epoch: checked_ep,
                                         unsent_udp: VecDeque::new(),
                                         vt_replies: VecDeque::new(),
                                         child_exit: None,
@@ -831,6 +970,33 @@ fn run_udp_daemon_loop(
         let mut i = 0usize;
         while i < active.len() {
             let now = epoch.elapsed().as_micros() as u64;
+            let revoked = {
+                let st = &mut active[i];
+                !is_session_still_authorized(&auth_store, &st.auth_identity, &mut st.last_checked_epoch)
+            };
+            if revoked {
+                let mut revoked = active.swap_remove(i);
+                if let Ok(pkts) = revoked.sess.force_revoke_close(now) {
+                    for p in pkts {
+                        let _ = sock.send_to(&p, revoked.client_addr);
+                    }
+                }
+                let actor = hex_encode(&revoked.sess.peer_identity[..8]);
+                let mut detail = String::with_capacity(8 + revoked.session_name.len());
+                detail.push_str("udp_pty:");
+                detail.push_str(&revoked.session_name);
+                audit_rec(
+                    &audit_log,
+                    Some(&hub.server_id),
+                    revoked.cid,
+                    &actor,
+                    "session_revoked",
+                    &detail,
+                );
+                deactivate_collab_session(&collab, &revoked.session_name, &revoked.sess.peer_identity);
+                drop(revoked);
+                continue;
+            }
             let st = &mut active[i];
             for chunk in drain_collab_input(&collab, &st.session_name, &st.sess.peer_identity) {
                 let _ = st.proc.write_nonblocking(&chunk);
@@ -878,7 +1044,18 @@ fn run_udp_daemon_loop(
                 if !pty_dead {
                     let owner = done.sess.peer_identity;
                     let sync = done.sess.take_sync();
-                    store_detached(&detached, done.session_name, owner, done.proc, sync, &stop);
+                    store_detached(
+                        &detached,
+                        &auth_store,
+                        done.session_name,
+                        done.cid,
+                        owner,
+                        done.auth_identity,
+                        done.last_checked_epoch,
+                        done.proc,
+                        sync,
+                        &stop,
+                    );
                 }
             } else {
                 i += 1;
@@ -930,8 +1107,18 @@ fn serve_tcp_rev_fwd(
     chan_id: u64,
     target_host: &str,
     target_port: u16,
+    rev: &mut SessionRevocationGuard<'_>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), RtErr> {
+    if rev.is_revoked() {
+        let _ = ch.send_frame(&Mote2Frame::ChanClose {
+            chan_id,
+            code: 0x1000_006F,
+        });
+        let _ = ch.conn.flush();
+        let _ = ch.conn.shutdown(Shutdown::Both);
+        return Ok(());
+    }
     let bind_addr = resolve_host_addr(target_host, target_port)?;
     let listener = TcpListener::bind(bind_addr).map_err(|e| RtErr::Io("reverse bind", e))?;
     let _ = listener.set_nonblocking(true);
@@ -946,6 +1133,16 @@ fn serve_tcp_rev_fwd(
 
     let wait_start = Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        if rev.is_revoked() {
+            let _ = ch.conn.set_nonblocking(false);
+            let _ = ch.send_frame(&Mote2Frame::ChanClose {
+                chan_id,
+                code: 0x1000_006F,
+            });
+            let _ = ch.conn.flush();
+            let _ = ch.conn.shutdown(Shutdown::Both);
+            return Ok(());
+        }
         if wait_start.elapsed() >= FWD_IDLE_TIMEOUT {
             return Err(RtErr::Msg("reverse forward accept timeout"));
         }
@@ -956,7 +1153,7 @@ fn serve_tcp_rev_fwd(
         match listener.accept() {
             Ok((inbound, _)) => {
                 let _ = inbound.set_nonblocking(false);
-                return relay_encrypted_peer(ch, RelayPeer::Tcp(inbound), chan_id, stop);
+                return relay_encrypted_peer(ch, RelayPeer::Tcp(inbound), chan_id, stop, Some(rev));
             }
             Err(e) if is_would_block(&e) => {
                 std::thread::sleep(Duration::from_millis(10));
@@ -974,9 +1171,13 @@ fn serve_tcp_bulk_cp(
     chan_id: u64,
     path: &Path,
     mode: u16,
+    rev: &mut SessionRevocationGuard<'_>,
 ) -> Result<(), RtErr> {
+    if rev.is_revoked() {
+        return Err(RtErr::Msg("session revoked"));
+    }
     let res: Result<(), RtErr> = if mode == CP_MODE_UPLOAD {
-        recv_cp_to_file(&mut ch, path, chan_id, false).and_then(|(total, digest)| {
+        recv_cp_to_file(&mut ch, path, chan_id, false, Some(rev)).and_then(|(total, digest)| {
             ch.send_frame(&Mote2Frame::ChanData {
                 chan_id,
                 offset: total,
@@ -987,10 +1188,10 @@ fn serve_tcp_bulk_cp(
             Ok(())
         })
     } else if mode == CP_MODE_DOWNLOAD {
-        send_cp_from_file(&mut ch, path, chan_id, true).map(|_| ())
+        send_cp_from_file(&mut ch, path, chan_id, true, Some(rev)).map(|_| ())
     } else if mode == CP_MODE_UPLOAD_DIR {
         check_unpack_dst_dir(path).and_then(|()| {
-            let (archive, digest) = recv_cp_to_bytes(&mut ch, chan_id, false)?;
+            let (archive, digest) = recv_cp_to_bytes(&mut ch, chan_id, false, Some(rev))?;
             unpack_dir_archive(&archive, path).map_err(RtErr::Owned)?;
             ch.send_frame(&Mote2Frame::ChanData {
                 chan_id,
@@ -1004,7 +1205,9 @@ fn serve_tcp_bulk_cp(
     } else if mode == CP_MODE_DOWNLOAD_DIR {
         pack_dir_archive(path)
             .map_err(RtErr::Owned)
-            .and_then(|archive| send_cp_from_bytes(&mut ch, &archive, chan_id, true).map(|_| ()))
+            .and_then(|archive| {
+                send_cp_from_bytes(&mut ch, &archive, chan_id, true, Some(rev)).map(|_| ())
+            })
     } else {
         Err(RtErr::Msg("invalid cp mode"))
     };
@@ -1035,9 +1238,11 @@ fn serve_tcp_bulk_cp(
 fn handle_tcp_client(
     conn: TcpStream,
     server_id_seed: Zeroizing<[u8; 32]>,
+    auth_store: SharedAuthStore,
     authorized_clients: Vec<[u8; 32]>,
     authorized_sk_clients: Vec<SkAuthorizedKey>,
     trusted_cas: Vec<[u8; 32]>,
+    auth_snapshot_epoch: u64,
     audit_log: Option<Arc<PersistentAuditLog>>,
     collab: SharedCollabHub,
     strict_worker_sandbox: bool,
@@ -1069,10 +1274,28 @@ fn handle_tcp_client(
         cid,
         actor: &actor,
     };
+    let mut rev = SessionRevocationGuard::new(
+        &auth_store,
+        &link.auth_identity,
+        auth_snapshot_epoch,
+        &audit_log,
+        &audit_id,
+        cid,
+        &actor,
+        "tcp_session".to_owned(),
+    );
+    if rev.is_revoked() {
+        let _ = ch.conn.shutdown(Shutdown::Both);
+        return Ok(());
+    }
 
     let Some(first_pkt) = ch.recv_raw_pkt()? else {
         return Ok(());
     };
+    if rev.is_revoked() {
+        let _ = ch.conn.shutdown(Shutdown::Both);
+        return Ok(());
+    }
     let (first_ep, first_num, first_plain) = ch.open_raw_payload(&first_pkt)?;
     if first_plain.is_empty() {
         return Err(RtErr::Msg("empty first frame"));
@@ -1090,6 +1313,14 @@ fn handle_tcp_client(
             let _ = ch.conn.shutdown(std::net::Shutdown::Write);
             return Err(deny_privsep_pty(&aud, &link.session_name));
         }
+        let mut rdet = String::with_capacity(8 + link.session_name.len());
+        rdet.push_str("tcp_pty:");
+        rdet.push_str(&link.session_name);
+        rev.set_detail(rdet);
+        if rev.is_revoked() {
+            let _ = ch.conn.shutdown(Shutdown::Both);
+            return Ok(());
+        }
         aud.rec("tcp_pty_open", &link.session_name);
         return run_tcp_interactive_pty(
             ch,
@@ -1103,6 +1334,7 @@ fn handle_tcp_client(
             detached,
             collab,
             (first_ep, first_num, first_pkt.len(), first_plain),
+            &mut rev,
             stop,
         );
     }
@@ -1118,6 +1350,14 @@ fn handle_tcp_client(
                 aud.rec("exec_denied", &command);
                 return Err(e.into());
             }
+            let mut rdet = String::with_capacity(5 + command.len());
+            rdet.push_str("exec:");
+            rdet.push_str(&command);
+            rev.set_detail(rdet);
+            if rev.is_revoked() {
+                let _ = ch.conn.shutdown(Shutdown::Both);
+                return Ok(());
+            }
             aud.rec("exec", &command);
             let restricted = !link.allowed_cmd_prefix.is_empty();
             let stdout_b = serve_tcp_exec_req_with_broker(
@@ -1126,6 +1366,7 @@ fn handle_tcp_client(
                 &command,
                 restricted,
                 exec_broker.as_ref(),
+                Some(&mut rev),
             )?;
             if stdout_b.len() >= BLOB_AUTO_THRESHOLD {
                 let _ = record_output_blob(
@@ -1143,20 +1384,27 @@ fn handle_tcp_client(
             kind: CHAN_KIND_COLLAB_ATTACH,
             target_host,
             target_port,
-        } => serve_collab_channel(
-            ch,
-            chan_id,
-            &target_host,
-            target_port,
-            link.client_pub,
-            link.granted_caps,
-            link.used_cert,
-            link.cert_valid_before_s,
-            &audit_id,
-            audit_log.as_ref(),
-            &collab,
-            stop,
-        ),
+        } => {
+            let mut rdet = String::with_capacity(7 + target_host.len());
+            rdet.push_str("collab:");
+            rdet.push_str(&target_host);
+            rev.set_detail(rdet);
+            serve_collab_channel(
+                ch,
+                chan_id,
+                &target_host,
+                target_port,
+                link.client_pub,
+                link.granted_caps,
+                link.used_cert,
+                link.cert_valid_before_s,
+                &audit_id,
+                audit_log.as_ref(),
+                &collab,
+                &mut rev,
+                stop,
+            )
+        }
         Mote2Frame::ChanOpen {
             chan_id,
             kind: CHAN_KIND_TCP_FWD,
@@ -1169,11 +1417,24 @@ fn handle_tcp_client(
             }
             validate_fwd_host(&target_host)?;
             let det = fmt_host_port_plain(&target_host, target_port);
+            let mut rdet = String::with_capacity(8 + det.len());
+            rdet.push_str("tcp_fwd:");
+            rdet.push_str(&det);
+            rev.set_detail(rdet);
+            if rev.is_revoked() {
+                let _ = ch.send_frame(&Mote2Frame::ChanClose {
+                    chan_id,
+                    code: 0x1000_006F,
+                });
+                let _ = ch.conn.flush();
+                let _ = ch.conn.shutdown(Shutdown::Both);
+                return Ok(());
+            }
             aud.rec("tcp_fwd", &det);
             let dst_addr = resolve_host_addr(&target_host, target_port)?;
             let dst = TcpStream::connect_timeout(&dst_addr, Duration::from_secs(10))
                 .map_err(|e| RtErr::Io("connect forward target", e))?;
-            relay_encrypted_peer(ch, RelayPeer::Tcp(dst), chan_id, stop)
+            relay_encrypted_peer(ch, RelayPeer::Tcp(dst), chan_id, stop, Some(&mut rev))
         }
         Mote2Frame::ChanOpen {
             chan_id,
@@ -1183,12 +1444,25 @@ fn handle_tcp_client(
         } => {
             require_cap(link.granted_caps, CAP_PORT_FWD)?;
             validate_unix_sock_path(&target_host)?;
+            let mut rdet = String::with_capacity(9 + target_host.len());
+            rdet.push_str("unix_fwd:");
+            rdet.push_str(&target_host);
+            rev.set_detail(rdet);
+            if rev.is_revoked() {
+                let _ = ch.send_frame(&Mote2Frame::ChanClose {
+                    chan_id,
+                    code: 0x1000_006F,
+                });
+                let _ = ch.conn.flush();
+                let _ = ch.conn.shutdown(Shutdown::Both);
+                return Ok(());
+            }
             aud.rec("unix_fwd", &target_host);
             #[cfg(unix)]
             {
                 let dst = std::os::unix::net::UnixStream::connect(target_host.as_str())
                     .map_err(|e| RtErr::Io("connect unix forward target", e))?;
-                relay_encrypted_peer(ch, RelayPeer::Unix(dst), chan_id, stop)
+                relay_encrypted_peer(ch, RelayPeer::Unix(dst), chan_id, stop, Some(&mut rev))
             }
             #[cfg(not(unix))]
             {
@@ -1212,6 +1486,19 @@ fn handle_tcp_client(
                 let _ = ch.conn.shutdown(std::net::Shutdown::Write);
                 return Err(deny_privsep_pty(&aud, &target_host));
             }
+            let mut rdet = String::with_capacity(8 + target_host.len());
+            rdet.push_str("raw_pty:");
+            rdet.push_str(&target_host);
+            rev.set_detail(rdet);
+            if rev.is_revoked() {
+                let _ = ch.send_frame(&Mote2Frame::ChanClose {
+                    chan_id,
+                    code: 0x1000_006F,
+                });
+                let _ = ch.conn.flush();
+                let _ = ch.conn.shutdown(Shutdown::Both);
+                return Ok(());
+            }
             aud.rec("raw_pty_open", &target_host);
             serve_raw_pty_channel(
                 ch,
@@ -1220,6 +1507,7 @@ fn handle_tcp_client(
                 &shell,
                 strict_worker_sandbox,
                 exec_broker.as_ref(),
+                Some(&mut rev),
                 stop,
             )
         }
@@ -1232,8 +1520,12 @@ fn handle_tcp_client(
             require_cap(link.granted_caps, CAP_PORT_FWD)?;
             validate_fwd_host(&target_host)?;
             let det = fmt_host_port_plain(&target_host, target_port);
+            let mut rdet = String::with_capacity(8 + det.len());
+            rdet.push_str("rev_fwd:");
+            rdet.push_str(&det);
+            rev.set_detail(rdet);
             aud.rec("rev_fwd", &det);
-            serve_tcp_rev_fwd(ch, chan_id, &target_host, target_port, stop)
+            serve_tcp_rev_fwd(ch, chan_id, &target_host, target_port, &mut rev, stop)
         }
         Mote2Frame::ChanOpen {
             chan_id,
@@ -1248,8 +1540,12 @@ fn handle_tcp_client(
             push_u64_str(&mut det, target_port as u64);
             det.push(':');
             det.push_str(&target_host);
+            let mut rdet = String::with_capacity(8 + det.len());
+            rdet.push_str("bulk_cp:");
+            rdet.push_str(&det);
+            rev.set_detail(rdet);
             aud.rec("bulk_cp", &det);
-            serve_tcp_bulk_cp(ch, chan_id, path, target_port)
+            serve_tcp_bulk_cp(ch, chan_id, path, target_port, &mut rev)
         }
         _ => Err(RtErr::Msg("unsupported daemon TCP frame")),
     }
@@ -1270,12 +1566,15 @@ fn run_tcp_interactive_pty(
     detached: SharedDetached,
     collab: SharedCollabHub,
     first_packet: (u32, u64, usize, Vec<u8>),
+    rev: &mut SessionRevocationGuard<'_>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), RtErr> {
     let _ = ch.conn.set_nonblocking(true);
     let now = ch.epoch.elapsed().as_micros() as u64;
+    let cid = ch.keys.cid;
     let (mut proc, mut sess) = open_or_attach_pty(
         &detached,
+        rev.auth_store,
         &session_name,
         client_pub,
         granted_caps,
@@ -1308,9 +1607,23 @@ fn run_tcp_interactive_pty(
     let mut child_exit: Option<PtyExit> = None;
     let mut eof_seen_at_us: Option<u64> = None;
     let mut tcp_eof = false;
+    let mut was_revoked = false;
 
     while !sess.is_closed() && !tcp_eof && !stop.load(Ordering::Relaxed) {
         let now = ch.epoch.elapsed().as_micros() as u64;
+        if rev.is_revoked() {
+            was_revoked = true;
+            if let Ok(pkts) = sess.force_revoke_close(now) {
+                let _ = ch.conn.set_nonblocking(false);
+                for p in pkts {
+                    let _ = write_tcp_frame(&mut ch.conn, &p);
+                }
+                let _ = ch.conn.flush();
+            }
+            let _ = ch.conn.shutdown(Shutdown::Both);
+            deactivate_collab_session(&collab, &session_name, &client_pub);
+            break;
+        }
         if ch.pending.is_empty() {
             match poll_tcp_nb(&mut ch.conn, &mut ch.tb, &mut ch.pending, &mut rx_buf) {
                 Ok(None) | Err(_) => tcp_eof = true,
@@ -1360,9 +1673,20 @@ fn run_tcp_interactive_pty(
     }
 
     let pty_dead = child_exit.is_some() || proc.try_wait().is_some() || proc.is_eof();
-    if !pty_dead {
+    if !pty_dead && !was_revoked {
         let sync = sess.take_sync();
-        store_detached(&detached, session_name, client_pub, proc, sync, &stop);
+        store_detached(
+            &detached,
+            rev.auth_store,
+            session_name,
+            cid,
+            client_pub,
+            rev.identity.clone(),
+            rev.last_checked_epoch,
+            proc,
+            sync,
+            &stop,
+        );
     }
     Ok(())
 }
@@ -1409,6 +1733,18 @@ impl RelayPeer {
             #[cfg(unix)]
             Self::Unix(s) => {
                 let _ = s.shutdown(Shutdown::Write);
+            }
+        }
+    }
+
+    fn shutdown_both(&self) {
+        match self {
+            Self::Tcp(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let _ = s.shutdown(Shutdown::Both);
             }
         }
     }
@@ -1477,6 +1813,7 @@ pub(crate) fn relay_encrypted_peer(
     mut raw_peer: RelayPeer,
     chan_id: u64,
     stop: Arc<AtomicBool>,
+    mut rev: Option<&mut SessionRevocationGuard<'_>>,
 ) -> Result<(), RtErr> {
     let _ = ch.conn.set_nodelay(true);
     let _ = ch.conn.set_write_timeout(Some(EXEC_IO_TIMEOUT));
@@ -1489,6 +1826,17 @@ pub(crate) fn relay_encrypted_peer(
     let mut last_activity = Instant::now();
 
     while !stop.load(Ordering::Relaxed) && !(peer_eof && mote_eof) {
+        if rev.as_deref_mut().is_some_and(SessionRevocationGuard::is_revoked) {
+            let _ = ch.conn.set_nonblocking(false);
+            let _ = ch.send_frame(&Mote2Frame::ChanClose {
+                chan_id,
+                code: 0x1000_006F,
+            });
+            let _ = ch.conn.flush();
+            let _ = ch.conn.shutdown(Shutdown::Both);
+            raw_peer.shutdown_both();
+            return Ok(());
+        }
         if last_activity.elapsed() >= FWD_IDLE_TIMEOUT {
             return Err(RtErr::Msg("port forward idle timeout"));
         }
@@ -1638,7 +1986,7 @@ pub(crate) fn spawn_fwd_channel(
                 })
                 .is_ok()
             {
-                let _ = relay_encrypted_peer(ch, local_peer, 1, stop);
+                let _ = relay_encrypted_peer(ch, local_peer, 1, stop, None);
             }
         }
     });
@@ -1660,11 +2008,21 @@ fn run_tcp_accept_loop(
     st: Arc<AtomicBool>,
     has_udp: bool,
 ) {
+    let audit_id = IdentityKey::from_seed(*seed);
     let active_tcp = Arc::new(AtomicUsize::new(0));
     let mut last_reap = Instant::now();
+    let mut last_detached_purge_epoch = snapshot_auth_full_with_epoch(&auth_store).3;
     let mut drain_buf = [0u8; 4096];
     while !st.load(Ordering::Relaxed) {
         let _ = poll_and_log_sighup(&auth_store);
+        purge_revoked_detached(
+            &det,
+            &auth_store,
+            &audit_log,
+            &audit_id,
+            &collab,
+            &mut last_detached_purge_epoch,
+        );
         match listener.accept() {
             Ok((conn, _)) => {
                 let _ = conn.set_nonblocking(false);
@@ -1673,7 +2031,8 @@ fn run_tcp_accept_loop(
                     continue;
                 };
                 let s_seed = Zeroizing::new(*seed);
-                let (a, sk, c) = snapshot_auth_full(&auth_store);
+                let astore_c = auth_store.clone();
+                let (a, sk, c, snap_ep) = snapshot_auth_full_with_epoch(&auth_store);
                 let alog = audit_log.clone();
                 let col_c = collab.clone();
                 let brk_c = exec_broker.clone();
@@ -1685,9 +2044,11 @@ fn run_tcp_accept_loop(
                     if let Err(e) = handle_tcp_client(
                         conn,
                         s_seed,
+                        astore_c,
                         a,
                         sk,
                         c,
+                        snap_ep,
                         alog,
                         col_c,
                         strict_worker_sandbox,
@@ -1751,6 +2112,9 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
         cfg.trusted_cas.len(),
     );
 
+    // Install SIGHUP handler early so reload signals before socket setup never terminate the daemon.
+    install_sighup_handler();
+
     // Bind sockets BEFORE dropping privileges so privileged ports (e.g., 443) succeed.
     let udp_sock = if let Some(udp_addr) = cfg.udp_bind {
         let sock = UdpSocket::bind(udp_addr).map_err(|e| RtErr::Io("bind udp", e))?;
@@ -1799,7 +2163,6 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
     } else {
         apply_process_hardening(false).map_err(RtErr::Owned)?;
     }
-    install_sighup_handler();
 
     let auth_store: SharedAuthStore = Arc::new(std::sync::RwLock::new(AuthStore {
         authorized_clients: cfg.authorized_clients,
@@ -1880,12 +2243,31 @@ pub fn run_live_tcp_client_with_cert(
     session_name: &str,
     cert_bytes: &[u8],
 ) -> Result<u8, String> {
+    run_live_tcp_client_with_cert_timeout(
+        target_spec,
+        key_or_agent,
+        expected_server_pub,
+        session_name,
+        cert_bytes,
+        None,
+    )
+}
+
+pub(crate) fn run_live_tcp_client_with_cert_timeout(
+    target_spec: &str,
+    key_or_agent: &str,
+    expected_server_pub: [u8; 32],
+    session_name: &str,
+    cert_bytes: &[u8],
+    timeout_override: Option<Duration>,
+) -> Result<u8, String> {
     run_live_tcp_client_inner(
         target_spec,
         key_or_agent,
         expected_server_pub,
         session_name,
         cert_bytes,
+        timeout_override,
     )
     .map_err(fmt_rt_err)
 }
@@ -1898,11 +2280,12 @@ fn run_live_tcp_client_inner(
     expected_server_pub: [u8; 32],
     session_name: &str,
     cert_bytes: &[u8],
+    timeout_override: Option<Duration>,
 ) -> Result<u8, RtErr> {
     let tty = LocalTty::enter_raw().map_err(|e| RtErr::Io("tty", e))?;
     let mut ui = ClientTtyDriver::new(&tty);
 
-    let (mut ch, cc_pkt) = connect_pq_tcp_with_cert(
+    let (mut ch, cc_pkt) = connect_pq_tcp_with_cert_timeout(
         target_spec,
         4443,
         key_or_agent,
@@ -1910,6 +2293,7 @@ fn run_live_tcp_client_inner(
         CAP_ALL_INTERACTIVE,
         session_name,
         cert_bytes,
+        timeout_override,
     )?;
     let now_est = ch.epoch.elapsed().as_micros() as u64;
     let mut cli = ClientSession::from_v2(
@@ -2083,10 +2467,12 @@ fn run_local_port_forward_inner(
     let actual_bind = listener
         .local_addr()
         .map_err(|e| RtErr::Io("local_addr", e))?;
-    eprintln!(
-        "mote-forward: -L {} -> {dst_host}:{dst_port}",
-        fmt_sock_addr(actual_bind)
-    );
+    if !client_quiet_mode() {
+        eprintln!(
+            "mote-forward: -L {} -> {dst_host}:{dst_port}",
+            fmt_sock_addr(actual_bind)
+        );
+    }
     run_tcp_fwd_accept_loop(
         listener,
         target_spec,
@@ -2187,7 +2573,7 @@ fn run_remote_port_forward_inner(
         target_port: remote_bind_port,
     })?;
 
-    let _ = ch.conn.set_read_timeout(Some(EXEC_IO_TIMEOUT));
+    let _ = ch.conn.set_read_timeout(Some(client_connect_timeout()));
     match ch.recv_frame()? {
         None => return Err(RtErr::Msg("rfwd closed before bind ack")),
         Some(Mote2Frame::ChanData {
@@ -2197,11 +2583,12 @@ fn run_remote_port_forward_inner(
         }) => {}
         Some(_) => return Err(RtErr::Msg("invalid reverse forward bind ack")),
     }
+    let _ = ch.conn.set_read_timeout(Some(EXEC_IO_TIMEOUT));
 
     let local_addr = resolve_host_addr(local_dst_host, local_dst_port)?;
-    let local_conn = TcpStream::connect_timeout(&local_addr, Duration::from_secs(10))
+    let local_conn = TcpStream::connect_timeout(&local_addr, client_connect_timeout())
         .map_err(|e| RtErr::Io("connect local dst", e))?;
-    relay_encrypted_peer(ch, RelayPeer::Tcp(local_conn), 1, stop)
+    relay_encrypted_peer(ch, RelayPeer::Tcp(local_conn), 1, stop, None)
 }
 
 /// Encrypted, SHA-256 verified file upload (`mote cp local_path host:remote_path`).
@@ -2327,7 +2714,7 @@ fn run_cp_upload_inner(
         remote_path,
         CP_MODE_UPLOAD,
     )?;
-    let (total, local_sha) = match send_cp_from_file(&mut ch, src_path, 1, false) {
+    let (total, local_sha) = match send_cp_from_file(&mut ch, src_path, 1, false, None) {
         Ok(ok) => ok,
         Err(send_err) => {
             if let Ok(Some(Mote2Frame::ChanClose { chan_id: 1, code })) = ch.recv_frame() {
@@ -2400,7 +2787,7 @@ fn run_cp_download_inner(
         CP_MODE_DOWNLOAD,
     )?;
     let _ = ch.conn.flush();
-    recv_cp_to_file(&mut ch, dst_path, 1, true)
+    recv_cp_to_file(&mut ch, dst_path, 1, true, None)
 }
 
 /// Encrypted, SHA-256 verified recursive directory upload (`mote cp -r local_dir host:remote_dir`).
@@ -2444,7 +2831,7 @@ fn run_cp_dir_upload_inner(
         remote_dir,
         CP_MODE_UPLOAD_DIR,
     )?;
-    let (total, local_sha) = send_cp_from_bytes(&mut ch, &archive, 1, false)?;
+    let (total, local_sha) = send_cp_from_bytes(&mut ch, &archive, 1, false, None)?;
     verify_cp_upload_receipt(&mut ch, total, local_sha)
 }
 
@@ -2492,7 +2879,7 @@ fn run_cp_dir_download_inner(
         CP_MODE_DOWNLOAD_DIR,
     )?;
     let _ = ch.conn.flush();
-    let (archive, sha) = recv_cp_to_bytes(&mut ch, 1, true)?;
+    let (archive, sha) = recv_cp_to_bytes(&mut ch, 1, true, None)?;
     unpack_dir_archive(&archive, dst_path).map_err(RtErr::Owned)?;
     Ok((archive.len() as u64, sha))
 }
