@@ -9,8 +9,11 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -24,7 +27,8 @@ use crate::mote2_crypto::{
 };
 use crate::mote2_features::{
     decode_mote2_frame, encode_mote2_frame, format_agent_record_json, Mote2DaemonHub, Mote2Frame,
-    TcpFrameBuffer, MAX_TCP_EXT_DATA, OWNER_HUMAN, STREAM_STDERR, STREAM_STDIN, STREAM_STDOUT,
+    TcpFrameBuffer, MAX_BLOB_SIZE, MAX_TCP_EXT_DATA, OWNER_HUMAN, STREAM_STDERR, STREAM_STDIN,
+    STREAM_STDOUT, V2_FRAME_EXEC_DATA,
 };
 use crate::openssh_compat::{
     format_openssh_ed25519_pub, parse_authorized_keys_all, parse_authorized_keys_mixed,
@@ -34,13 +38,24 @@ use crate::openssh_compat::{
     verify_known_hosts, AgentIdentity, OpenSshError, SkAuthorizedKey, SkEd25519PubKey,
 };
 use crate::session::ProtocolError;
-use crate::varint::{hex_decode_32, CodecError};
+use crate::varint::{encode_varint, hex_decode_32, CodecError};
 
 pub const MAX_EXEC_CAPTURE_BYTES: usize = 16_777_216;
+const MAX_EXEC_TX_BUF: usize = 131_072;
+const MAX_EXEC_STDIN_BUF: usize = 65_536;
 const MAX_KEY_FILE_BYTES: usize = 65_536;
 pub(crate) const MAX_AUTH_FILE_BYTES: usize = 1_048_576;
 pub(crate) const EXEC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const EXEC_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Ignore `SIGPIPE` on Unix so broken pipes/sockets return `EPIPE` instead of terminating
+/// long-lived daemons, monitors, or streaming clients.
+pub fn ignore_sigpipe() {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
 
 pub(crate) enum RtErr {
     Io(&'static str, io::Error),
@@ -408,6 +423,7 @@ mod exec_sys {
                 libc::close(ow);
                 libc::close(ew);
 
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                 libc::execvp(ptrs[0], ptrs.as_ptr());
                 let code = io::Error::last_os_error()
                     .raw_os_error()
@@ -621,6 +637,300 @@ mod exec_sys {
         };
         Ok((code, out_buf, err_buf))
     }
+
+    /// Full-duplex non-blocking child process handle with separate stdin/stdout/stderr pipes,
+    /// direct `execvp` for restricted grants, and guaranteed kill+reap on drop.
+    pub(crate) struct StreamingExecProcess {
+        pid: libc::pid_t,
+        stdin_fd: Option<libc::c_int>,
+        stdout_fd: Option<libc::c_int>,
+        stderr_fd: Option<libc::c_int>,
+        exit_code: Option<u32>,
+        reaped: bool,
+    }
+
+    impl StreamingExecProcess {
+        #[cold]
+        #[inline(never)]
+        pub(crate) fn spawn(command: &str, restricted: bool) -> Result<Self, RtErr> {
+            let mut cargs: Vec<CString> = Vec::new();
+            let mut ptrs: Vec<*const libc::c_char> = Vec::new();
+            if restricted {
+                for tok in split_safe_argv(command)? {
+                    cargs.push(
+                        CString::new(tok).map_err(|_| RtErr::Msg("invalid NUL in command"))?,
+                    );
+                }
+                ptrs.reserve(cargs.len() + 1);
+                for a in &cargs {
+                    ptrs.push(a.as_ptr());
+                }
+            } else {
+                let sh = crate::pty_sys::resolve_default_shell();
+                cargs.push(CString::new(sh).map_err(|_| RtErr::Msg("invalid NUL in shell"))?);
+                cargs.push(
+                    CString::new(command).map_err(|_| RtErr::Msg("invalid NUL in command"))?,
+                );
+                ptrs.push(cargs[0].as_ptr());
+                ptrs.push(c"-c".as_ptr());
+                ptrs.push(cargs[1].as_ptr());
+            }
+            ptrs.push(core::ptr::null());
+
+            let mut opened: Vec<[libc::c_int; 2]> = Vec::with_capacity(4);
+            let mut next_pipe = || -> Result<[libc::c_int; 2], RtErr> {
+                match make_pipe_cloexec() {
+                    Ok(p) => {
+                        opened.push(p);
+                        Ok(p)
+                    }
+                    Err(e) => {
+                        for p in opened.drain(..) {
+                            close_pipe(p);
+                        }
+                        Err(e)
+                    }
+                }
+            };
+            let in_p = next_pipe()?;
+            let out_p = next_pipe()?;
+            let err_p = next_pipe()?;
+            let exec_p = next_pipe()?;
+
+            let pid = unsafe { libc::fork() };
+            if pid < 0 {
+                let err = io::Error::last_os_error();
+                for p in opened {
+                    close_pipe(p);
+                }
+                return Err(RtErr::Io("spawn exec", err));
+            }
+
+            if pid == 0 {
+                unsafe {
+                    let _ = libc::setpgid(0, 0);
+                    libc::close(in_p[1]);
+                    libc::close(out_p[0]);
+                    libc::close(err_p[0]);
+                    libc::close(exec_p[0]);
+
+                    let ir = ensure_above_stdio(in_p[0]);
+                    let ow = ensure_above_stdio(out_p[1]);
+                    let ew = ensure_above_stdio(err_p[1]);
+                    let xw = ensure_above_stdio(exec_p[1]);
+                    set_cloexec(xw);
+
+                    let _ = libc::dup2(ir, 0);
+                    let _ = libc::dup2(ow, 1);
+                    let _ = libc::dup2(ew, 2);
+                    libc::close(ir);
+                    libc::close(ow);
+                    libc::close(ew);
+
+                    libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                    libc::execvp(ptrs[0], ptrs.as_ptr());
+                    let code = io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::ENOENT)
+                        .to_ne_bytes();
+                    let _ = libc::write(xw, code.as_ptr().cast(), code.len());
+                    libc::close(xw);
+                    libc::_exit(127);
+                }
+            }
+
+            unsafe {
+                libc::close(in_p[0]);
+                libc::close(out_p[1]);
+                libc::close(err_p[1]);
+                libc::close(exec_p[1]);
+            }
+
+            let mut errno_bytes = [0u8; 4];
+            let mut got_errno = 0usize;
+            while got_errno < 4 {
+                let n = unsafe {
+                    libc::read(
+                        exec_p[0],
+                        errno_bytes[got_errno..].as_mut_ptr().cast(),
+                        4 - got_errno,
+                    )
+                };
+                if n > 0 {
+                    got_errno += n as usize;
+                } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+                {
+                    break;
+                }
+            }
+            unsafe { libc::close(exec_p[0]) };
+
+            if got_errno == 4 {
+                unsafe {
+                    libc::close(in_p[1]);
+                    libc::close(out_p[0]);
+                    libc::close(err_p[0]);
+                }
+                let _ = reap_child(pid);
+                let child_err = io::Error::from_raw_os_error(i32::from_ne_bytes(errno_bytes));
+                return Err(RtErr::Io("spawn exec", child_err));
+            }
+
+            set_nonblock(in_p[1]);
+            set_nonblock(out_p[0]);
+            set_nonblock(err_p[0]);
+
+            Ok(Self {
+                pid,
+                stdin_fd: Some(in_p[1]),
+                stdout_fd: Some(out_p[0]),
+                stderr_fd: Some(err_p[0]),
+                exit_code: None,
+                reaped: false,
+            })
+        }
+
+        pub(crate) fn stdin_fd(&self) -> Option<libc::c_int> {
+            self.stdin_fd
+        }
+
+        pub(crate) fn stdout_fd(&self) -> Option<libc::c_int> {
+            self.stdout_fd
+        }
+
+        pub(crate) fn stderr_fd(&self) -> Option<libc::c_int> {
+            self.stderr_fd
+        }
+
+        pub(crate) fn close_stdin(&mut self) {
+            if let Some(fd) = self.stdin_fd.take() {
+                unsafe { libc::close(fd) };
+            }
+        }
+
+        pub(crate) fn write_stdin_nonblocking(&mut self, data: &[u8]) -> io::Result<usize> {
+            let Some(fd) = self.stdin_fd else {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "exec stdin closed",
+                ));
+            };
+            if data.is_empty() {
+                return Ok(0);
+            }
+            loop {
+                let n = unsafe {
+                    libc::write(fd, data.as_ptr().cast(), data.len().min(65_536))
+                };
+                if n > 0 {
+                    return Ok(n as usize);
+                }
+                if n == 0 {
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    return Err(err);
+                }
+                self.close_stdin();
+                return Err(err);
+            }
+        }
+
+        fn read_pipe_fd(fd_slot: &mut Option<libc::c_int>, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(fd) = *fd_slot else {
+                return Ok(0);
+            };
+            loop {
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    return Ok(n as usize);
+                }
+                if n == 0 {
+                    if let Some(cfd) = fd_slot.take() {
+                        unsafe { libc::close(cfd) };
+                    }
+                    return Ok(0);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    return Err(err);
+                }
+                if let Some(cfd) = fd_slot.take() {
+                    unsafe { libc::close(cfd) };
+                }
+                return Err(err);
+            }
+        }
+
+        pub(crate) fn read_stdout_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            Self::read_pipe_fd(&mut self.stdout_fd, buf)
+        }
+
+        pub(crate) fn read_stderr_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            Self::read_pipe_fd(&mut self.stderr_fd, buf)
+        }
+
+        pub(crate) fn try_wait(&mut self) -> Option<u32> {
+            if let Some(code) = self.exit_code {
+                return Some(code);
+            }
+            if self.reaped {
+                return Some(1);
+            }
+            let mut status: libc::c_int = 0;
+            loop {
+                let r = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+                if r == self.pid {
+                    self.reaped = true;
+                    let code = if libc::WIFEXITED(status) {
+                        libc::WEXITSTATUS(status) as u32
+                    } else if libc::WIFSIGNALED(status) {
+                        128u32.saturating_add(libc::WTERMSIG(status) as u32)
+                    } else {
+                        1
+                    };
+                    self.exit_code = Some(code);
+                    return Some(code);
+                }
+                if r == 0 {
+                    return None;
+                }
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                self.reaped = true;
+                self.exit_code = Some(1);
+                return Some(1);
+            }
+        }
+    }
+
+    impl Drop for StreamingExecProcess {
+        fn drop(&mut self) {
+            self.close_stdin();
+            if let Some(fd) = self.stdout_fd.take() {
+                unsafe { libc::close(fd) };
+            }
+            if let Some(fd) = self.stderr_fd.take() {
+                unsafe { libc::close(fd) };
+            }
+            if !self.reaped {
+                unsafe {
+                    let _ = libc::kill(-self.pid, libc::SIGKILL);
+                    let _ = libc::kill(self.pid, libc::SIGKILL);
+                }
+                let _ = reap_child(self.pid);
+                self.reaped = true;
+            }
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -729,7 +1039,227 @@ mod exec_sys {
         let status = child.wait().map_err(|e| RtErr::Io("wait exec", e))?;
         Ok((status.code().unwrap_or(1) as u32, stdout_b, stderr_b))
     }
+
+    /// Full-duplex streaming child process handle for non-Unix targets (Windows), using bounded
+    /// `sync_channel` pipe pump threads (total <= 192 KiB) and guaranteed kill+reap on drop.
+    pub(crate) struct StreamingExecProcess {
+        child: std::process::Child,
+        stdin_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+        stdout_rx: Option<mpsc::Receiver<Vec<u8>>>,
+        stdout_cur: Vec<u8>,
+        stdout_off: usize,
+        stderr_rx: Option<mpsc::Receiver<Vec<u8>>>,
+        stderr_cur: Vec<u8>,
+        stderr_off: usize,
+        exit_code: Option<u32>,
+        reaped: bool,
+    }
+
+    impl StreamingExecProcess {
+        #[cold]
+        #[inline(never)]
+        pub(crate) fn spawn(command: &str, restricted: bool) -> Result<Self, RtErr> {
+            let mut cmd = if restricted {
+                let argv = split_safe_argv(command)?;
+                let mut c = Command::new(argv[0]);
+                for a in &argv[1..] {
+                    c.arg(a);
+                }
+                c
+            } else {
+                let mut c = Command::new("cmd.exe");
+                c.arg("/C").arg(command);
+                c
+            };
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| RtErr::Io("spawn exec", e))?;
+            let mut stdin_pipe = child.stdin.take().ok_or("missing exec stdin pipe")?;
+            let mut stdout_pipe = child.stdout.take().ok_or("missing exec stdout pipe")?;
+            let mut stderr_pipe = child.stderr.take().ok_or("missing exec stderr pipe")?;
+
+            let (stdin_tx, stdin_rx) = mpsc::sync_channel::<Vec<u8>>(4);
+            std::thread::spawn(move || {
+                while let Ok(chunk) = stdin_rx.recv() {
+                    if stdin_pipe.write_all(&chunk).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let (stdout_tx, stdout_rx) = mpsc::sync_channel::<Vec<u8>>(4);
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; MAX_TCP_EXT_DATA];
+                loop {
+                    match stdout_pipe.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if stdout_tx.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let (stderr_tx, stderr_rx) = mpsc::sync_channel::<Vec<u8>>(4);
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; MAX_TCP_EXT_DATA];
+                loop {
+                    match stderr_pipe.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if stderr_tx.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Ok(Self {
+                child,
+                stdin_tx: Some(stdin_tx),
+                stdout_rx: Some(stdout_rx),
+                stdout_cur: Vec::new(),
+                stdout_off: 0,
+                stderr_rx: Some(stderr_rx),
+                stderr_cur: Vec::new(),
+                stderr_off: 0,
+                exit_code: None,
+                reaped: false,
+            })
+        }
+
+        pub(crate) fn close_stdin(&mut self) {
+            self.stdin_tx = None;
+        }
+
+        pub(crate) fn write_stdin_nonblocking(&mut self, data: &[u8]) -> io::Result<usize> {
+            let Some(tx) = self.stdin_tx.as_ref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "exec stdin closed",
+                ));
+            };
+            if data.is_empty() {
+                return Ok(0);
+            }
+            let take = data.len().min(MAX_TCP_EXT_DATA);
+            match tx.try_send(data[..take].to_vec()) {
+                Ok(()) => Ok(take),
+                Err(mpsc::TrySendError::Full(_)) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    self.stdin_tx = None;
+                    Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "exec stdin closed",
+                    ))
+                }
+            }
+        }
+
+        fn read_chan_nonblocking(
+            rx_opt: &mut Option<mpsc::Receiver<Vec<u8>>>,
+            cur: &mut Vec<u8>,
+            off: &mut usize,
+            buf: &mut [u8],
+        ) -> io::Result<usize> {
+            if *off < cur.len() {
+                let n = buf.len().min(cur.len() - *off);
+                buf[..n].copy_from_slice(&cur[*off..*off + n]);
+                *off += n;
+                if *off == cur.len() {
+                    cur.clear();
+                    *off = 0;
+                }
+                return Ok(n);
+            }
+            let Some(rx) = rx_opt.as_ref() else {
+                return Ok(0);
+            };
+            match rx.try_recv() {
+                Ok(chunk) => {
+                    let n = buf.len().min(chunk.len());
+                    buf[..n].copy_from_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        *cur = chunk;
+                        *off = n;
+                    }
+                    Ok(n)
+                }
+                Err(mpsc::TryRecvError::Empty) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    *rx_opt = None;
+                    Ok(0)
+                }
+            }
+        }
+
+        pub(crate) fn read_stdout_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            Self::read_chan_nonblocking(
+                &mut self.stdout_rx,
+                &mut self.stdout_cur,
+                &mut self.stdout_off,
+                buf,
+            )
+        }
+
+        pub(crate) fn read_stderr_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            Self::read_chan_nonblocking(
+                &mut self.stderr_rx,
+                &mut self.stderr_cur,
+                &mut self.stderr_off,
+                buf,
+            )
+        }
+
+        pub(crate) fn try_wait(&mut self) -> Option<u32> {
+            if let Some(code) = self.exit_code {
+                return Some(code);
+            }
+            if self.reaped {
+                return Some(1);
+            }
+            match self.child.try_wait() {
+                Ok(Some(st)) => {
+                    self.reaped = true;
+                    let code = st.code().unwrap_or(1) as u32;
+                    self.exit_code = Some(code);
+                    Some(code)
+                }
+                Ok(None) => None,
+                Err(_) => {
+                    self.reaped = true;
+                    self.exit_code = Some(1);
+                    Some(1)
+                }
+            }
+        }
+    }
+
+    impl Drop for StreamingExecProcess {
+        fn drop(&mut self) {
+            self.stdin_tx = None;
+            self.stdout_rx = None;
+            self.stderr_rx = None;
+            if !self.reaped {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                self.reaped = true;
+            }
+        }
+    }
 }
+
+pub(crate) use exec_sys::StreamingExecProcess;
 
 /// R1 + R8: Runs a non-interactive command draining stdout & stderr concurrently via OS pipes
 /// with a strict 16 MiB per-stream capture ceiling (failing closed on overflow, direct argv
@@ -1014,6 +1544,71 @@ impl TcpV2Channel {
             &mut self.pkt_buf,
         )?;
         write_tcp_frame(&mut self.conn, &self.pkt_buf)
+    }
+
+    #[inline(never)]
+    pub fn seal_frame_into(
+        &mut self,
+        frame: &Mote2Frame,
+        compress: bool,
+        wire_out: &mut Vec<u8>,
+    ) -> Result<(), RtErr> {
+        let now_us = self.epoch.elapsed().as_micros() as u64;
+        self.raw_buf.clear();
+        encode_mote2_frame(frame, &mut self.raw_buf);
+        let comp = compress && self.codec.compress_into(&self.raw_buf, &mut self.comp_buf);
+        let wire: &[u8] = if comp { &self.comp_buf } else { &self.raw_buf };
+        self.keys.seal_tcp_packet_policy_into(
+            SealV2Flags {
+                is_server: self.is_server,
+                compressed: comp,
+            },
+            wire,
+            now_us,
+            &mut self.pkt_buf,
+        )?;
+        if self.pkt_buf.is_empty() || self.pkt_buf.len() > MAX_TCP_PACKET {
+            return Err(RtErr::V2(Mote2CryptoError::PacketTooLarge));
+        }
+        wire_out.extend_from_slice(&(self.pkt_buf.len() as u16).to_be_bytes());
+        wire_out.extend_from_slice(&self.pkt_buf);
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub fn seal_exec_data_into(
+        &mut self,
+        req_id: u64,
+        stream: u8,
+        eof: bool,
+        data: &[u8],
+        wire_out: &mut Vec<u8>,
+    ) -> Result<(), RtErr> {
+        debug_assert!(data.len() <= MAX_TCP_EXT_DATA);
+        let now_us = self.epoch.elapsed().as_micros() as u64;
+        self.raw_buf.clear();
+        self.raw_buf.reserve(16 + data.len());
+        self.raw_buf.push(V2_FRAME_EXEC_DATA);
+        encode_varint(&mut self.raw_buf, req_id);
+        self.raw_buf.push(stream);
+        self.raw_buf.push(u8::from(eof));
+        encode_varint(&mut self.raw_buf, data.len() as u64);
+        self.raw_buf.extend_from_slice(data);
+        self.keys.seal_tcp_packet_policy_into(
+            SealV2Flags {
+                is_server: self.is_server,
+                compressed: false,
+            },
+            &self.raw_buf,
+            now_us,
+            &mut self.pkt_buf,
+        )?;
+        if self.pkt_buf.is_empty() || self.pkt_buf.len() > MAX_TCP_PACKET {
+            return Err(RtErr::V2(Mote2CryptoError::PacketTooLarge));
+        }
+        wire_out.extend_from_slice(&(self.pkt_buf.len() as u16).to_be_bytes());
+        wire_out.extend_from_slice(&self.pkt_buf);
+        Ok(())
     }
 
     #[inline(never)]
@@ -1303,6 +1898,189 @@ pub(crate) fn connect_pq_tcp_with_cert(
     ))
 }
 
+pub(crate) fn flush_tcp_tx(
+    conn: &mut TcpStream,
+    tx_buf: &mut Vec<u8>,
+    tx_off: &mut usize,
+) -> io::Result<bool> {
+    let mut progressed = false;
+    while *tx_off < tx_buf.len() {
+        match conn.write(&tx_buf[*tx_off..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "tcp stream write zero",
+                ));
+            }
+            Ok(n) => {
+                *tx_off += n;
+                progressed = true;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if is_would_block(&e) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    if *tx_off == tx_buf.len() {
+        tx_buf.clear();
+        *tx_off = 0;
+    } else if *tx_off >= 16_384 {
+        tx_buf.drain(..*tx_off);
+        *tx_off = 0;
+    }
+    Ok(progressed)
+}
+
+fn flush_tcp_tx_all_nonblocking(
+    conn: &mut TcpStream,
+    tx_buf: &mut Vec<u8>,
+    tx_off: &mut usize,
+    stall_timeout: Duration,
+) -> Result<(), RtErr> {
+    let mut last_progress = Instant::now();
+    while *tx_off < tx_buf.len() {
+        match flush_tcp_tx(conn, tx_buf, tx_off) {
+            Ok(true) => {
+                last_progress = Instant::now();
+            }
+            Ok(false) => {
+                if last_progress.elapsed() >= stall_timeout {
+                    return Err(RtErr::Msg("tcp exec final flush timeout"));
+                }
+                #[cfg(unix)]
+                {
+                    let mut pfd = libc::pollfd {
+                        fd: conn.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let _ = unsafe { libc::poll(&mut pfd, 1, 50) };
+                }
+                #[cfg(not(unix))]
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            Err(e) => return Err(RtErr::Io("tcp send", e)),
+        }
+    }
+    Ok(())
+}
+
+/// Half-close write direction and drain incoming bytes briefly after sending final `ExecExit`
+/// so TCP `close()` does not emit an RST when the peer is still flushing stdin bytes.
+pub(crate) fn graceful_drain_after_exit(conn: &mut TcpStream) {
+    let _ = conn.shutdown(Shutdown::Write);
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut sink = [0u8; 4096];
+    let mut drained = 0usize;
+    while Instant::now() < deadline && drained < 4 * 1024 * 1024 {
+        match conn.read(&mut sink) {
+            Ok(0) => break,
+            Ok(n) => drained = drained.saturating_add(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if is_would_block(&e) => {
+                #[cfg(unix)]
+                {
+                    let rem = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(50) as libc::c_int;
+                    if rem <= 0 {
+                        break;
+                    }
+                    let mut pfd = libc::pollfd {
+                        fd: conn.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let _ = unsafe { libc::poll(&mut pfd, 1, rem) };
+                }
+                #[cfg(not(unix))]
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+enum ExecBackend {
+    Local(StreamingExecProcess),
+    Broker(crate::privsep::BrokerExecStream),
+}
+
+impl ExecBackend {
+    fn spawn(
+        command: &str,
+        restricted: bool,
+        broker: Option<&crate::privsep::ExecBrokerClient>,
+    ) -> Result<Self, RtErr> {
+        match broker {
+            Some(b) => b
+                .spawn_exec_stream_inner(command, restricted)
+                .map(Self::Broker),
+            None => StreamingExecProcess::spawn(command, restricted).map(Self::Local),
+        }
+    }
+
+    fn pump(&mut self) {
+        if let Self::Broker(b) = self {
+            b.pump_io();
+        }
+    }
+
+    fn write_stdin_nonblocking(&mut self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Local(p) => p.write_stdin_nonblocking(data),
+            Self::Broker(b) => b.write_stdin_nonblocking(data),
+        }
+    }
+
+    fn close_stdin(&mut self) {
+        match self {
+            Self::Local(p) => p.close_stdin(),
+            Self::Broker(b) => b.send_stdin_eof(),
+        }
+    }
+
+    fn read_stdout_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Local(p) => p.read_stdout_nonblocking(buf),
+            Self::Broker(b) => b.read_stdout_nonblocking(buf),
+        }
+    }
+
+    fn read_stderr_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Local(p) => p.read_stderr_nonblocking(buf),
+            Self::Broker(b) => b.read_stderr_nonblocking(buf),
+        }
+    }
+
+    fn try_wait(&mut self) -> Option<u32> {
+        match self {
+            Self::Local(p) => p.try_wait(),
+            Self::Broker(b) => b.try_wait(),
+        }
+    }
+
+    fn is_aborted(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            Self::Broker(b) => b.is_aborted(),
+        }
+    }
+
+    fn has_buffered_output(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            Self::Broker(b) => b.has_buffered_output(),
+        }
+    }
+}
+
 #[inline(never)]
 pub(crate) fn serve_tcp_exec_req(
     ch: &mut TcpV2Channel,
@@ -1323,71 +2101,372 @@ pub(crate) fn serve_tcp_exec_req_with_broker(
     restricted: bool,
     broker: Option<&crate::privsep::ExecBrokerClient>,
 ) -> Result<Vec<u8>, RtErr> {
-    let mut stdin_buf = Vec::new();
-    let mut stdin_done = false;
-    let stdin_start = Instant::now();
-    let _ = ch.conn.set_read_timeout(Some(EXEC_IO_TIMEOUT));
+    ignore_sigpipe();
+    let mut backend = ExecBackend::spawn(command, restricted, broker)?;
 
-    while !stdin_done {
-        if stdin_start.elapsed() >= EXEC_IO_TIMEOUT {
-            return Err(RtErr::Msg("exec stdin timeout"));
-        }
-        if ch.pending.is_empty() {
-            match ch.poll_read_nonblocking() {
-                Ok(None) => return Err(RtErr::Msg("unexpected EOF before exec stdin EOF")),
-                Ok(Some(0)) => return Err(RtErr::Msg("exec stdin timeout")),
-                Ok(Some(_)) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        while let Some(p) = ch.pending.pop_front() {
-            match ch.open_pkt(&p)? {
-                Mote2Frame::ExecData {
-                    req_id: rid,
-                    stream: STREAM_STDIN,
-                    eof,
-                    data,
-                } if rid == req_id => {
-                    if stdin_buf.len().saturating_add(data.len()) > MAX_EXEC_CAPTURE_BYTES {
-                        return Err(RtErr::Msg("exec stdin exceeded capture limit"));
+    let _ = ch.conn.set_read_timeout(None);
+    let _ = ch.conn.set_write_timeout(None);
+    let _ = ch.conn.set_nodelay(true);
+    ch.conn
+        .set_nonblocking(true)
+        .map_err(|e| RtErr::Io("tcp nonblocking", e))?;
+
+    let mut tx_buf: Vec<u8> = Vec::with_capacity(32_768);
+    let mut tx_off = 0usize;
+    let mut pending_stdin: Vec<u8> = Vec::with_capacity(32_768);
+    let mut stdin_off = 0usize;
+    let mut client_stdin_eof = false;
+    let mut client_disconnected = false;
+    let mut backend_stdin_closed = false;
+    let mut stdout_eof = false;
+    let mut stderr_eof = false;
+    let mut exit_code: Option<u32> = None;
+    let mut blob_capture: Option<Vec<u8>> = Some(Vec::new());
+    let mut io_chunk = [0u8; MAX_TCP_EXT_DATA];
+    let mut rx_tmp = [0u8; 16_384];
+
+    loop {
+        let mut did_work = false;
+        backend.pump();
+
+        // 1. Flush queued stdin bytes to child/broker non-blockingly.
+        if !backend_stdin_closed {
+            while stdin_off < pending_stdin.len() {
+                match backend.write_stdin_nonblocking(&pending_stdin[stdin_off..]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        stdin_off += n;
+                        did_work = true;
                     }
-                    stdin_buf.extend_from_slice(&data);
-                    if eof {
-                        stdin_done = true;
+                    Err(e) if is_would_block(&e) => break,
+                    Err(_) => {
+                        backend.close_stdin();
+                        backend_stdin_closed = true;
+                        pending_stdin.clear();
+                        stdin_off = 0;
+                        did_work = true;
                         break;
                     }
                 }
-                _ => return Err(RtErr::Msg("unexpected frame during exec stdin")),
+            }
+            if stdin_off == pending_stdin.len() {
+                pending_stdin.clear();
+                stdin_off = 0;
+            } else if stdin_off >= 16_384 {
+                pending_stdin.drain(..stdin_off);
+                stdin_off = 0;
+            }
+            if client_stdin_eof && pending_stdin.is_empty() && !backend_stdin_closed {
+                backend.close_stdin();
+                backend_stdin_closed = true;
+                did_work = true;
+            }
+        }
+
+        // 2. Flush encrypted TX packets to client socket non-blockingly.
+        match flush_tcp_tx(&mut ch.conn, &mut tx_buf, &mut tx_off) {
+            Ok(p) => did_work |= p,
+            Err(_) => {
+                // Client disconnected on write: drop backend to kill & reap child cleanly.
+                return Ok(Vec::new());
+            }
+        }
+
+        // 3. Read & decode client STDIN frames when stdin queue has headroom (or child stdin closed).
+        let can_accept_stdin =
+            backend_stdin_closed || pending_stdin.len().saturating_sub(stdin_off) < MAX_EXEC_STDIN_BUF;
+        if !client_disconnected && can_accept_stdin {
+            for _ in 0..8 {
+                if ch.pending.len() >= 4 {
+                    break;
+                }
+                match poll_tcp_nb(&mut ch.conn, &mut ch.tb, &mut ch.pending, &mut rx_tmp) {
+                    Ok(None) => {
+                        client_disconnected = true;
+                        did_work = true;
+                        break;
+                    }
+                    Ok(Some(0)) => break,
+                    Ok(Some(_)) => did_work = true,
+                    Err(_) => {
+                        client_disconnected = true;
+                        did_work = true;
+                        break;
+                    }
+                }
+            }
+            while backend_stdin_closed
+                || pending_stdin.len().saturating_sub(stdin_off) < MAX_EXEC_STDIN_BUF
+            {
+                let Some(pkt) = ch.pending.pop_front() else {
+                    break;
+                };
+                did_work = true;
+                match ch.open_pkt(&pkt)? {
+                    Mote2Frame::ExecData {
+                        req_id: rid,
+                        stream: STREAM_STDIN,
+                        eof,
+                        data,
+                    } if rid == req_id => {
+                        if !data.is_empty() && !backend_stdin_closed && !client_stdin_eof {
+                            pending_stdin.extend_from_slice(&data);
+                            while stdin_off < pending_stdin.len() {
+                                match backend.write_stdin_nonblocking(&pending_stdin[stdin_off..]) {
+                                    Ok(0) => break,
+                                    Ok(n) => stdin_off += n,
+                                    Err(e) if is_would_block(&e) => break,
+                                    Err(_) => {
+                                        backend.close_stdin();
+                                        backend_stdin_closed = true;
+                                        pending_stdin.clear();
+                                        stdin_off = 0;
+                                        break;
+                                    }
+                                }
+                            }
+                            if stdin_off == pending_stdin.len() {
+                                pending_stdin.clear();
+                                stdin_off = 0;
+                            } else if stdin_off >= 16_384 {
+                                pending_stdin.drain(..stdin_off);
+                                stdin_off = 0;
+                            }
+                        }
+                        if eof {
+                            client_stdin_eof = true;
+                            if pending_stdin.is_empty() && !backend_stdin_closed {
+                                backend.close_stdin();
+                                backend_stdin_closed = true;
+                            }
+                        }
+                    }
+                    _ => return Err(RtErr::Msg("unexpected frame during exec")),
+                }
+            }
+        }
+
+        if client_disconnected {
+            // Client dropped connection before ExecExit: drop backend to kill & reap child!
+            return Ok(Vec::new());
+        }
+
+        // 4. Read child/broker stdout & stderr into bounded encrypted TX buffer.
+        if !stdout_eof && tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_TX_BUF {
+            for _ in 0..8 {
+                if tx_buf.len().saturating_sub(tx_off) >= MAX_EXEC_TX_BUF {
+                    break;
+                }
+                match backend.read_stdout_nonblocking(&mut io_chunk) {
+                    Ok(0) => {
+                        stdout_eof = true;
+                        did_work = true;
+                        ch.seal_exec_data_into(req_id, STREAM_STDOUT, true, &[], &mut tx_buf)?;
+                        break;
+                    }
+                    Ok(n) => {
+                        did_work = true;
+                        if let Some(ref mut cap) = blob_capture {
+                            if cap.len().saturating_add(n) <= MAX_BLOB_SIZE {
+                                cap.extend_from_slice(&io_chunk[..n]);
+                            } else {
+                                blob_capture = None;
+                            }
+                        }
+                        ch.seal_exec_data_into(
+                            req_id,
+                            STREAM_STDOUT,
+                            false,
+                            &io_chunk[..n],
+                            &mut tx_buf,
+                        )?;
+                    }
+                    Err(e) if is_would_block(&e) => break,
+                    Err(_) => {
+                        stdout_eof = true;
+                        did_work = true;
+                        ch.seal_exec_data_into(req_id, STREAM_STDOUT, true, &[], &mut tx_buf)?;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !stderr_eof && tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_TX_BUF {
+            for _ in 0..8 {
+                if tx_buf.len().saturating_sub(tx_off) >= MAX_EXEC_TX_BUF {
+                    break;
+                }
+                match backend.read_stderr_nonblocking(&mut io_chunk) {
+                    Ok(0) => {
+                        stderr_eof = true;
+                        did_work = true;
+                        ch.seal_exec_data_into(req_id, STREAM_STDERR, true, &[], &mut tx_buf)?;
+                        break;
+                    }
+                    Ok(n) => {
+                        did_work = true;
+                        ch.seal_exec_data_into(
+                            req_id,
+                            STREAM_STDERR,
+                            false,
+                            &io_chunk[..n],
+                            &mut tx_buf,
+                        )?;
+                    }
+                    Err(e) if is_would_block(&e) => break,
+                    Err(_) => {
+                        stderr_eof = true;
+                        did_work = true;
+                        ch.seal_exec_data_into(req_id, STREAM_STDERR, true, &[], &mut tx_buf)?;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Flush newly sealed stdout/stderr immediately for low-latency streaming.
+        match flush_tcp_tx(&mut ch.conn, &mut tx_buf, &mut tx_off) {
+            Ok(p) => did_work |= p,
+            Err(_) => return Ok(Vec::new()),
+        }
+
+        if exit_code.is_none() {
+            if let Some(code) = backend.try_wait() {
+                exit_code = Some(code);
+                did_work = true;
+            }
+        }
+
+        if stdout_eof && stderr_eof {
+            if let Some(code) = exit_code {
+                ch.seal_frame_into(
+                    &Mote2Frame::ExecExit {
+                        req_id,
+                        exit_code: code,
+                    },
+                    false,
+                    &mut tx_buf,
+                )?;
+                flush_tcp_tx_all_nonblocking(&mut ch.conn, &mut tx_buf, &mut tx_off, EXEC_IO_TIMEOUT)?;
+                graceful_drain_after_exit(&mut ch.conn);
+                let _ = ch.conn.set_nonblocking(false);
+                return Ok(blob_capture.unwrap_or_default());
+            }
+            if backend.is_aborted() {
+                return Err(RtErr::Msg("privsep exec broker disconnected"));
+            }
+        }
+
+        let has_ready_pending = !ch.pending.is_empty()
+            && (backend_stdin_closed
+                || pending_stdin.len().saturating_sub(stdin_off) < MAX_EXEC_STDIN_BUF);
+        let has_ready_out = backend.has_buffered_output()
+            && tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_TX_BUF;
+
+        if !did_work && !has_ready_pending && !has_ready_out {
+            #[cfg(unix)]
+            {
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: -1,
+                        events: 0,
+                        revents: 0,
+                    };
+                    4
+                ];
+                let mut nfds = 0usize;
+
+                let mut conn_ev = 0i16;
+                if backend_stdin_closed
+                    || pending_stdin.len().saturating_sub(stdin_off) < MAX_EXEC_STDIN_BUF
+                {
+                    conn_ev |= libc::POLLIN;
+                }
+                if tx_off < tx_buf.len() {
+                    conn_ev |= libc::POLLOUT;
+                }
+                if conn_ev != 0 {
+                    pfds[nfds] = libc::pollfd {
+                        fd: ch.conn.as_raw_fd(),
+                        events: conn_ev,
+                        revents: 0,
+                    };
+                    nfds += 1;
+                }
+
+                let tx_room = tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_TX_BUF;
+                match &backend {
+                    ExecBackend::Local(p) => {
+                        if !backend_stdin_closed && stdin_off < pending_stdin.len() {
+                            if let Some(fd) = p.stdin_fd() {
+                                pfds[nfds] = libc::pollfd {
+                                    fd,
+                                    events: libc::POLLOUT,
+                                    revents: 0,
+                                };
+                                nfds += 1;
+                            }
+                        }
+                        if !stdout_eof && tx_room {
+                            if let Some(fd) = p.stdout_fd() {
+                                pfds[nfds] = libc::pollfd {
+                                    fd,
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                };
+                                nfds += 1;
+                            }
+                        }
+                        if !stderr_eof && tx_room {
+                            if let Some(fd) = p.stderr_fd() {
+                                pfds[nfds] = libc::pollfd {
+                                    fd,
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                };
+                                nfds += 1;
+                            }
+                        }
+                    }
+                    ExecBackend::Broker(b) => {
+                        let mut b_ev = 0i16;
+                        if b.wants_rx() {
+                            b_ev |= libc::POLLIN;
+                        }
+                        if b.has_pending_tx()
+                            || (!backend_stdin_closed && stdin_off < pending_stdin.len())
+                        {
+                            b_ev |= libc::POLLOUT;
+                        }
+                        if b_ev != 0 {
+                            pfds[nfds] = libc::pollfd {
+                                fd: b.raw_fd(),
+                                events: b_ev,
+                                revents: 0,
+                            };
+                            nfds += 1;
+                        }
+                    }
+                }
+
+                let timeout_ms = if stdout_eof && stderr_eof && exit_code.is_none() {
+                    5
+                } else {
+                    50
+                };
+                if nfds > 0 {
+                    let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+                } else {
+                    std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
     }
-
-    let (code, stdout_b, stderr_b) = match broker {
-        Some(b) => b
-            .run_exec(command, restricted, &stdin_buf)
-            .map_err(RtErr::Owned)?,
-        None => exec_sys::run_exec_inner(command, restricted, &stdin_buf)?,
-    };
-    for (stream, bytes) in [(STREAM_STDOUT, &stdout_b), (STREAM_STDERR, &stderr_b)] {
-        let mut off = 0usize;
-        while off < bytes.len() {
-            let take = (bytes.len() - off).min(MAX_TCP_EXT_DATA);
-            let eof = off + take >= bytes.len();
-            ch.send_frame(&Mote2Frame::ExecData {
-                req_id,
-                stream,
-                eof,
-                data: bytes[off..off + take].to_vec(),
-            })?;
-            off += take;
-        }
-    }
-    ch.send_frame(&Mote2Frame::ExecExit {
-        req_id,
-        exit_code: code,
-    })?;
-    let _ = ch.conn.flush();
-    Ok(stdout_b)
 }
 
 pub fn run_mote2_tcp_exec_server(
@@ -1408,6 +2487,7 @@ fn run_mote2_tcp_exec_server_inner(
     authorized_clients: Vec<[u8; 32]>,
     trusted_cas: Vec<[u8; 32]>,
 ) -> Result<(), RtErr> {
+    ignore_sigpipe();
     if authorized_clients.is_empty() && trusted_cas.is_empty() {
         return Err(RtErr::V2(Mote2CryptoError::UnauthorizedPeer));
     }
@@ -1438,6 +2518,188 @@ fn run_mote2_tcp_exec_server_inner(
         return serve_tcp_exec_req(&mut ch, req_id, &command, restricted);
     }
     Err(RtErr::Msg("unexpected MOTE/2 exec-serve frame"))
+}
+
+#[cfg(unix)]
+struct WakeReadGuard(libc::c_int);
+
+#[cfg(unix)]
+impl WakeReadGuard {
+    fn fd(&self) -> libc::c_int {
+        self.0
+    }
+
+    fn drain(&self) {
+        let mut sink = [0u8; 64];
+        loop {
+            let n = unsafe { libc::read(self.0, sink.as_mut_ptr().cast(), sink.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WakeReadGuard {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.0) };
+    }
+}
+
+#[cfg(unix)]
+struct WakeWriteGuard(libc::c_int);
+
+#[cfg(unix)]
+impl WakeWriteGuard {
+    fn notify(&self) {
+        let b = [1u8; 1];
+        let _ = unsafe { libc::write(self.0, b.as_ptr().cast(), 1) };
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WakeWriteGuard {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.0) };
+    }
+}
+
+#[cfg(unix)]
+fn make_wake_pipe() -> Option<(WakeReadGuard, WakeWriteGuard)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    for fd in fds {
+        unsafe {
+            let fl = libc::fcntl(fd, libc::F_GETFD);
+            if fl >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+            }
+            let fl2 = libc::fcntl(fd, libc::F_GETFL);
+            if fl2 >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, fl2 | libc::O_NONBLOCK);
+            }
+        }
+    }
+    Some((WakeReadGuard(fds[0]), WakeWriteGuard(fds[1])))
+}
+
+enum StdinChunkMsg {
+    Data(Vec<u8>),
+    Eof,
+    Err,
+}
+
+enum ClientStdinSrc<'a> {
+    Empty,
+    Slice {
+        data: &'a [u8],
+        off: usize,
+    },
+    Channel {
+        rx: mpsc::Receiver<StdinChunkMsg>,
+        pool_tx: mpsc::SyncSender<Vec<u8>>,
+        #[cfg(unix)]
+        wake_r: Option<WakeReadGuard>,
+    },
+}
+
+/// Full-duplex streaming MOTE/2 TCP `exec` client: streams `stdin_reader` (if `Some`) in
+/// `<= MAX_TCP_EXT_DATA` chunks concurrently while delivering `STREAM_STDOUT` and `STREAM_STDERR`
+/// to `stdout_writer` / `stderr_writer` in real time, with bounded memory and zero total stream
+/// size or session wall-clock cap.
+#[allow(clippy::too_many_arguments)]
+pub fn run_mote2_tcp_exec_client_streaming<R, W1, W2>(
+    target_spec: &str,
+    key_path: &str,
+    expected_server_pub: [u8; 32],
+    command: &str,
+    cert_bytes: &[u8],
+    stdin_reader: Option<R>,
+    stdout_writer: W1,
+    stderr_writer: W2,
+) -> Result<u8, String>
+where
+    R: Read + Send + 'static,
+    W1: Write,
+    W2: Write,
+{
+    let stdin_src = match stdin_reader {
+        None => ClientStdinSrc::Empty,
+        Some(mut reader) => {
+            let (data_tx, data_rx) = mpsc::sync_channel::<StdinChunkMsg>(4);
+            let (pool_tx, pool_rx) = mpsc::sync_channel::<Vec<u8>>(4);
+            for _ in 0..4 {
+                let _ = pool_tx.send(vec![0u8; MAX_TCP_EXT_DATA]);
+            }
+            #[cfg(unix)]
+            let (wake_r, wake_w) = match make_wake_pipe() {
+                Some((r, w)) => (Some(r), Some(w)),
+                None => (None, None),
+            };
+            std::thread::spawn(move || {
+                #[cfg(unix)]
+                let wake_w = wake_w;
+                while let Ok(mut buf) = pool_rx.recv() {
+                    if buf.len() != MAX_TCP_EXT_DATA {
+                        buf.resize(MAX_TCP_EXT_DATA, 0);
+                    }
+                    loop {
+                        match reader.read(&mut buf) {
+                            Ok(0) => {
+                                let _ = data_tx.send(StdinChunkMsg::Eof);
+                                #[cfg(unix)]
+                                if let Some(ref w) = wake_w {
+                                    w.notify();
+                                }
+                                return;
+                            }
+                            Ok(n) => {
+                                buf.truncate(n);
+                                if data_tx.send(StdinChunkMsg::Data(buf)).is_err() {
+                                    return;
+                                }
+                                #[cfg(unix)]
+                                if let Some(ref w) = wake_w {
+                                    w.notify();
+                                }
+                                break;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => {
+                                let _ = data_tx.send(StdinChunkMsg::Err);
+                                #[cfg(unix)]
+                                if let Some(ref w) = wake_w {
+                                    w.notify();
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+            ClientStdinSrc::Channel {
+                rx: data_rx,
+                pool_tx,
+                #[cfg(unix)]
+                wake_r,
+            }
+        }
+    };
+
+    run_mote2_tcp_exec_client_duplex(
+        target_spec,
+        key_path,
+        expected_server_pub,
+        command,
+        cert_bytes,
+        stdin_src,
+        stdout_writer,
+        stderr_writer,
+    )
+    .map_err(fmt_rt_err)
 }
 
 pub fn run_mote2_tcp_exec_client(
@@ -1495,6 +2757,40 @@ fn run_mote2_tcp_exec_client_inner(
     stdin_data: &[u8],
     cert_bytes: &[u8],
 ) -> Result<u8, RtErr> {
+    let stdin_src = if stdin_data.is_empty() {
+        ClientStdinSrc::Empty
+    } else {
+        ClientStdinSrc::Slice {
+            data: stdin_data,
+            off: 0,
+        }
+    };
+    run_mote2_tcp_exec_client_duplex(
+        target_spec,
+        key_path,
+        expected_server_pub,
+        command,
+        cert_bytes,
+        stdin_src,
+        io::stdout().lock(),
+        io::stderr().lock(),
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
+    target_spec: &str,
+    key_path: &str,
+    expected_server_pub: [u8; 32],
+    command: &str,
+    cert_bytes: &[u8],
+    mut stdin_src: ClientStdinSrc<'_>,
+    mut out_io: W1,
+    mut err_io: W2,
+) -> Result<u8, RtErr> {
+    ignore_sigpipe();
     let (mut ch, _) = connect_pq_tcp_with_cert(
         target_spec,
         4242,
@@ -1505,61 +2801,244 @@ fn run_mote2_tcp_exec_client_inner(
         cert_bytes,
     )?;
 
-    ch.send_frame(&Mote2Frame::ExecReq {
-        req_id: 1,
-        command: command.to_owned(),
-    })?;
+    let _ = ch.conn.set_read_timeout(None);
+    let _ = ch.conn.set_write_timeout(None);
+    let _ = ch.conn.set_nodelay(true);
+    ch.conn
+        .set_nonblocking(true)
+        .map_err(|e| RtErr::Io("tcp nonblocking", e))?;
 
-    let mut in_off = 0usize;
-    loop {
-        let take = (stdin_data.len() - in_off).min(MAX_TCP_EXT_DATA);
-        let eof = in_off + take >= stdin_data.len();
-        ch.send_frame(&Mote2Frame::ExecData {
+    let mut tx_buf: Vec<u8> = Vec::with_capacity(32_768);
+    let mut tx_off = 0usize;
+    let mut tx_closed = false;
+    let mut stdin_eof = false;
+
+    ch.seal_frame_into(
+        &Mote2Frame::ExecReq {
             req_id: 1,
-            stream: STREAM_STDIN,
-            eof,
-            data: stdin_data[in_off..in_off + take].to_vec(),
-        })?;
-        in_off += take;
-        if eof {
-            break;
-        }
+            command: command.to_owned(),
+        },
+        false,
+        &mut tx_buf,
+    )?;
+    if matches!(stdin_src, ClientStdinSrc::Empty) {
+        ch.seal_exec_data_into(1, STREAM_STDIN, true, &[], &mut tx_buf)?;
+        stdin_eof = true;
+    }
+    if flush_tcp_tx(&mut ch.conn, &mut tx_buf, &mut tx_off).is_err() {
+        tx_closed = true;
+        stdin_eof = true;
+        tx_buf.clear();
+        tx_off = 0;
     }
 
-    let _ = ch.conn.set_read_timeout(None);
-
-    let mut out_io = io::stdout().lock();
-    let mut err_io = io::stderr().lock();
+    let mut rx_tmp = [0u8; 16_384];
     loop {
-        let Some(frame) = ch.recv_frame()? else {
-            return Err(RtErr::Msg("unexpected EOF before ExecExit"));
-        };
-        match frame {
-            Mote2Frame::ExecData {
-                req_id: 1,
-                stream: STREAM_STDOUT,
-                data,
-                ..
-            } => out_io
-                .write_all(&data)
-                .map_err(|e| RtErr::Io("stdout", e))?,
-            Mote2Frame::ExecData {
-                req_id: 1,
-                stream: STREAM_STDERR,
-                data,
-                ..
-            } => err_io
-                .write_all(&data)
-                .map_err(|e| RtErr::Io("stderr", e))?,
-            Mote2Frame::ExecExit {
-                req_id: 1,
-                exit_code,
-            } => {
-                let _ = out_io.flush();
-                let _ = err_io.flush();
-                return Ok(exit_code.min(255) as u8);
+        let mut did_work = false;
+
+        // 1. Pull available stdin chunks into bounded encrypted TX buffer.
+        if !stdin_eof && !tx_closed && tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_TX_BUF {
+            match &mut stdin_src {
+                ClientStdinSrc::Empty => {
+                    ch.seal_exec_data_into(1, STREAM_STDIN, true, &[], &mut tx_buf)?;
+                    stdin_eof = true;
+                    did_work = true;
+                }
+                ClientStdinSrc::Slice { data, off } => {
+                    for _ in 0..8 {
+                        if tx_buf.len().saturating_sub(tx_off) >= MAX_EXEC_TX_BUF {
+                            break;
+                        }
+                        let take = (data.len() - *off).min(MAX_TCP_EXT_DATA);
+                        let eof = *off + take >= data.len();
+                        ch.seal_exec_data_into(
+                            1,
+                            STREAM_STDIN,
+                            eof,
+                            &data[*off..*off + take],
+                            &mut tx_buf,
+                        )?;
+                        *off += take;
+                        did_work = true;
+                        if eof {
+                            stdin_eof = true;
+                            break;
+                        }
+                    }
+                }
+                ClientStdinSrc::Channel {
+                    rx,
+                    pool_tx,
+                    #[cfg(unix)]
+                    wake_r,
+                } => {
+                    #[cfg(unix)]
+                    if let Some(ref w) = wake_r {
+                        w.drain();
+                    }
+                    for _ in 0..8 {
+                        if tx_buf.len().saturating_sub(tx_off) >= MAX_EXEC_TX_BUF {
+                            break;
+                        }
+                        match rx.try_recv() {
+                            Ok(StdinChunkMsg::Data(buf)) => {
+                                ch.seal_exec_data_into(1, STREAM_STDIN, false, &buf, &mut tx_buf)?;
+                                let _ = pool_tx.try_send(buf);
+                                did_work = true;
+                            }
+                            Ok(StdinChunkMsg::Eof | StdinChunkMsg::Err)
+                            | Err(mpsc::TryRecvError::Disconnected) => {
+                                ch.seal_exec_data_into(1, STREAM_STDIN, true, &[], &mut tx_buf)?;
+                                stdin_eof = true;
+                                did_work = true;
+                                break;
+                            }
+                            Err(mpsc::TryRecvError::Empty) => break,
+                        }
+                    }
+                }
             }
-            _ => return Err(RtErr::Msg("unexpected MOTE/2 exec frame")),
+        }
+
+        // 2. Flush encrypted TX bytes to server non-blockingly.
+        if !tx_closed && tx_off < tx_buf.len() {
+            match flush_tcp_tx(&mut ch.conn, &mut tx_buf, &mut tx_off) {
+                Ok(p) => did_work |= p,
+                Err(_) => {
+                    // Server may have exited early & closed write half: keep draining reads!
+                    tx_closed = true;
+                    stdin_eof = true;
+                    tx_buf.clear();
+                    tx_off = 0;
+                    did_work = true;
+                }
+            }
+        }
+
+        // 3. Read encrypted frames from server non-blockingly.
+        let mut rx_eof = false;
+        let mut rx_err: Option<RtErr> = None;
+        for _ in 0..8 {
+            if ch.pending.len() >= 4 {
+                break;
+            }
+            match poll_tcp_nb(&mut ch.conn, &mut ch.tb, &mut ch.pending, &mut rx_tmp) {
+                Ok(None) => {
+                    rx_eof = true;
+                    break;
+                }
+                Ok(Some(0)) => break,
+                Ok(Some(_)) => did_work = true,
+                Err(e) => {
+                    rx_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        // 4. Decode and stream STDOUT / STDERR / ExecExit in real time.
+        let mut out_dirty = false;
+        let mut err_dirty = false;
+        while let Some(pkt) = ch.pending.pop_front() {
+            did_work = true;
+            match ch.open_pkt(&pkt)? {
+                Mote2Frame::ExecData {
+                    req_id: 1,
+                    stream: STREAM_STDOUT,
+                    data,
+                    ..
+                } => {
+                    if !data.is_empty() {
+                        out_io
+                            .write_all(&data)
+                            .map_err(|e| RtErr::Io("stdout", e))?;
+                        out_dirty = true;
+                    }
+                }
+                Mote2Frame::ExecData {
+                    req_id: 1,
+                    stream: STREAM_STDERR,
+                    data,
+                    ..
+                } => {
+                    if !data.is_empty() {
+                        err_io
+                            .write_all(&data)
+                            .map_err(|e| RtErr::Io("stderr", e))?;
+                        err_dirty = true;
+                    }
+                }
+                Mote2Frame::ExecExit {
+                    req_id: 1,
+                    exit_code,
+                } => {
+                    let _ = out_io.flush();
+                    let _ = err_io.flush();
+                    return Ok(exit_code.min(255) as u8);
+                }
+                _ => return Err(RtErr::Msg("unexpected MOTE/2 exec frame")),
+            }
+        }
+        if out_dirty {
+            out_io.flush().map_err(|e| RtErr::Io("stdout", e))?;
+        }
+        if err_dirty {
+            err_io.flush().map_err(|e| RtErr::Io("stderr", e))?;
+        }
+
+        if rx_eof {
+            return Err(RtErr::Msg("unexpected EOF before ExecExit"));
+        }
+        if let Some(e) = rx_err {
+            return Err(e);
+        }
+
+        // 5. Wait efficiently for socket readability/writability or new stdin bytes.
+        let tx_has_room = !stdin_eof
+            && !tx_closed
+            && tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_TX_BUF;
+        if !did_work {
+            #[cfg(unix)]
+            {
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: ch.conn.as_raw_fd(),
+                        events: libc::POLLIN
+                            | if !tx_closed && tx_off < tx_buf.len() {
+                                libc::POLLOUT
+                            } else {
+                                0
+                            },
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: -1,
+                        events: 0,
+                        revents: 0,
+                    },
+                ];
+                let mut nfds: libc::nfds_t = 1;
+                if tx_has_room {
+                    if let ClientStdinSrc::Channel {
+                        wake_r: Some(ref w),
+                        ..
+                    } = stdin_src
+                    {
+                        pfds[1] = libc::pollfd {
+                            fd: w.fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        nfds = 2;
+                    }
+                }
+                let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 50) };
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tx_has_room;
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 }

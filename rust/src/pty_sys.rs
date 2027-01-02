@@ -152,6 +152,7 @@ mod imp {
                     if slave > 2 {
                         libc::close(slave);
                     }
+                    libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                     libc::execvp(c_shell.as_ptr(), ptrs.as_ptr());
                     libc::_exit(127);
                 }

@@ -1,4 +1,4 @@
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -26,10 +26,10 @@ use mote::pairing::{
     PairServerOptions, GRANT_DEFAULT_TTL_SECS, PAIR_DEFAULT_TTL_SECS,
 };
 use mote::mote2_runtime::{
-    bench_pq_handshake_pair, load_authorized_keys_any, load_authorized_keys_full,
+    bench_pq_handshake_pair, ignore_sigpipe, load_authorized_keys_any, load_authorized_keys_full,
     load_identity_any, read_text_file_bounded, run_mote2_benchmark_report,
-    run_mote2_tcp_exec_client_with_options, run_mote2_tcp_exec_server, sort_u64_small,
-    LogicalKnownHostsGuard, MAX_EXEC_CAPTURE_BYTES,
+    run_mote2_tcp_exec_client_streaming, run_mote2_tcp_exec_server, sort_u64_small,
+    LogicalKnownHostsGuard,
 };
 use mote::openssh_compat::{
     append_known_hosts_ed25519_atomic_checked, format_openssh_ed25519_pub,
@@ -222,27 +222,39 @@ fn format_host_port(host: &str, port: u16) -> String {
 
 #[cold]
 #[inline(never)]
-fn read_piped_stdin_bounded() -> Result<Vec<u8>, CliErr> {
-    let stdin = io::stdin();
-    if stdin.is_terminal() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    let mut handle = stdin.lock();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match handle.read(&mut chunk) {
-            Ok(0) => return Ok(out),
-            Ok(n) => {
-                if out.len().saturating_add(n) > MAX_EXEC_CAPTURE_BYTES {
-                    return Err(CliErr::Msg("piped stdin exceeds 16 MiB limit"));
-                }
-                out.extend_from_slice(&chunk[..n]);
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(CliErr::Msg("read stdin failed")),
-        }
-    }
+fn run_cli_exec_streaming(
+    target: &str,
+    key_or_agent: &str,
+    server_pub: [u8; 32],
+    cmd: &str,
+    cert_bytes: &[u8],
+) -> Result<u8, CliErr> {
+    let stdout = io::stdout().lock();
+    let stderr = io::stderr().lock();
+    let code = if io::stdin().is_terminal() {
+        run_mote2_tcp_exec_client_streaming::<io::Empty, _, _>(
+            target,
+            key_or_agent,
+            server_pub,
+            cmd,
+            cert_bytes,
+            None,
+            stdout,
+            stderr,
+        )?
+    } else {
+        run_mote2_tcp_exec_client_streaming(
+            target,
+            key_or_agent,
+            server_pub,
+            cmd,
+            cert_bytes,
+            Some(io::stdin()),
+            stdout,
+            stderr,
+        )?
+    };
+    Ok(code)
 }
 
 #[derive(Default)]
@@ -869,6 +881,7 @@ fn run_forward_resolved(
 #[cold]
 #[inline(never)]
 fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliErr> {
+    ignore_sigpipe();
     let mut udp_bind: Option<SocketAddr> = Some(SocketAddr::from(([0, 0, 0, 0], 4242)));
     let mut tcp_bind: Option<SocketAddr> = Some(SocketAddr::from(([0, 0, 0, 0], 4443)));
     let mut key_path: Option<&str> = None;
@@ -1509,13 +1522,11 @@ fn cmd_ssh_style_default(args: &[String]) -> Result<ExitCode, CliErr> {
             }
             cmd.push_str(part);
         }
-        let stdin_data = read_piped_stdin_bounded()?;
-        run_mote2_tcp_exec_client_with_options(
+        run_cli_exec_streaming(
             &target,
             &r.key_or_agent,
             r.server_pub,
             &cmd,
-            &stdin_data,
             &r.cert_bytes,
         )?
     } else if raw_pty {
@@ -2215,6 +2226,7 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
             Ok(ExitCode::SUCCESS)
         }
         "exec-serve" => {
+            ignore_sigpipe();
             if args.len() < 4 {
                 return Err(CliErr::Msg("usage: mote exec-serve <ip:port> <key> <auth_keys>"));
             }
@@ -2225,6 +2237,7 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
             Ok(ExitCode::SUCCESS)
         }
         "serve" => {
+            ignore_sigpipe();
             if args.len() < 4 {
                 return Err(CliErr::Msg(
                     "usage: mote serve <ip:port> <key> <auth_keys> [shell]",
@@ -2245,13 +2258,11 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
                 ));
             }
             let expected_srv = parse_hex_32(&args[3])?;
-            let stdin_data = read_piped_stdin_bounded()?;
-            let code = run_mote2_tcp_exec_client_with_options(
+            let code = run_cli_exec_streaming(
                 &args[1],
                 &args[2],
                 expected_srv,
                 &args[4],
-                &stdin_data,
                 &[],
             )?;
             Ok(ExitCode::from(code))

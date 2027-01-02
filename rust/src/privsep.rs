@@ -28,8 +28,10 @@ use zeroize::Zeroizing;
 use crate::crypto::random_bytes;
 use crate::daemon::ActiveSlotGuard;
 use crate::mote2_crypto::ct_eq_32;
+use crate::mote2_features::MAX_TCP_EXT_DATA;
 use crate::mote2_runtime::{
-    fmt_rt_err, is_would_block, run_noninteractive_exec_with_stdin, RtErr, MAX_EXEC_CAPTURE_BYTES,
+    fmt_rt_err, graceful_drain_after_exit, ignore_sigpipe, is_would_block,
+    run_noninteractive_exec_with_stdin, RtErr, StreamingExecProcess, MAX_EXEC_CAPTURE_BYTES,
 };
 use crate::pty_sys::{resolve_default_shell, LineMode, PtyExit, PtyProcess};
 
@@ -435,6 +437,7 @@ pub fn apply_strict_worker_sandbox() -> Result<(), String> {
 // ============================================================================
 
 const IPC_MAGIC: &[u8; 4] = b"MPS1";
+const IPC_EXEC_STREAM_MAGIC: &[u8; 4] = b"MPS2";
 const IPC_PTY_MAGIC: &[u8; 4] = b"MPP1";
 const BOOTSTRAP_MAGIC: &[u8; 4] = b"MPB1";
 const MAX_IPC_CMD_LEN: usize = 4096;
@@ -453,6 +456,19 @@ const PTY_MSG_EOF: u8 = 0x84;
 const MAX_PTY_IPC_PAYLOAD: usize = 16_384;
 const MAX_PTY_IPC_TX_BUF: usize = 262_144;
 const MAX_PTY_IPC_IN_BUF: usize = 65_536;
+
+// MPS2 full-duplex streaming exec IPC frame tags (Worker <-> Monitor)
+const EXEC_MSG_STDIN: u8 = 0x01;
+const EXEC_MSG_STDIN_EOF: u8 = 0x02;
+const EXEC_MSG_CLOSE: u8 = 0x03;
+const EXEC_MSG_STDOUT: u8 = 0x81;
+const EXEC_MSG_STDERR: u8 = 0x82;
+const EXEC_MSG_STDOUT_EOF: u8 = 0x83;
+const EXEC_MSG_STDERR_EOF: u8 = 0x84;
+const EXEC_MSG_EXIT: u8 = 0x85;
+const MAX_EXEC_IPC_PAYLOAD: usize = 16_384;
+const MAX_EXEC_IPC_TX_BUF: usize = 131_072;
+const MAX_EXEC_IPC_IN_BUF: usize = 65_536;
 
 fn encode_line_mode(m: LineMode) -> u8 {
     match m {
@@ -798,6 +814,262 @@ impl ManagedPty {
             Self::Local(p) => p.try_wait(),
             Self::Broker(b) => b.try_wait(),
         }
+    }
+}
+
+/// Full-duplex non-blocking streaming `exec` handle inside the sandboxed `--privsep` worker,
+/// backed by a real child process owned by the Monitor over an authenticated loopback `MPS2`
+/// channel. Supports unlimited stream size and bidirectional open-stdin I/O in bounded memory.
+pub struct BrokerExecStream {
+    conn: TcpStream,
+    rx_buf: Vec<u8>,
+    rx_off: usize,
+    out_buf: Vec<u8>,
+    out_off: usize,
+    err_buf: Vec<u8>,
+    err_off: usize,
+    tx_buf: Vec<u8>,
+    tx_off: usize,
+    tx_closed: bool,
+    stdin_eof_sent: bool,
+    stdout_eof: bool,
+    stderr_eof: bool,
+    remote_eof: bool,
+    exit_code: Option<u32>,
+}
+
+impl BrokerExecStream {
+    fn buffered_rx_bytes(&self) -> usize {
+        self.out_buf
+            .len()
+            .saturating_sub(self.out_off)
+            .saturating_add(self.err_buf.len().saturating_sub(self.err_off))
+    }
+
+    pub fn has_buffered_output(&self) -> bool {
+        self.out_off < self.out_buf.len() || self.err_off < self.err_buf.len()
+    }
+
+    pub fn has_pending_tx(&self) -> bool {
+        !self.tx_closed && self.tx_off < self.tx_buf.len()
+    }
+
+    pub fn wants_rx(&self) -> bool {
+        !self.remote_eof && self.buffered_rx_bytes() < MAX_EXEC_IPC_TX_BUF
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.remote_eof && self.exit_code.is_none()
+    }
+
+    #[cfg(unix)]
+    pub fn raw_fd(&self) -> RawFd {
+        self.conn.as_raw_fd()
+    }
+
+    pub fn pump_io(&mut self) {
+        if !self.tx_closed
+            && self.tx_off < self.tx_buf.len()
+            && flush_tx_buf(&mut self.conn, &mut self.tx_buf, &mut self.tx_off).is_err()
+        {
+            // Monitor may have closed write/read after early child exit: stop TX, keep draining RX!
+            self.tx_closed = true;
+            self.tx_buf.clear();
+            self.tx_off = 0;
+        }
+        if self.remote_eof || self.buffered_rx_bytes() >= MAX_EXEC_IPC_TX_BUF {
+            return;
+        }
+        let mut tmp = [0u8; 16_384];
+        for _ in 0..8 {
+            if self.buffered_rx_bytes() >= MAX_EXEC_IPC_TX_BUF {
+                break;
+            }
+            match self.conn.read(&mut tmp) {
+                Ok(0) => {
+                    self.remote_eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    self.rx_buf.extend_from_slice(&tmp[..n]);
+                    if !self.parse_frames() {
+                        self.remote_eof = true;
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if is_would_block(&e) => break,
+                Err(_) => {
+                    self.remote_eof = true;
+                    break;
+                }
+            }
+        }
+        if self.rx_off == self.rx_buf.len() {
+            self.rx_buf.clear();
+            self.rx_off = 0;
+        } else if self.rx_off >= 16_384 {
+            self.rx_buf.drain(..self.rx_off);
+            self.rx_off = 0;
+        }
+    }
+
+    fn parse_frames(&mut self) -> bool {
+        loop {
+            let avail = self.rx_buf.len().saturating_sub(self.rx_off);
+            if avail < 3 {
+                return true;
+            }
+            let tag = self.rx_buf[self.rx_off];
+            let len = u16::from_le_bytes([
+                self.rx_buf[self.rx_off + 1],
+                self.rx_buf[self.rx_off + 2],
+            ]) as usize;
+            if len > MAX_EXEC_IPC_PAYLOAD {
+                return false;
+            }
+            if avail < 3 + len {
+                return true;
+            }
+            let start = self.rx_off + 3;
+            let end = start + len;
+            match tag {
+                EXEC_MSG_STDOUT => {
+                    self.out_buf.extend_from_slice(&self.rx_buf[start..end]);
+                }
+                EXEC_MSG_STDERR => {
+                    self.err_buf.extend_from_slice(&self.rx_buf[start..end]);
+                }
+                EXEC_MSG_STDOUT_EOF if len == 0 => {
+                    self.stdout_eof = true;
+                }
+                EXEC_MSG_STDERR_EOF if len == 0 => {
+                    self.stderr_eof = true;
+                }
+                EXEC_MSG_EXIT if len == 4 => {
+                    let code = u32::from_le_bytes([
+                        self.rx_buf[start],
+                        self.rx_buf[start + 1],
+                        self.rx_buf[start + 2],
+                        self.rx_buf[start + 3],
+                    ]);
+                    self.exit_code = Some(code);
+                    self.stdout_eof = true;
+                    self.stderr_eof = true;
+                }
+                _ => return false,
+            }
+            self.rx_off = end;
+        }
+    }
+
+    pub fn write_stdin_nonblocking(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.pump_io();
+        if self.tx_closed || self.remote_eof || self.stdin_eof_sent {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "privsep exec stream stdin closed",
+            ));
+        }
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let queued = self.tx_buf.len().saturating_sub(self.tx_off);
+        if queued >= MAX_EXEC_IPC_IN_BUF {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let take = bytes
+            .len()
+            .min(MAX_EXEC_IPC_PAYLOAD)
+            .min(MAX_EXEC_IPC_IN_BUF - queued);
+        push_pty_ipc_frame(&mut self.tx_buf, EXEC_MSG_STDIN, &bytes[..take]);
+        if flush_tx_buf(&mut self.conn, &mut self.tx_buf, &mut self.tx_off).is_err() {
+            self.tx_closed = true;
+            self.tx_buf.clear();
+            self.tx_off = 0;
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "privsep exec stream write failed",
+            ));
+        }
+        Ok(take)
+    }
+
+    pub fn send_stdin_eof(&mut self) {
+        if self.stdin_eof_sent || self.tx_closed || self.remote_eof {
+            return;
+        }
+        self.stdin_eof_sent = true;
+        push_pty_ipc_frame(&mut self.tx_buf, EXEC_MSG_STDIN_EOF, &[]);
+        if flush_tx_buf(&mut self.conn, &mut self.tx_buf, &mut self.tx_off).is_err() {
+            self.tx_closed = true;
+            self.tx_buf.clear();
+            self.tx_off = 0;
+        }
+    }
+
+    fn drain_buf(
+        buf_vec: &mut Vec<u8>,
+        off: &mut usize,
+        stream_eof: bool,
+        remote_eof: bool,
+        dst: &mut [u8],
+    ) -> io::Result<usize> {
+        let avail = buf_vec.len().saturating_sub(*off);
+        if avail > 0 {
+            let n = dst.len().min(avail);
+            dst[..n].copy_from_slice(&buf_vec[*off..*off + n]);
+            *off += n;
+            if *off == buf_vec.len() {
+                buf_vec.clear();
+                *off = 0;
+            } else if *off >= 16_384 {
+                buf_vec.drain(..*off);
+                *off = 0;
+            }
+            return Ok(n);
+        }
+        if stream_eof || remote_eof {
+            return Ok(0);
+        }
+        Err(io::Error::from(io::ErrorKind::WouldBlock))
+    }
+
+    pub fn read_stdout_nonblocking(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        self.pump_io();
+        Self::drain_buf(
+            &mut self.out_buf,
+            &mut self.out_off,
+            self.stdout_eof,
+            self.remote_eof,
+            dst,
+        )
+    }
+
+    pub fn read_stderr_nonblocking(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        self.pump_io();
+        Self::drain_buf(
+            &mut self.err_buf,
+            &mut self.err_off,
+            self.stderr_eof,
+            self.remote_eof,
+            dst,
+        )
+    }
+
+    pub fn try_wait(&mut self) -> Option<u32> {
+        self.pump_io();
+        self.exit_code
+    }
+}
+
+impl Drop for BrokerExecStream {
+    fn drop(&mut self) {
+        if self.exit_code.is_none() && !self.remote_eof && !self.tx_closed {
+            push_pty_ipc_frame(&mut self.tx_buf, EXEC_MSG_CLOSE, &[]);
+            let _ = flush_tx_buf(&mut self.conn, &mut self.tx_buf, &mut self.tx_off);
+        }
+        let _ = self.conn.shutdown(Shutdown::Both);
     }
 }
 
@@ -1194,6 +1466,84 @@ impl ExecBrokerClient {
             exit: None,
         })
     }
+
+    /// Open a full-duplex Monitor-owned streaming `exec` session over the authenticated loopback
+    /// `MPS2` channel (unlimited stream size, bidirectional open-stdin I/O, bounded memory).
+    #[cold]
+    #[inline(never)]
+    pub fn spawn_exec_stream(
+        &self,
+        command: &str,
+        restricted: bool,
+    ) -> Result<BrokerExecStream, String> {
+        self.spawn_exec_stream_inner(command, restricted)
+            .map_err(fmt_rt_err)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn spawn_exec_stream_inner(
+        &self,
+        command: &str,
+        restricted: bool,
+    ) -> Result<BrokerExecStream, RtErr> {
+        if !self.addr.ip().is_loopback() || self.addr.port() == 0 {
+            return Err(RtErr::Msg("privsep broker must be loopback"));
+        }
+        let cmd_b = command.as_bytes();
+        if cmd_b.is_empty() || cmd_b.len() > MAX_IPC_CMD_LEN {
+            return Err(RtErr::Msg("invalid privsep exec command length"));
+        }
+        let mut conn = TcpStream::connect_timeout(&self.addr, Duration::from_secs(5))
+            .map_err(|e| RtErr::Io("privsep broker", e))?;
+        let _ = conn.set_nodelay(true);
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = conn.set_write_timeout(Some(Duration::from_secs(15)));
+
+        conn.write_all(IPC_EXEC_STREAM_MAGIC)
+            .and_then(|_| conn.write_all(&*self.token))
+            .and_then(|_| conn.write_all(&[u8::from(restricted)]))
+            .and_then(|_| conn.write_all(&(cmd_b.len() as u32).to_le_bytes()))
+            .and_then(|_| conn.write_all(cmd_b))
+            .and_then(|_| conn.flush())
+            .map_err(|e| RtErr::Io("privsep broker", e))?;
+
+        let mut status = [0u8; 1];
+        conn.read_exact(&mut status)
+            .map_err(|e| RtErr::Io("privsep broker", e))?;
+        if status[0] != 0 {
+            let mut elen = [0u8; 4];
+            conn.read_exact(&mut elen)
+                .map_err(|e| RtErr::Io("privsep broker", e))?;
+            let n = (u32::from_le_bytes(elen) as usize).min(1024);
+            let mut eb = vec![0u8; n];
+            conn.read_exact(&mut eb)
+                .map_err(|e| RtErr::Io("privsep broker", e))?;
+            return Err(RtErr::Owned(String::from_utf8_lossy(&eb).into_owned()));
+        }
+
+        let _ = conn.set_read_timeout(None);
+        let _ = conn.set_write_timeout(None);
+        conn.set_nonblocking(true)
+            .map_err(|e| RtErr::Io("privsep broker", e))?;
+        Ok(BrokerExecStream {
+            conn,
+            rx_buf: Vec::with_capacity(16_384),
+            rx_off: 0,
+            out_buf: Vec::with_capacity(16_384),
+            out_off: 0,
+            err_buf: Vec::with_capacity(4_096),
+            err_off: 0,
+            tx_buf: Vec::with_capacity(16_384),
+            tx_off: 0,
+            tx_closed: false,
+            stdin_eof_sent: false,
+            stdout_eof: false,
+            stderr_eof: false,
+            remote_eof: false,
+            exit_code: None,
+        })
+    }
 }
 
 fn read_exact_deadline(conn: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> bool {
@@ -1273,6 +1623,398 @@ fn handle_exec_broker_req(mut conn: TcpStream, expected_token: &[u8; 32], deadli
             let _ = conn.flush();
         }
         Err(msg) => write_broker_err(&mut conn, &msg),
+    }
+}
+
+fn flush_monitor_exec_in(
+    proc: &mut StreamingExecProcess,
+    pending_in: &mut Vec<u8>,
+    in_off: &mut usize,
+    child_stdin_closed: &mut bool,
+) -> bool {
+    let mut progressed = false;
+    while !*child_stdin_closed && *in_off < pending_in.len() {
+        match proc.write_stdin_nonblocking(&pending_in[*in_off..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                *in_off += n;
+                progressed = true;
+            }
+            Err(e) if is_would_block(&e) => break,
+            Err(_) => {
+                proc.close_stdin();
+                *child_stdin_closed = true;
+                pending_in.clear();
+                *in_off = 0;
+                progressed = true;
+                break;
+            }
+        }
+    }
+    if *in_off == pending_in.len() {
+        pending_in.clear();
+        *in_off = 0;
+    } else if *in_off >= 16_384 {
+        pending_in.drain(..*in_off);
+        *in_off = 0;
+    }
+    progressed
+}
+
+#[cold]
+#[inline(never)]
+fn handle_exec_stream_broker_req(
+    mut conn: TcpStream,
+    expected_token: &[u8; 32],
+    stop: &AtomicBool,
+    deadline: Instant,
+) {
+    let mut hdr = [0u8; 32 + 1 + 4];
+    if !read_exact_deadline(&mut conn, &mut hdr, deadline) {
+        return;
+    }
+    let mut tok = Zeroizing::new([0u8; 32]);
+    tok.copy_from_slice(&hdr[0..32]);
+    if !ct_eq_32(&tok, expected_token) {
+        return;
+    }
+    let restricted = hdr[32] != 0;
+    let cmd_len = u32::from_le_bytes([hdr[33], hdr[34], hdr[35], hdr[36]]) as usize;
+    if cmd_len == 0 || cmd_len > MAX_IPC_CMD_LEN {
+        return;
+    }
+    let mut cmd_b = vec![0u8; cmd_len];
+    if !read_exact_deadline(&mut conn, &mut cmd_b, deadline) {
+        return;
+    }
+    let Ok(cmd) = String::from_utf8(cmd_b) else {
+        return;
+    };
+
+    let mut proc = match StreamingExecProcess::spawn(&cmd, restricted) {
+        Ok(p) => p,
+        Err(e) => {
+            write_broker_err(&mut conn, &fmt_rt_err(e));
+            return;
+        }
+    };
+    if conn.write_all(&[0u8]).and_then(|_| conn.flush()).is_err() {
+        return;
+    }
+    let _ = conn.set_read_timeout(None);
+    let _ = conn.set_write_timeout(None);
+    if conn.set_nonblocking(true).is_err() {
+        return;
+    }
+
+    let mut rx_buf: Vec<u8> = Vec::with_capacity(16_384);
+    let mut rx_off = 0usize;
+    let mut tx_buf: Vec<u8> = Vec::with_capacity(32_768);
+    let mut tx_off = 0usize;
+    let mut pending_in: Vec<u8> = Vec::with_capacity(32_768);
+    let mut in_off = 0usize;
+    let mut tmp = [0u8; 16_384];
+    let mut io_buf = [0u8; MAX_TCP_EXT_DATA];
+
+    let mut stdin_eof_received = false;
+    let mut child_stdin_closed = false;
+    let mut stdout_eof = false;
+    let mut stderr_eof = false;
+    let mut exit_code: Option<u32> = None;
+    let mut exit_sent = false;
+
+    while !stop.load(Ordering::Relaxed) {
+        let mut did_work = flush_monitor_exec_in(
+            &mut proc,
+            &mut pending_in,
+            &mut in_off,
+            &mut child_stdin_closed,
+        );
+        if stdin_eof_received && pending_in.is_empty() && !child_stdin_closed {
+            proc.close_stdin();
+            child_stdin_closed = true;
+            did_work = true;
+        }
+        match flush_tx_buf(&mut conn, &mut tx_buf, &mut tx_off) {
+            Ok(p) => did_work |= p,
+            Err(_) => break,
+        }
+
+        // Read Worker -> Monitor frames when stdin queue has headroom (or child stdin already closed).
+        if child_stdin_closed || pending_in.len().saturating_sub(in_off) < MAX_EXEC_IPC_IN_BUF {
+            let mut closed = false;
+            for _ in 0..8 {
+                if !child_stdin_closed
+                    && pending_in.len().saturating_sub(in_off) >= MAX_EXEC_IPC_IN_BUF
+                {
+                    break;
+                }
+                match conn.read(&mut tmp) {
+                    Ok(0) => {
+                        closed = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        did_work = true;
+                        rx_buf.extend_from_slice(&tmp[..n]);
+                        loop {
+                            let avail = rx_buf.len().saturating_sub(rx_off);
+                            if avail < 3 {
+                                break;
+                            }
+                            let tag = rx_buf[rx_off];
+                            let len = u16::from_le_bytes([
+                                rx_buf[rx_off + 1],
+                                rx_buf[rx_off + 2],
+                            ]) as usize;
+                            if len > MAX_EXEC_IPC_PAYLOAD {
+                                closed = true;
+                                break;
+                            }
+                            if avail < 3 + len {
+                                break;
+                            }
+                            let start = rx_off + 3;
+                            let end = start + len;
+                            match tag {
+                                EXEC_MSG_STDIN => {
+                                    if !child_stdin_closed && !stdin_eof_received && len > 0 {
+                                        pending_in.extend_from_slice(&rx_buf[start..end]);
+                                        did_work |= flush_monitor_exec_in(
+                                            &mut proc,
+                                            &mut pending_in,
+                                            &mut in_off,
+                                            &mut child_stdin_closed,
+                                        );
+                                    }
+                                }
+                                EXEC_MSG_STDIN_EOF if len == 0 => {
+                                    stdin_eof_received = true;
+                                    if pending_in.is_empty() && !child_stdin_closed {
+                                        proc.close_stdin();
+                                        child_stdin_closed = true;
+                                    }
+                                }
+                                EXEC_MSG_CLOSE if len == 0 => {
+                                    closed = true;
+                                    break;
+                                }
+                                _ => {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            rx_off = end;
+                        }
+                        if closed {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if is_would_block(&e) => break,
+                    Err(_) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            if rx_off == rx_buf.len() {
+                rx_buf.clear();
+                rx_off = 0;
+            } else if rx_off >= 16_384 {
+                rx_buf.drain(..rx_off);
+                rx_off = 0;
+            }
+            if closed {
+                break;
+            }
+        }
+
+        // Read child stdout -> Worker frames when TX buffer has headroom.
+        if !stdout_eof && tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_IPC_TX_BUF {
+            for _ in 0..8 {
+                if tx_buf.len().saturating_sub(tx_off) >= MAX_EXEC_IPC_TX_BUF {
+                    break;
+                }
+                match proc.read_stdout_nonblocking(&mut io_buf) {
+                    Ok(0) => {
+                        stdout_eof = true;
+                        did_work = true;
+                        push_pty_ipc_frame(&mut tx_buf, EXEC_MSG_STDOUT_EOF, &[]);
+                        break;
+                    }
+                    Ok(n) => {
+                        did_work = true;
+                        push_pty_ipc_frame(&mut tx_buf, EXEC_MSG_STDOUT, &io_buf[..n]);
+                    }
+                    Err(e) if is_would_block(&e) => break,
+                    Err(_) => {
+                        stdout_eof = true;
+                        did_work = true;
+                        push_pty_ipc_frame(&mut tx_buf, EXEC_MSG_STDOUT_EOF, &[]);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Read child stderr -> Worker frames when TX buffer has headroom.
+        if !stderr_eof && tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_IPC_TX_BUF {
+            for _ in 0..8 {
+                if tx_buf.len().saturating_sub(tx_off) >= MAX_EXEC_IPC_TX_BUF {
+                    break;
+                }
+                match proc.read_stderr_nonblocking(&mut io_buf) {
+                    Ok(0) => {
+                        stderr_eof = true;
+                        did_work = true;
+                        push_pty_ipc_frame(&mut tx_buf, EXEC_MSG_STDERR_EOF, &[]);
+                        break;
+                    }
+                    Ok(n) => {
+                        did_work = true;
+                        push_pty_ipc_frame(&mut tx_buf, EXEC_MSG_STDERR, &io_buf[..n]);
+                    }
+                    Err(e) if is_would_block(&e) => break,
+                    Err(_) => {
+                        stderr_eof = true;
+                        did_work = true;
+                        push_pty_ipc_frame(&mut tx_buf, EXEC_MSG_STDERR_EOF, &[]);
+                        break;
+                    }
+                }
+            }
+        }
+
+        match flush_tx_buf(&mut conn, &mut tx_buf, &mut tx_off) {
+            Ok(p) => did_work |= p,
+            Err(_) => break,
+        }
+
+        if exit_code.is_none() {
+            if let Some(code) = proc.try_wait() {
+                exit_code = Some(code);
+                did_work = true;
+            }
+        }
+
+        if stdout_eof && stderr_eof {
+            if let Some(code) = exit_code {
+                push_pty_ipc_frame(&mut tx_buf, EXEC_MSG_EXIT, &code.to_le_bytes());
+                exit_sent = true;
+                break;
+            }
+        }
+
+        if !did_work {
+            #[cfg(unix)]
+            {
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: -1,
+                        events: 0,
+                        revents: 0,
+                    };
+                    4
+                ];
+                let mut nfds = 0usize;
+
+                let mut conn_ev = 0i16;
+                if child_stdin_closed
+                    || pending_in.len().saturating_sub(in_off) < MAX_EXEC_IPC_IN_BUF
+                {
+                    conn_ev |= libc::POLLIN;
+                }
+                if tx_off < tx_buf.len() {
+                    conn_ev |= libc::POLLOUT;
+                }
+                if conn_ev != 0 {
+                    pfds[nfds] = libc::pollfd {
+                        fd: conn.as_raw_fd(),
+                        events: conn_ev,
+                        revents: 0,
+                    };
+                    nfds += 1;
+                }
+
+                if !child_stdin_closed && in_off < pending_in.len() {
+                    if let Some(fd) = proc.stdin_fd() {
+                        pfds[nfds] = libc::pollfd {
+                            fd,
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        };
+                        nfds += 1;
+                    }
+                }
+                let tx_room = tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_IPC_TX_BUF;
+                if !stdout_eof && tx_room {
+                    if let Some(fd) = proc.stdout_fd() {
+                        pfds[nfds] = libc::pollfd {
+                            fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        nfds += 1;
+                    }
+                }
+                if !stderr_eof && tx_room {
+                    if let Some(fd) = proc.stderr_fd() {
+                        pfds[nfds] = libc::pollfd {
+                            fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        nfds += 1;
+                    }
+                }
+
+                let timeout_ms = if stdout_eof && stderr_eof && exit_code.is_none() {
+                    5
+                } else {
+                    50
+                };
+                if nfds > 0 {
+                    let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+                } else {
+                    std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    if exit_sent {
+        let mut last_progress = Instant::now();
+        while tx_off < tx_buf.len() && last_progress.elapsed() < Duration::from_secs(15) {
+            match flush_tx_buf(&mut conn, &mut tx_buf, &mut tx_off) {
+                Ok(true) => last_progress = Instant::now(),
+                Ok(false) => {
+                    #[cfg(unix)]
+                    {
+                        let mut pfd = libc::pollfd {
+                            fd: conn.as_raw_fd(),
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        };
+                        let _ = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        graceful_drain_after_exit(&mut conn);
+    } else {
+        // Explicit drop guarantees child kill+reap before releasing the connection.
+        drop(proc);
+        let _ = conn.shutdown(Shutdown::Both);
     }
 }
 
@@ -1604,6 +2346,12 @@ fn handle_broker_conn(
             return;
         };
         handle_exec_broker_req(conn, expected_token, deadline);
+    } else if &magic == IPC_EXEC_STREAM_MAGIC {
+        let Some(_exec_slot) = ActiveSlotGuard::try_acquire(exec_active, MAX_BROKER_CONNS) else {
+            write_broker_err(&mut conn, "privsep exec broker concurrency limit reached");
+            return;
+        };
+        handle_exec_stream_broker_req(conn, expected_token, stop, deadline);
     } else if &magic == IPC_PTY_MAGIC {
         let Some(_pty_slot) = ActiveSlotGuard::try_acquire(pty_active, MAX_BROKER_PTYS) else {
             write_broker_err(&mut conn, "privsep pty broker concurrency limit reached");
@@ -1638,6 +2386,7 @@ fn spawn_privsep_broker_inner(
     stop: Arc<AtomicBool>,
     monitor_shell: String,
 ) -> Result<(ExecBrokerClient, std::thread::JoinHandle<()>), RtErr> {
+    ignore_sigpipe();
     let token = Zeroizing::new(random_bytes::<32>()?);
     let listener =
         TcpListener::bind("127.0.0.1:0").map_err(|e| RtErr::Io("privsep broker bind", e))?;
