@@ -971,21 +971,7 @@ fn split_unix_fwd_spec(spec: &str) -> Option<(&str, &str)> {
 #[cold]
 #[inline(never)]
 fn parse_fwd_spec(spec: &str) -> Result<(String, u16, String, u16), CliErr> {
-    let mut it = spec.split(':');
-    let a = it.next().ok_or("invalid forward spec")?;
-    let b = it.next().ok_or("invalid forward spec")?;
-    let c = it.next().ok_or("invalid forward spec")?;
-    let (bind_ip, bind_p_s, dst_h, dst_p_s) = match (it.next(), it.next()) {
-        (None, _) => ("127.0.0.1", a, b, c),
-        (Some(d), None) => (a, b, c, d),
-        _ => return Err(CliErr::Msg("forward spec must be [bind_ip:]port:dst_host:dst_port")),
-    };
-    let bind_p = parse_u16_arg(bind_p_s)?;
-    let dst_p = parse_u16_arg(dst_p_s)?;
-    if bind_ip.is_empty() || dst_h.is_empty() || dst_p == 0 {
-        return Err(CliErr::Msg("invalid forward spec"));
-    }
-    Ok((bind_ip.to_owned(), bind_p, dst_h.to_owned(), dst_p))
+    mote::openssh_compat::parse_fwd_spec(spec).map_err(CliErr::Msg)
 }
 
 fn split_remote_cp_spec(arg: &str) -> Option<(String, String)> {
@@ -1536,6 +1522,15 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
         }
         if let Some(ref u) = auth_cmd_user {
             mote::openssh_compat::validate_target_os_user(u, allow_root_users)?;
+        }
+        #[cfg(unix)]
+        if run_as_user.is_none() && !is_privsep_worker {
+            let euid = unsafe { libc::geteuid() };
+            mote::v03_ops::validate_auth_cmd_root_policy(
+                euid,
+                auth_cmd_user.as_deref(),
+                allow_root_users,
+            )?;
         }
         Some(AuthCmdConfig {
             command: cmd_path,

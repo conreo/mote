@@ -362,11 +362,183 @@ pub struct CachedAuthCmdEntry {
 
 pub type SharedAuthCmdCache = Arc<Mutex<HashMap<[u8; 32], CachedAuthCmdEntry>>>;
 
+/// Enforce fail-closed root policy for `--authorized-keys-command`:
+/// when running as UID 0 without `--allow-root-users`, `--authorized-keys-command-user`
+/// MUST be explicitly specified so the external helper does not run as root by default.
+pub fn validate_auth_cmd_root_policy(
+    euid: u32,
+    user: Option<&str>,
+    allow_root_users: bool,
+) -> Result<(), String> {
+    if euid == 0 && !allow_root_users && user.is_none() {
+        return Err(
+            "--authorized-keys-command-user is required when running as root without --allow-root-users"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[cold]
+#[inline(never)]
+fn fstat_auth_fd(fd: libc::c_int) -> Result<libc::stat, String> {
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(format!(
+            "authorized-keys-command fstat: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(st)
+}
+
+/// Strictly walk every directory component from `/` with `openat(..., O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)`
+/// and open the final executable script with `O_NOFOLLOW | O_CLOEXEC`, returning the anchored FD.
+/// Rejects relative paths, `.`/`..`, symlinked ancestors or target, untrusted owners, and any
+/// group- or world-writable ancestor directory (except a single root-owned sticky system dir like `/tmp`)
+/// or group-/world-writable script.
+#[cfg(unix)]
+#[cold]
+#[inline(never)]
+pub(crate) fn open_validated_auth_command_fd(path: &Path) -> Result<File, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::path::Component;
+
+    let raw_bytes = path.as_os_str().as_bytes();
+    if raw_bytes.is_empty() || !path.is_absolute() || raw_bytes.ends_with(b"/") {
+        return Err("authorized-keys-command must be an absolute path".to_owned());
+    }
+
+    let mut comps: Vec<CString> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(seg) => {
+                let c = CString::new(seg.as_bytes()).map_err(|_| {
+                    "invalid NUL byte in authorized-keys-command path".to_owned()
+                })?;
+                comps.push(c);
+            }
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err(
+                    "authorized-keys-command path must not contain '.' or '..' components"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    if comps.is_empty() {
+        return Err("authorized-keys-command must be a regular file".to_owned());
+    }
+
+    let euid = unsafe { libc::geteuid() };
+    let root_fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(format!(
+            "authorized-keys-command open '/': {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let mut dir_file = unsafe { File::from_raw_fd(root_fd) };
+    let mut seen_sticky_root = false;
+
+    let check_dir_fd = |fd: libc::c_int, seen_sticky: &mut bool| -> Result<(), String> {
+        let st = fstat_auth_fd(fd)?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err("authorized-keys-command ancestor is not a directory".to_owned());
+        }
+        if st.st_uid != 0 && st.st_uid != euid {
+            return Err(
+                "authorized-keys-command ancestor directory has untrusted owner".to_owned(),
+            );
+        }
+        let is_sticky_root = st.st_uid == 0 && (st.st_mode & 0o1000) != 0;
+        if (st.st_mode & 0o022) != 0 {
+            if is_sticky_root && !*seen_sticky {
+                *seen_sticky = true;
+            } else {
+                return Err(
+                    "authorized-keys-command ancestor directory must not be group- or world-writable"
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(())
+    };
+
+    check_dir_fd(dir_file.as_raw_fd(), &mut seen_sticky_root)?;
+
+    let dir_count = comps.len() - 1;
+    for comp in &comps[..dir_count] {
+        let next_fd = unsafe {
+            libc::openat(
+                dir_file.as_raw_fd(),
+                comp.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            return Err(format!(
+                "authorized-keys-command ancestor openat (O_NOFOLLOW): {}",
+                io::Error::last_os_error()
+            ));
+        }
+        dir_file = unsafe { File::from_raw_fd(next_fd) };
+        check_dir_fd(dir_file.as_raw_fd(), &mut seen_sticky_root)?;
+    }
+
+    let file_comp = &comps[dir_count];
+    let file_fd = unsafe {
+        libc::openat(
+            dir_file.as_raw_fd(),
+            file_comp.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if file_fd < 0 {
+        return Err(format!(
+            "authorized-keys-command openat (O_NOFOLLOW): {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let file = unsafe { File::from_raw_fd(file_fd) };
+    let st = fstat_auth_fd(file.as_raw_fd())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(
+            "authorized-keys-command must be a regular file (symlinks rejected)".to_owned(),
+        );
+    }
+    if st.st_uid != 0 && st.st_uid != euid {
+        return Err("authorized-keys-command has untrusted owner".to_owned());
+    }
+    if (st.st_mode & 0o022) != 0 {
+        return Err("authorized-keys-command must not be group- or world-writable".to_owned());
+    }
+    if (st.st_mode & 0o111) == 0 {
+        return Err("authorized-keys-command must have executable bit set".to_owned());
+    }
+    unsafe {
+        let fl = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
+        if fl >= 0 && (fl & libc::O_NONBLOCK) != 0 {
+            let _ = libc::fcntl(file.as_raw_fd(), libc::F_SETFL, fl & !libc::O_NONBLOCK);
+        }
+    }
+    Ok(file)
+}
+
 /// Strictly validate `--authorized-keys-command` before EVERY execution:
-/// - Must be an absolute path
-/// - Must be a regular file (not a symlink; verified with `lstat` + `O_NOFOLLOW` + `fstat` on Unix)
-/// - Must NOT be world-writable (and on Unix, not group-writable if owned by root)
-/// - Executable bit must be set (on Unix)
+/// - Must be an absolute path with no `.` or `..` components
+/// - On Unix: every ancestor directory and the script itself are traversed via `openat(..., O_NOFOLLOW)`
+///   and verified via `fstat` (no symlinks, owner must be root or euid, no group/world write except a
+///   single root-owned sticky system dir like `/tmp`, regular file with executable bit set).
 #[cold]
 #[inline(never)]
 pub fn validate_authorized_keys_command(path: &Path) -> Result<(), String> {
@@ -375,38 +547,7 @@ pub fn validate_authorized_keys_command(path: &Path) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-        let lmeta = fs::symlink_metadata(path)
-            .map_err(|e| format!("authorized-keys-command lstat: {e}"))?;
-        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
-            return Err(
-                "authorized-keys-command must be a regular file (symlinks rejected)".to_owned(),
-            );
-        }
-        let f = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(|e| format!("authorized-keys-command open (O_NOFOLLOW): {e}"))?;
-        let fmeta = f
-            .metadata()
-            .map_err(|e| format!("authorized-keys-command fstat: {e}"))?;
-        if !fmeta.is_file() || lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
-            return Err("authorized-keys-command failed regular-file identity check".to_owned());
-        }
-        let mode = fmeta.permissions().mode();
-        if (mode & 0o002) != 0 {
-            return Err("authorized-keys-command must not be world-writable".to_owned());
-        }
-        if fmeta.uid() == 0 && (mode & 0o020) != 0 {
-            return Err(
-                "root-owned authorized-keys-command must not be group-writable".to_owned(),
-            );
-        }
-        if (mode & 0o111) == 0 {
-            return Err("authorized-keys-command must have executable bit set".to_owned());
-        }
-        Ok(())
+        open_validated_auth_command_fd(path).map(|_| ())
     }
     #[cfg(not(unix))]
     {
@@ -429,8 +570,9 @@ pub fn validate_authorized_keys_command(path: &Path) -> Result<(), String> {
 }
 
 /// Execute `--authorized-keys-command <path> <client_pubkey_hex>` directly (NO shell),
-/// with strict pre-execution security validation, clean minimal env (`MOTE_AUTH_FINGERPRINT`),
-/// hard 5-second timeout, and bounded stdout (`<= 256 KiB`). Fails closed on non-zero exit.
+/// with strict pre-execution security validation, zero-TOCTOU `fexecve` on Linux/Android,
+/// clean minimal env (`MOTE_AUTH_FINGERPRINT`), hard 5-second timeout, and bounded stdout
+/// (`<= 256 KiB`). Fails closed on non-zero exit or root default without `--authorized-keys-command-user`.
 #[cold]
 #[inline(never)]
 pub fn execute_authorized_keys_command(
@@ -438,7 +580,6 @@ pub fn execute_authorized_keys_command(
     client_pub: &[u8; 32],
     allow_root_users: bool,
 ) -> Result<Vec<u8>, String> {
-    validate_authorized_keys_command(&cfg.command)?;
     let pub_hex = crate::varint::hex_encode(client_pub);
     let fp = format_openssh_fingerprint_sha256(client_pub);
 
@@ -446,6 +587,17 @@ pub fn execute_authorized_keys_command(
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::AsRawFd;
+
+        let euid = unsafe { libc::geteuid() };
+        validate_auth_cmd_root_policy(euid, cfg.user.as_deref(), allow_root_users)?;
+        let cmd_file = open_validated_auth_command_fd(&cfg.command)?;
+        let cmd_raw_fd = cmd_file.as_raw_fd();
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let (expected_dev, expected_ino) = {
+            let st = fstat_auth_fd(cmd_raw_fd)?;
+            (st.st_dev, st.st_ino)
+        };
 
         let user_creds = match cfg.user {
             Some(ref u) => Some(
@@ -551,6 +703,10 @@ pub fn execute_authorized_keys_command(
                 let ow = ensure_above_stdio(out_p[1]);
                 let xw = ensure_above_stdio(exec_p[1]);
                 set_cloexec(xw);
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let cfd = ensure_above_stdio(cmd_raw_fd);
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                let _ = cmd_raw_fd;
 
                 let dn_r = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
                 if dn_r > 0 {
@@ -574,7 +730,30 @@ pub fn execute_authorized_keys_command(
                         libc::_exit(126);
                     }
                 }
-                libc::execve(cmd_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    let cfl = libc::fcntl(cfd, libc::F_GETFD);
+                    if cfl >= 0 {
+                        let _ = libc::fcntl(cfd, libc::F_SETFD, cfl & !libc::FD_CLOEXEC);
+                    }
+                    libc::fexecve(cfd, argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                {
+                    let mut cur_st: libc::stat = core::mem::zeroed();
+                    if libc::lstat(cmd_c.as_ptr(), &mut cur_st) != 0
+                        || cur_st.st_dev != expected_dev
+                        || cur_st.st_ino != expected_ino
+                        || (cur_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                        || (cur_st.st_mode & 0o022) != 0
+                    {
+                        let code = libc::EACCES.to_ne_bytes();
+                        let _ = libc::write(xw, code.as_ptr().cast(), code.len());
+                        libc::close(xw);
+                        libc::_exit(126);
+                    }
+                    libc::execve(cmd_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                }
                 let code = io::Error::last_os_error()
                     .raw_os_error()
                     .unwrap_or(libc::ENOENT)
@@ -629,6 +808,7 @@ pub fn execute_authorized_keys_command(
             }
         }
         unsafe { libc::close(exec_p[0]) };
+        drop(cmd_file);
 
         if got_errno == 4 {
             unsafe { libc::close(out_p[0]) };
@@ -741,6 +921,7 @@ pub fn execute_authorized_keys_command(
     #[cfg(not(unix))]
     {
         use std::process::{Command, Stdio};
+        validate_authorized_keys_command(&cfg.command)?;
         if let Some(ref u) = cfg.user {
             crate::pty_sys::validate_target_user_access(u, allow_root_users)
                 .map_err(|e| format!("authorized-keys-command-user: {e}"))?;
@@ -938,6 +1119,9 @@ pub(crate) fn policy_allows_active_session(
     policy: Option<&KeyPolicy>,
     required_cap: u32,
     fwd_target: Option<(&str, u16)>,
+    exec_command: Option<&str>,
+    is_unix_fwd: bool,
+    is_agent_fwd: bool,
 ) -> bool {
     if let Some(p) = policy {
         if (required_cap & p.cap_deny_mask()) != 0 {
@@ -947,6 +1131,21 @@ pub(crate) fn policy_allows_active_session(
             if !p.allows_forward_target(host, port) {
                 return false;
             }
+        }
+        if let Some(cmd) = exec_command {
+            if let Some(ref prefix) = p.command {
+                if crate::mote2_crypto::authorize_capability(CAP_EXEC, CAP_EXEC, prefix, cmd)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        if is_unix_fwd && (!p.permit_open.is_empty() || p.no_port_forwarding) {
+            return false;
+        }
+        if is_agent_fwd && p.no_agent_forwarding {
+            return false;
         }
     }
     true
@@ -1028,19 +1227,56 @@ pub(crate) fn is_session_still_authorized_with_policy(
     fwd_target: Option<(&str, u16)>,
     last_epoch: &mut u64,
 ) -> bool {
+    is_session_still_authorized_full(
+        store,
+        id,
+        required_cap,
+        fwd_target,
+        None,
+        false,
+        false,
+        last_epoch,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_session_still_authorized_full(
+    store: &SharedAuthStore,
+    id: &SessionAuthIdentity,
+    required_cap: u32,
+    fwd_target: Option<(&str, u16)>,
+    exec_command: Option<&str>,
+    is_unix_fwd: bool,
+    is_agent_fwd: bool,
+    last_epoch: &mut u64,
+) -> bool {
     if current_reload_epoch() == *last_epoch {
         return true;
     }
-    is_session_still_authorized_slow(store, id, required_cap, fwd_target, last_epoch)
+    is_session_still_authorized_slow(
+        store,
+        id,
+        required_cap,
+        fwd_target,
+        exec_command,
+        is_unix_fwd,
+        is_agent_fwd,
+        last_epoch,
+    )
 }
 
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn is_session_still_authorized_slow(
     store: &SharedAuthStore,
     id: &SessionAuthIdentity,
     required_cap: u32,
     fwd_target: Option<(&str, u16)>,
+    exec_command: Option<&str>,
+    is_unix_fwd: bool,
+    is_agent_fwd: bool,
     last_epoch: &mut u64,
 ) -> bool {
     let (static_ok, policy_ok, has_auth_cmd, store_epoch) = {
@@ -1053,6 +1289,9 @@ fn is_session_still_authorized_slow(
                 find_key_policy(&g.key_policies, id),
                 required_cap,
                 fwd_target,
+                exec_command,
+                is_unix_fwd,
+                is_agent_fwd,
             )
         } else {
             false
@@ -1082,6 +1321,9 @@ fn is_session_still_authorized_slow(
                     find_key_policy(&parsed.key_policies, id),
                     required_cap,
                     fwd_target,
+                    exec_command,
+                    is_unix_fwd,
+                    is_agent_fwd,
                 )
         }
         Err(_) => false,
@@ -1103,6 +1345,9 @@ pub(crate) struct SessionRevocationGuard<'a> {
     pub detail: String,
     required_cap: u32,
     fwd_target: Option<(String, u16)>,
+    exec_command: Option<String>,
+    is_unix_fwd: bool,
+    is_agent_fwd: bool,
     revoked_logged: bool,
 }
 
@@ -1129,6 +1374,9 @@ impl<'a> SessionRevocationGuard<'a> {
             detail,
             required_cap: 0,
             fwd_target: None,
+            exec_command: None,
+            is_unix_fwd: false,
+            is_agent_fwd: false,
             revoked_logged: false,
         }
     }
@@ -1145,17 +1393,86 @@ impl<'a> SessionRevocationGuard<'a> {
         self.fwd_target = Some((host, port));
     }
 
+    pub fn set_exec_command(&mut self, cmd: String) {
+        self.exec_command = Some(cmd);
+    }
+
+    pub fn set_is_unix_fwd(&mut self) {
+        self.is_unix_fwd = true;
+    }
+
+    pub fn set_is_agent_fwd(&mut self) {
+        self.is_agent_fwd = true;
+    }
+
+    pub fn store_reload_epoch(&self) -> u64 {
+        self.auth_store
+            .read()
+            .map(|g| g.reloaded_epoch)
+            .unwrap_or_else(|_| current_reload_epoch())
+    }
+
+    pub fn mark_revoked(&mut self) {
+        if !self.revoked_logged {
+            self.record_revoked();
+        }
+    }
+
+    /// Query the live `AuthStore` (and `--authorized-keys-command` if configured) for `self.identity`.
+    /// Returns `None` if revoked (or store poisoned), or `Some((effective_caps, live_policy))`
+    /// where `effective_caps = base_caps & !live_policy.cap_deny_mask()`.
+    #[inline(never)]
+    pub fn live_policy_and_caps(&self, base_caps: u32) -> Option<(u32, KeyPolicy)> {
+        let (static_ok, static_policy, has_auth_cmd) = {
+            let Ok(g) = self.auth_store.read() else {
+                return None;
+            };
+            let s_ok = auth_store_allows_identity(&g, self.identity);
+            let pol = if s_ok {
+                find_key_policy(&g.key_policies, self.identity).cloned()
+            } else {
+                None
+            };
+            (s_ok, pol, g.auth_cmd.is_some())
+        };
+        if static_ok {
+            let live_policy = static_policy.unwrap_or_default();
+            let effective_caps = base_caps & !live_policy.cap_deny_mask();
+            return Some((effective_caps, live_policy));
+        }
+        if !has_auth_cmd {
+            return None;
+        }
+        let client_pub = match self.identity {
+            SessionAuthIdentity::Ed25519(pk) => *pk,
+            SessionAuthIdentity::SkEd25519 { pub_key, .. } => *pub_key,
+            SessionAuthIdentity::CaCert { .. } => return None,
+        };
+        let parsed = resolve_dynamic_auth_for_key(self.auth_store, &client_pub).ok()?;
+        if !auth_slices_allow_identity(&parsed.ed_keys, &parsed.sk_keys, &[], self.identity) {
+            return None;
+        }
+        let live_policy = find_key_policy(&parsed.key_policies, self.identity)
+            .cloned()
+            .unwrap_or_default();
+        let effective_caps = base_caps & !live_policy.cap_deny_mask();
+        Some((effective_caps, live_policy))
+    }
+
     #[inline]
     pub fn is_revoked(&mut self) -> bool {
         if self.revoked_logged {
             return true;
         }
         let fwd_ref = self.fwd_target.as_ref().map(|(h, p)| (h.as_str(), *p));
-        if is_session_still_authorized_with_policy(
+        if is_session_still_authorized_full(
             self.auth_store,
             self.identity,
             self.required_cap,
             fwd_ref,
+            self.exec_command.as_deref(),
+            self.is_unix_fwd,
+            self.is_agent_fwd,
             &mut self.last_checked_epoch,
         ) {
             return false;
