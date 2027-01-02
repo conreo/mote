@@ -14,7 +14,8 @@ use mote::collab::{
 };
 use mote::crypto::IdentityKey;
 use mote::daemon::{
-    run_cp_dir_download, run_cp_dir_upload, run_cp_download_with_cert, run_cp_upload_with_cert,
+    run_cp_dir_download, run_cp_dir_upload, run_cp_download_resume_with_cert,
+    run_cp_download_with_cert, run_cp_upload_resume_with_cert, run_cp_upload_with_cert,
     run_daemon_with_options, run_live_tcp_client_with_cert, run_local_port_forward_with_cert,
     run_remote_port_forward_with_cert, DaemonConfig, DaemonOptions,
 };
@@ -26,7 +27,7 @@ use mote::pairing::{
     PairServerOptions, GRANT_DEFAULT_TTL_SECS, PAIR_DEFAULT_TTL_SECS,
 };
 use mote::mote2_runtime::{
-    bench_pq_handshake_pair, load_authorized_keys_any, load_authorized_keys_full,
+    bench_pq_handshake_pair, load_authorized_keys_any, load_authorized_keys_with_users,
     load_identity_any, read_text_file_bounded, run_mote2_benchmark_report,
     run_mote2_tcp_exec_client_with_options, run_mote2_tcp_exec_server, sort_u64_small,
     LogicalKnownHostsGuard, MAX_EXEC_CAPTURE_BYTES,
@@ -40,7 +41,7 @@ use mote::openssh_compat::{
     OpenSshError,
 };
 use mote::privsep::{
-    read_privsep_bootstrap_from_stdin, spawn_privsep_broker, spawn_privsep_worker,
+    read_privsep_bootstrap_from_stdin, spawn_privsep_broker_with_options, spawn_privsep_worker,
 };
 use mote::pty_sys::resolve_default_shell;
 use mote::runtime::{
@@ -878,6 +879,7 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
     let mut run_as_user: Option<String> = None;
     let mut sandbox = false;
     let mut privsep = false;
+    let mut allow_root_users = false;
     let mut shell = resolve_default_shell();
 
     let usage = "usage: mote daemon --host-key <f> [--auth <f>] [--trusted-ca <f>]";
@@ -905,6 +907,10 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
             }
             "--privsep" => {
                 privsep = true;
+                i += 1;
+            }
+            "--allow-root-users" => {
+                allow_root_users = true;
                 i += 1;
             }
             "--shell" => shell = next_opt(args, &mut i)?.to_owned(),
@@ -939,7 +945,8 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
     if privsep && !is_privsep_worker {
         apply_process_hardening(false)?;
         let stop = Arc::new(AtomicBool::new(false));
-        let (broker_client, broker_h) = spawn_privsep_broker(stop.clone(), shell.clone())?;
+        let (broker_client, broker_h) =
+            spawn_privsep_broker_with_options(stop.clone(), shell.clone(), allow_root_users)?;
         let code = spawn_privsep_worker(args, &broker_client)?;
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = broker_h.join();
@@ -953,9 +960,12 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
     };
 
     let srv_id = load_identity_any(kp)?;
-    let (auth, auth_sk) = match auth_path {
-        Some(ap) => load_authorized_keys_full(ap)?,
-        None => (Vec::new(), Vec::new()),
+    let (auth, auth_sk, key_users) = match auth_path {
+        Some(ap) => {
+            let parsed = load_authorized_keys_with_users(ap, allow_root_users)?;
+            (parsed.ed_keys, parsed.sk_keys, parsed.key_users)
+        }
+        None => (Vec::new(), Vec::new(), Vec::new()),
     };
     let cas = match ca_path {
         Some(cp) => load_authorized_keys_any(cp)?,
@@ -973,6 +983,8 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
         },
         DaemonOptions {
             authorized_sk_clients: auth_sk,
+            key_users,
+            allow_root_users,
             auth_path: auth_path.map(PathBuf::from),
             ca_path: ca_path.map(PathBuf::from),
             audit_log_path,
@@ -1129,6 +1141,7 @@ fn cmd_blob(args: &[String]) -> Result<ExitCode, CliErr> {
 fn cmd_cp(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut opts = CommonSshOpts::default();
     let mut recursive = false;
+    let mut resume = false;
     let mut pos: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1140,12 +1153,22 @@ fn cmd_cp(args: &[String]) -> Result<ExitCode, CliErr> {
             i += 1;
             continue;
         }
+        if args[i] == "--resume" {
+            resume = true;
+            i += 1;
+            continue;
+        }
         pos.push(&args[i]);
         i += 1;
     }
+    if recursive && resume {
+        return Err(CliErr::Msg(
+            "--resume cannot be combined with -r/--recursive directory copy",
+        ));
+    }
     if pos.len() != 2 {
         return Err(CliErr::Msg(
-            "usage: mote cp [-r] [-i key|agent] [--server-pub hex] <src> <dst>",
+            "usage: mote cp [-r|--resume] [-i key|agent] [--server-pub hex] <src> <dst>",
         ));
     }
     let (is_upload, host_spec, remote_path, local_path) =
@@ -1156,64 +1179,104 @@ fn cmd_cp(args: &[String]) -> Result<ExitCode, CliErr> {
         };
     let (r, target, _jump) = resolve_with_jump(&host_spec, 4443, &opts)?;
     let started = Instant::now();
-    let (label, (bytes, sha)) = if is_upload {
-        let r_op = if recursive {
-            run_cp_dir_upload(
+    let (label, resumed_from, bytes, sha) = if is_upload {
+        if recursive {
+            let (b, s) = run_cp_dir_upload(
                 local_path,
                 &target,
                 &remote_path,
                 &r.key_or_agent,
                 r.server_pub,
                 &r.cert_bytes,
-            )
+            )?;
+            ("uploaded", 0u64, b, s)
+        } else if resume {
+            let (off, b, s) = run_cp_upload_resume_with_cert(
+                local_path,
+                &target,
+                &remote_path,
+                &r.key_or_agent,
+                r.server_pub,
+                &r.cert_bytes,
+            )?;
+            ("uploaded", off, b, s)
         } else {
-            run_cp_upload_with_cert(
+            let (b, s) = run_cp_upload_with_cert(
                 local_path,
                 &target,
                 &remote_path,
                 &r.key_or_agent,
                 r.server_pub,
                 &r.cert_bytes,
-            )
-        };
-        ("uploaded", r_op?)
+            )?;
+            ("uploaded", 0u64, b, s)
+        }
+    } else if recursive {
+        let (b, s) = run_cp_dir_download(
+            &target,
+            &remote_path,
+            local_path,
+            &r.key_or_agent,
+            r.server_pub,
+            &r.cert_bytes,
+        )?;
+        ("downloaded", 0u64, b, s)
+    } else if resume {
+        let (off, b, s) = run_cp_download_resume_with_cert(
+            &target,
+            &remote_path,
+            local_path,
+            &r.key_or_agent,
+            r.server_pub,
+            &r.cert_bytes,
+        )?;
+        ("downloaded", off, b, s)
     } else {
-        let r_op = if recursive {
-            run_cp_dir_download(
-                &target,
-                &remote_path,
-                local_path,
-                &r.key_or_agent,
-                r.server_pub,
-                &r.cert_bytes,
-            )
-        } else {
-            run_cp_download_with_cert(
-                &target,
-                &remote_path,
-                local_path,
-                &r.key_or_agent,
-                r.server_pub,
-                &r.cert_bytes,
-            )
-        };
-        ("downloaded", r_op?)
+        let (b, s) = run_cp_download_with_cert(
+            &target,
+            &remote_path,
+            local_path,
+            &r.key_or_agent,
+            r.server_pub,
+            &r.cert_bytes,
+        )?;
+        ("downloaded", 0u64, b, s)
     };
     let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
     if io::stderr().is_terminal() {
         let t = Theme::stderr();
         let verb = if is_upload { "Uploaded" } else { "Downloaded" };
-        let rate_bps = (bytes as u128 * 1000) / (elapsed_ms as u128);
+        let transferred = bytes.saturating_sub(resumed_from);
+        let rate_bps = (transferred as u128 * 1000) / (elapsed_ms as u128);
         let sha_hex = hex_encode(&sha);
+        if resumed_from > 0 {
+            eprintln!(
+                "{g}✓{r} {b}{verb}{r} {sz} {d}(resumed from {off}) in {elapsed_ms} ms ({rate}/s) · sha256:{short}…{r}",
+                g = t.green(),
+                b = t.bold(),
+                d = t.dim(),
+                r = t.reset(),
+                sz = format_bytes_human(bytes),
+                off = format_bytes_human(resumed_from),
+                rate = format_bytes_human(rate_bps as u64),
+                short = &sha_hex[..16],
+            );
+        } else {
+            eprintln!(
+                "{g}✓{r} {b}{verb}{r} {sz} {d}in {elapsed_ms} ms ({rate}/s) · sha256:{short}…{r}",
+                g = t.green(),
+                b = t.bold(),
+                d = t.dim(),
+                r = t.reset(),
+                sz = format_bytes_human(bytes),
+                rate = format_bytes_human(rate_bps as u64),
+                short = &sha_hex[..16],
+            );
+        }
+    } else if resumed_from > 0 {
         eprintln!(
-            "{g}✓{r} {b}{verb}{r} {sz} {d}in {elapsed_ms} ms ({rate}/s) · sha256:{short}…{r}",
-            g = t.green(),
-            b = t.bold(),
-            d = t.dim(),
-            r = t.reset(),
-            sz = format_bytes_human(bytes),
-            rate = format_bytes_human(rate_bps as u64),
-            short = &sha_hex[..16],
+            "mote cp: {label} {bytes} bytes (resumed from {resumed_from}) sha256={}",
+            hex_encode(&sha)
         );
     } else {
         eprintln!("mote cp: {label} {bytes} bytes sha256={}", hex_encode(&sha));

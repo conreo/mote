@@ -3,6 +3,8 @@ Description=Mote Post-Quantum Roaming Remote Shell Daemon
 Documentation=man:mote(1) https://github.com/conreo/mote
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60s
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -17,7 +19,7 @@ ExecStart=/usr/bin/mote daemon \
   --sandbox
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
-RestartSec=3s
+RestartSec=2s
 LimitCORE=0
 NoNewPrivileges=yes
 CapabilityBoundingSet=

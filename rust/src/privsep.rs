@@ -29,8 +29,10 @@ use crate::crypto::random_bytes;
 use crate::daemon::ActiveSlotGuard;
 use crate::mote2_crypto::ct_eq_32;
 use crate::mote2_runtime::{
-    fmt_rt_err, is_would_block, run_noninteractive_exec_with_stdin, RtErr, MAX_EXEC_CAPTURE_BYTES,
+    fmt_rt_err, is_would_block, run_noninteractive_exec_with_stdin_as_user, RtErr,
+    MAX_EXEC_CAPTURE_BYTES,
 };
+use crate::openssh_compat::is_valid_os_username;
 use crate::pty_sys::{resolve_default_shell, LineMode, PtyExit, PtyProcess};
 
 // ============================================================================
@@ -438,6 +440,7 @@ const IPC_MAGIC: &[u8; 4] = b"MPS1";
 const IPC_PTY_MAGIC: &[u8; 4] = b"MPP1";
 const BOOTSTRAP_MAGIC: &[u8; 4] = b"MPB1";
 const MAX_IPC_CMD_LEN: usize = 4096;
+const MAX_IPC_USER_LEN: usize = 32;
 const MAX_BROKER_CONNS: usize = 32;
 const MAX_BROKER_PTYS: usize = 32;
 const BROKER_REQ_DEADLINE: Duration = Duration::from_secs(15);
@@ -731,6 +734,18 @@ impl ManagedPty {
         strict_worker: bool,
         broker: Option<&ExecBrokerClient>,
     ) -> io::Result<Self> {
+        Self::spawn_as_user(shell, rows, cols, strict_worker, broker, None, false)
+    }
+
+    pub fn spawn_as_user(
+        shell: &str,
+        rows: u16,
+        cols: u16,
+        strict_worker: bool,
+        broker: Option<&ExecBrokerClient>,
+        target_user: Option<&str>,
+        allow_root: bool,
+    ) -> io::Result<Self> {
         if strict_worker {
             let b = broker.ok_or_else(|| {
                 io::Error::new(
@@ -738,9 +753,9 @@ impl ManagedPty {
                     "interactive PTY requires Monitor broker in --privsep worker",
                 )
             })?;
-            return b.spawn_pty(rows, cols).map(Self::Broker);
+            return b.spawn_pty_as_user(rows, cols, target_user).map(Self::Broker);
         }
-        PtyProcess::spawn(shell, &[], rows, cols).map(Self::Local)
+        PtyProcess::spawn_as_user(shell, &[], rows, cols, target_user, allow_root).map(Self::Local)
     }
 
     #[cfg(unix)]
@@ -1075,7 +1090,18 @@ impl ExecBrokerClient {
         restricted: bool,
         stdin_data: &[u8],
     ) -> Result<(u32, Vec<u8>, Vec<u8>), String> {
-        self.run_exec_inner(command, restricted, stdin_data)
+        self.run_exec_as_user(command, restricted, stdin_data, None)
+    }
+
+    #[inline(never)]
+    pub fn run_exec_as_user(
+        &self,
+        command: &str,
+        restricted: bool,
+        stdin_data: &[u8],
+        target_user: Option<&str>,
+    ) -> Result<(u32, Vec<u8>, Vec<u8>), String> {
+        self.run_exec_inner(command, restricted, stdin_data, target_user)
             .map_err(fmt_rt_err)
     }
 
@@ -1086,10 +1112,20 @@ impl ExecBrokerClient {
         command: &str,
         restricted: bool,
         stdin_data: &[u8],
+        target_user: Option<&str>,
     ) -> Result<(u32, Vec<u8>, Vec<u8>), RtErr> {
         if !self.addr.ip().is_loopback() || self.addr.port() == 0 {
             return Err(RtErr::Msg("privsep broker must be loopback"));
         }
+        let user_b: &[u8] = match target_user {
+            Some(u) => {
+                if !is_valid_os_username(u) {
+                    return Err(RtErr::Owned(format!("invalid target user '{u}'")));
+                }
+                u.as_bytes()
+            }
+            None => &[],
+        };
         let cmd_b = command.as_bytes();
         if cmd_b.is_empty() || cmd_b.len() > MAX_IPC_CMD_LEN {
             return Err(RtErr::Msg("invalid privsep exec command length"));
@@ -1105,7 +1141,8 @@ impl ExecBrokerClient {
 
         conn.write_all(IPC_MAGIC)
             .and_then(|_| conn.write_all(&*self.token))
-            .and_then(|_| conn.write_all(&[u8::from(restricted)]))
+            .and_then(|_| conn.write_all(&[u8::from(restricted), user_b.len() as u8]))
+            .and_then(|_| conn.write_all(user_b))
             .and_then(|_| conn.write_all(&(cmd_b.len() as u32).to_le_bytes()))
             .and_then(|_| conn.write_all(cmd_b))
             .and_then(|_| conn.write_all(&(stdin_data.len() as u32).to_le_bytes()))
@@ -1150,12 +1187,35 @@ impl ExecBrokerClient {
     #[cold]
     #[inline(never)]
     pub fn spawn_pty(&self, rows: u16, cols: u16) -> io::Result<BrokerPty> {
+        self.spawn_pty_as_user(rows, cols, None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn spawn_pty_as_user(
+        &self,
+        rows: u16,
+        cols: u16,
+        target_user: Option<&str>,
+    ) -> io::Result<BrokerPty> {
         if !self.addr.ip().is_loopback() || self.addr.port() == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "privsep broker must be loopback",
             ));
         }
+        let user_b: &[u8] = match target_user {
+            Some(u) => {
+                if !is_valid_os_username(u) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("invalid target user '{u}'"),
+                    ));
+                }
+                u.as_bytes()
+            }
+            None => &[],
+        };
         let mut conn = TcpStream::connect_timeout(&self.addr, Duration::from_secs(5))?;
         let _ = conn.set_nodelay(true);
         let _ = conn.set_read_timeout(Some(Duration::from_secs(15)));
@@ -1167,6 +1227,8 @@ impl ExecBrokerClient {
         conn.write_all(&*self.token)?;
         conn.write_all(&r.to_le_bytes())?;
         conn.write_all(&c.to_le_bytes())?;
+        conn.write_all(&[user_b.len() as u8])?;
+        conn.write_all(user_b)?;
         conn.flush()?;
 
         let mut status = [0u8; 1];
@@ -1227,8 +1289,13 @@ fn write_broker_err(conn: &mut TcpStream, msg: &str) {
 
 #[cold]
 #[inline(never)]
-fn handle_exec_broker_req(mut conn: TcpStream, expected_token: &[u8; 32], deadline: Instant) {
-    let mut hdr = [0u8; 32 + 1 + 4];
+fn handle_exec_broker_req(
+    mut conn: TcpStream,
+    expected_token: &[u8; 32],
+    allow_root_users: bool,
+    deadline: Instant,
+) {
+    let mut hdr = [0u8; 32 + 2];
     if !read_exact_deadline(&mut conn, &mut hdr, deadline) {
         return;
     }
@@ -1238,7 +1305,29 @@ fn handle_exec_broker_req(mut conn: TcpStream, expected_token: &[u8; 32], deadli
         return;
     }
     let restricted = hdr[32] != 0;
-    let cmd_len = u32::from_le_bytes([hdr[33], hdr[34], hdr[35], hdr[36]]) as usize;
+    let user_len = hdr[33] as usize;
+    if user_len > MAX_IPC_USER_LEN {
+        write_broker_err(&mut conn, "invalid target user length");
+        return;
+    }
+    let target_user = if user_len > 0 {
+        let mut ub = vec![0u8; user_len];
+        if !read_exact_deadline(&mut conn, &mut ub, deadline) {
+            return;
+        }
+        let Ok(u) = String::from_utf8(ub) else {
+            write_broker_err(&mut conn, "invalid target user encoding");
+            return;
+        };
+        Some(u)
+    } else {
+        None
+    };
+    let mut clen_b = [0u8; 4];
+    if !read_exact_deadline(&mut conn, &mut clen_b, deadline) {
+        return;
+    }
+    let cmd_len = u32::from_le_bytes(clen_b) as usize;
     if cmd_len == 0 || cmd_len > MAX_IPC_CMD_LEN {
         return;
     }
@@ -1262,7 +1351,13 @@ fn handle_exec_broker_req(mut conn: TcpStream, expected_token: &[u8; 32], deadli
         return;
     }
 
-    match run_noninteractive_exec_with_stdin(&cmd, restricted, &stdin_b) {
+    match run_noninteractive_exec_with_stdin_as_user(
+        &cmd,
+        restricted,
+        &stdin_b,
+        target_user.as_deref(),
+        allow_root_users,
+    ) {
         Ok((code, out, err)) => {
             let _ = conn.write_all(&[0u8]);
             let _ = conn.write_all(&code.to_le_bytes());
@@ -1304,10 +1399,11 @@ fn handle_pty_broker_req(
     mut conn: TcpStream,
     expected_token: &[u8; 32],
     monitor_shell: &str,
+    allow_root_users: bool,
     stop: &AtomicBool,
     deadline: Instant,
 ) {
-    let mut hdr = [0u8; 32 + 4];
+    let mut hdr = [0u8; 32 + 5];
     if !read_exact_deadline(&mut conn, &mut hdr, deadline) {
         return;
     }
@@ -1318,8 +1414,33 @@ fn handle_pty_broker_req(
     }
     let rows = u16::from_le_bytes([hdr[32], hdr[33]]).clamp(1, 1000);
     let cols = u16::from_le_bytes([hdr[34], hdr[35]]).clamp(1, 1000);
+    let user_len = hdr[36] as usize;
+    if user_len > MAX_IPC_USER_LEN {
+        write_broker_err(&mut conn, "invalid target user length");
+        return;
+    }
+    let target_user = if user_len > 0 {
+        let mut ub = vec![0u8; user_len];
+        if !read_exact_deadline(&mut conn, &mut ub, deadline) {
+            return;
+        }
+        let Ok(u) = String::from_utf8(ub) else {
+            write_broker_err(&mut conn, "invalid target user encoding");
+            return;
+        };
+        Some(u)
+    } else {
+        None
+    };
 
-    let mut proc = match PtyProcess::spawn(monitor_shell, &[], rows, cols) {
+    let mut proc = match PtyProcess::spawn_as_user(
+        monitor_shell,
+        &[],
+        rows,
+        cols,
+        target_user.as_deref(),
+        allow_root_users,
+    ) {
         Ok(p) => p,
         Err(e) => {
             write_broker_err(&mut conn, &format!("spawn pty: {e}"));
@@ -1579,6 +1700,7 @@ fn handle_broker_conn(
     mut conn: TcpStream,
     expected_token: &[u8; 32],
     monitor_shell: &str,
+    allow_root_users: bool,
     exec_active: &Arc<AtomicUsize>,
     pty_active: &Arc<AtomicUsize>,
     stop: &AtomicBool,
@@ -1603,13 +1725,20 @@ fn handle_broker_conn(
             write_broker_err(&mut conn, "privsep exec broker concurrency limit reached");
             return;
         };
-        handle_exec_broker_req(conn, expected_token, deadline);
+        handle_exec_broker_req(conn, expected_token, allow_root_users, deadline);
     } else if &magic == IPC_PTY_MAGIC {
         let Some(_pty_slot) = ActiveSlotGuard::try_acquire(pty_active, MAX_BROKER_PTYS) else {
             write_broker_err(&mut conn, "privsep pty broker concurrency limit reached");
             return;
         };
-        handle_pty_broker_req(conn, expected_token, monitor_shell, stop, deadline);
+        handle_pty_broker_req(
+            conn,
+            expected_token,
+            monitor_shell,
+            allow_root_users,
+            stop,
+            deadline,
+        );
     }
 }
 
@@ -1620,7 +1749,7 @@ fn handle_broker_conn(
 pub fn spawn_exec_broker(
     stop: Arc<AtomicBool>,
 ) -> Result<(ExecBrokerClient, std::thread::JoinHandle<()>), String> {
-    spawn_privsep_broker(stop, resolve_default_shell())
+    spawn_privsep_broker_with_options(stop, resolve_default_shell(), false)
 }
 
 /// Start the Monitor-side authenticated `exec` + `pty` broker with a Monitor-pinned shell path.
@@ -1629,7 +1758,17 @@ pub fn spawn_privsep_broker(
     stop: Arc<AtomicBool>,
     monitor_shell: String,
 ) -> Result<(ExecBrokerClient, std::thread::JoinHandle<()>), String> {
-    spawn_privsep_broker_inner(stop, monitor_shell).map_err(fmt_rt_err)
+    spawn_privsep_broker_with_options(stop, monitor_shell, false)
+}
+
+/// Start the Monitor-side authenticated `exec` + `pty` broker with explicit `allow_root_users` policy.
+#[inline(never)]
+pub fn spawn_privsep_broker_with_options(
+    stop: Arc<AtomicBool>,
+    monitor_shell: String,
+    allow_root_users: bool,
+) -> Result<(ExecBrokerClient, std::thread::JoinHandle<()>), String> {
+    spawn_privsep_broker_inner(stop, monitor_shell, allow_root_users).map_err(fmt_rt_err)
 }
 
 #[cold]
@@ -1637,6 +1776,7 @@ pub fn spawn_privsep_broker(
 fn spawn_privsep_broker_inner(
     stop: Arc<AtomicBool>,
     monitor_shell: String,
+    allow_root_users: bool,
 ) -> Result<(ExecBrokerClient, std::thread::JoinHandle<()>), RtErr> {
     let token = Zeroizing::new(random_bytes::<32>()?);
     let listener =
@@ -1679,7 +1819,7 @@ fn spawn_privsep_broker_inner(
                     let st = stop.clone();
                     std::thread::spawn(move || {
                         let _slot = slot;
-                        handle_broker_conn(conn, &t, &sh, &ea, &pa, &st);
+                        handle_broker_conn(conn, &t, &sh, allow_root_users, &ea, &pa, &st);
                     });
                 }
                 Err(e) if is_would_block(&e) => {

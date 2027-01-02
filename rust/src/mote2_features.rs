@@ -648,6 +648,7 @@ pub struct ProvisionalV2 {
     pub session_name: String,
     pub granted_caps: u32,
     pub allowed_cmd_prefix: String,
+    pub target_user: Option<String>,
     pub cert_valid_before_s: Option<u64>,
     pub confirm_mac: Zeroizing<[u8; 32]>,
     pub created_us: u64,
@@ -671,6 +672,7 @@ pub struct Mote2ClientLink {
     pub session_name: String,
     pub granted_caps: u32,
     pub allowed_cmd_prefix: String,
+    pub target_user: Option<String>,
     pub used_cert: bool,
     pub is_agent: bool,
     pub last_seen_us: u64,
@@ -694,6 +696,7 @@ pub struct Mote2DaemonHub {
     pub require_cookie: bool,
     pub authorized_clients: Vec<[u8; 32]>,
     pub authorized_sk_clients: Vec<crate::openssh_compat::SkAuthorizedKey>,
+    pub key_users: Vec<crate::openssh_compat::KeyUserBinding>,
     pub trusted_cas: Vec<[u8; 32]>,
     pub reassembler: HandshakeReassembler,
     pub provisional: Vec<ProvisionalV2>,
@@ -740,6 +743,7 @@ impl Mote2DaemonHub {
             require_cookie,
             authorized_clients,
             authorized_sk_clients: Vec::new(),
+            key_users: Vec::new(),
             trusted_cas,
             reassembler: HandshakeReassembler::new(),
             provisional: Vec::new(),
@@ -829,7 +833,8 @@ impl Mote2DaemonHub {
             return Err(Mote2CryptoError::HandshakeReplay);
         }
 
-        let (granted_caps, allowed_prefix, cert_exp_opt) = if !ch.cert_bytes.is_empty() {
+        let (granted_caps, allowed_prefix, cert_exp_opt, target_user) = if !ch.cert_bytes.is_empty()
+        {
             let cert = MoteCert::decode(&ch.cert_bytes)?;
             if !ct_eq_32(&cert.subject_pub, &ch.client_pub) {
                 return Err(Mote2CryptoError::UnauthorizedPeer);
@@ -845,6 +850,7 @@ impl Mote2DaemonHub {
                 cert.caps_mask & ch.requested_caps,
                 cert.allowed_cmd_prefix,
                 Some(cert.valid_before_s),
+                None,
             )
         } else if let Some(ref sk) = ch.sk_auth {
             // Strict domain separation: hardware FIDO2 suite=3 ONLY matches authorized_sk_clients
@@ -858,10 +864,19 @@ impl Mote2DaemonHub {
                         || (sk.flags & crate::openssh_compat::SK_FLAG_USER_VERIFIED) != 0)
             });
             if sk_ok {
+                let bound_user = self
+                    .key_users
+                    .iter()
+                    .find(|b| {
+                        ct_eq_32(&b.pub_key, &ch.client_pub)
+                            && b.sk_application.as_deref() == Some(sk.application.as_str())
+                    })
+                    .map(|b| b.target_user.clone());
                 (
                     ch.requested_caps & (CAP_ALL_INTERACTIVE | CAP_READ_ONLY),
                     String::new(),
                     None,
+                    bound_user,
                 )
             } else {
                 self.audit.append(
@@ -879,10 +894,16 @@ impl Mote2DaemonHub {
             .iter()
             .any(|k| ct_eq_32(k, &ch.client_pub))
         {
+            let bound_user = self
+                .key_users
+                .iter()
+                .find(|b| ct_eq_32(&b.pub_key, &ch.client_pub) && b.sk_application.is_none())
+                .map(|b| b.target_user.clone());
             (
                 ch.requested_caps & (CAP_ALL_INTERACTIVE | CAP_READ_ONLY),
                 String::new(),
                 None,
+                bound_user,
             )
         } else {
             self.audit.append(
@@ -942,6 +963,7 @@ impl Mote2DaemonHub {
             },
             granted_caps,
             allowed_cmd_prefix: allowed_prefix,
+            target_user,
             cert_valid_before_s: cert_exp_opt,
             confirm_mac: Zeroizing::new(confirm_mac),
             created_us: now_us,
@@ -1051,6 +1073,7 @@ impl Mote2DaemonHub {
             session_name: p.session_name,
             granted_caps: p.granted_caps,
             allowed_cmd_prefix: p.allowed_cmd_prefix,
+            target_user: p.target_user,
             used_cert: p.cert_valid_before_s.is_some(),
             is_agent,
             last_seen_us: now_us,
