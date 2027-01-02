@@ -230,6 +230,7 @@ pub struct MoteCert {
 
 const MAX_CERT_SIGNING_LEN: usize = 10 + 1 + 32 + 32 + 8 + 8 + 8 + 4 + 2 + 256;
 
+#[allow(clippy::too_many_arguments)]
 fn write_cert_signing_bytes<'a>(
     out: &'a mut [u8; MAX_CERT_SIGNING_LEN],
     version: u8,
@@ -659,6 +660,7 @@ impl Drop for SessionKeysV2 {
 
 impl ZeroizeOnDrop for SessionKeysV2 {}
 
+#[allow(clippy::type_complexity)]
 fn derive_epoch_material(
     chain_key: &[u8; 32],
     cid: u64,
@@ -763,6 +765,7 @@ impl SessionKeysV2 {
             || now_us >= self.epoch_start_us.saturating_add(V2_REKEY_TIME_US)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_epoch_advance(
         &mut self,
         is_server: bool,
@@ -1192,7 +1195,7 @@ fn check_mlkem768_ek_modulus(ek: &[u8]) -> bool {
     if ek.len() != MLKEM768_EK_LEN {
         return false;
     }
-    for c in ek[..1152].chunks_exact(3) {
+    for c in ek[..1152].as_chunks::<3>().0 {
         let d0 = (c[0] as u16) | (((c[1] & 0x0F) as u16) << 8);
         let d1 = ((c[1] >> 4) as u16) | ((c[2] as u16) << 4);
         if d0 >= 3329 || d1 >= 3329 {

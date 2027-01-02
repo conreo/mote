@@ -829,6 +829,7 @@ pub fn run_handoff_client(
 
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn open_collab_channel(
     target_spec: &str,
     key_or_agent: &str,

@@ -145,8 +145,8 @@ sudo systemctl reload moted
 
 | Mode | Interactive PTY / `--raw` | `exec`, `cp`, `forward`, `attach` | Process Isolation |
 | :--- | :--- | :--- | :--- |
-| **`--sandbox`** *(recommended default for shells)* | **Allowed** | **Allowed** | Single-process hardening + Linux/Android `seccomp-bpf` denylist |
-| **`--privsep`** *(restricted non-PTY server)* | **Denied** (`privsep_pty_denied`) | **Allowed** (`exec` brokered by monitor) | Multi-process: Monitor broker + locked worker (Linux `seccomp-bpf` no-exec/no-fork, macOS Seatbelt, Windows Job Object). Cannot combine with `--run-as` (run monitor as target user instead). |
+| **`--privsep`** *(strongest isolation)* | **Allowed** (PTYs brokered by Monitor via `MPP1`) | **Allowed** (`exec` brokered by Monitor via `MPS1`) | Multi-process: Monitor broker (pinned `--shell`) + locked network/crypto/VT worker (Linux `seccomp-bpf` no-exec/no-fork, macOS Seatbelt, Windows Job Object). Cannot combine with `--run-as` (run monitor as target user instead). |
+| **`--sandbox`** *(default in service units)* | **Allowed** | **Allowed** | Single-process hardening + Linux/Android `seccomp-bpf` denylist |
 | *(none)* | Allowed | Allowed | Basic `RLIMIT_CORE=0` / `PR_SET_DUMPABLE=0` hardening only |
 
 - **Live reload:** Send `kill -HUP <pid>` (or `sudo systemctl reload moted`) to reload `--auth` and `--trusted-ca` live without dropping active sessions. If the reloaded file contains zero keys and no CA is configured, reload fails closed and preserves the previous authorization set (logged to daemon stderr).

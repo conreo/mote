@@ -96,7 +96,7 @@ fn b64url_decode(src: &str) -> Result<Vec<u8>, RtErr> {
             _ => b as char,
         });
     }
-    while std_b64.len() % 4 != 0 {
+    while !std_b64.len().is_multiple_of(4) {
         std_b64.push('=');
     }
     let res = base64_decode(&std_b64).map_err(RtErr::Ssh);
@@ -163,7 +163,10 @@ impl PairInvite {
         if let Some(after) = s.strip_prefix("mote join") {
             s = after.trim();
         }
-        if (s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"')) {
+        if s.len() >= 2
+            && ((s.starts_with('\'') && s.ends_with('\''))
+                || (s.starts_with('"') && s.ends_with('"')))
+        {
             s = &s[1..s.len() - 1];
         }
         let rest = s
@@ -361,6 +364,7 @@ pub fn prepare_pair_session(
 
 /// Serve one single-use pairing invite on an already-bound listener (burning the token on first
 /// valid match, capping failed attempts at `MAX_PAIR_ATTEMPTS`, and enforcing hard TTL expiry).
+#[allow(clippy::too_many_arguments)]
 pub fn serve_pair_once(
     listener: TcpListener,
     invite: PairInvite,
@@ -537,7 +541,7 @@ fn handle_pair_connection(
     if wall_unix_seconds() >= invite.expires_unix {
         return Err(RtErr::Msg("pairing invite expired"));
     }
-    if !ct_eq_16(&rx_tok, &*invite.token) {
+    if !ct_eq_16(&rx_tok, &invite.token) {
         send_pair_resp(conn, &mut keys, 0, 0, 0)?;
         return Err(RtErr::Msg("invalid pairing token"));
     }
@@ -821,7 +825,7 @@ fn run_pair_join_inner(
     let transcript_hash: [u8; 32] = th_h.finalize().into();
 
     // 3. Send AEAD-encrypted PairRequest with Proof-of-Possession
-    let pop_msg = build_pair_pop_msg(&transcript_hash, &*invite.token, &client_id.public, &label);
+    let pop_msg = build_pair_pop_msg(&transcript_hash, &invite.token, &client_id.public, &label);
     let pop_sig = client_id.sign(&pop_msg);
     let mut plain_req = Zeroizing::new(Vec::with_capacity(113 + label.len()));
     plain_req.extend_from_slice(&*invite.token);

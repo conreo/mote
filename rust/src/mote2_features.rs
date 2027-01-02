@@ -759,7 +759,7 @@ impl Mote2DaemonHub {
     pub fn expire_provisional(&mut self, now_us: u64, now_s: u64) {
         self.provisional.retain(|p| {
             let ttl_ok = now_us < p.created_us.saturating_add(PROVISIONAL_V2_TTL_US);
-            let cert_ok = p.cert_valid_before_s.map_or(true, |exp| now_s < exp);
+            let cert_ok = p.cert_valid_before_s.is_none_or(|exp| now_s < exp);
             ttl_ok && cert_ok
         });
     }

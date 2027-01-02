@@ -41,8 +41,10 @@ use crate::mote2_runtime::{
     write_tcp_frame, RtErr, TcpV2Channel, EXEC_IO_TIMEOUT,
 };
 use crate::openssh_compat::{resolve_host_addr, SkAuthorizedKey};
-use crate::privsep::{apply_daemon_seccomp, apply_strict_worker_sandbox, ExecBrokerClient};
-use crate::pty_sys::{create_exclusive_file_0600, LocalTty, PtyExit, PtyProcess};
+use crate::privsep::{
+    apply_daemon_seccomp, apply_strict_worker_sandbox, ExecBrokerClient, ManagedPty,
+};
+use crate::pty_sys::{create_exclusive_file_0600, LocalTty, PtyExit};
 use crate::runtime::{handle_udp_client_hello2, pump_server_pty_step, ClientTtyDriver};
 use crate::session::{ClientSession, Lifecycle, ServerEvent, ServerSession};
 use crate::sync::StateSyncServer;
@@ -252,7 +254,7 @@ fn deny_privsep_pty(aud: &ClientAudit<'_>, detail: &str) -> RtErr {
 struct DetachedPty {
     name: String,
     owner_pub: [u8; 32],
-    proc: PtyProcess,
+    proc: ManagedPty,
     sync: StateSyncServer,
     detached_at: Instant,
 }
@@ -311,7 +313,7 @@ fn store_detached(
     detached: &SharedDetached,
     name: String,
     owner_pub: [u8; 32],
-    proc: PtyProcess,
+    proc: ManagedPty,
     sync: StateSyncServer,
     stop: &AtomicBool,
 ) {
@@ -627,18 +629,21 @@ fn open_or_attach_pty(
     client_pub: [u8; 32],
     granted_caps: u32,
     shell: &str,
+    strict_worker_sandbox: bool,
+    exec_broker: Option<&ExecBrokerClient>,
     keys: SessionKeysV2,
     peer_tag: u64,
     confirm_mac: [u8; 32],
     now: u64,
-) -> Result<(PtyProcess, ServerSession), RtErr> {
+) -> Result<(ManagedPty, ServerSession), RtErr> {
     if let Some(d) = take_detached(detached, session_name, &client_pub, granted_caps) {
         return Ok((
             d.proc,
             ServerSession::from_v2_with_sync(keys, d.sync, peer_tag, client_pub, confirm_mac, now),
         ));
     }
-    let p = PtyProcess::spawn(shell, &[], 24, 80).map_err(|e| RtErr::Io("spawn pty", e))?;
+    let p = ManagedPty::spawn(shell, 24, 80, strict_worker_sandbox, exec_broker)
+        .map_err(|e| RtErr::Io("spawn pty", e))?;
     Ok((
         p,
         ServerSession::from_v2(keys, peer_tag, client_pub, confirm_mac, 24, 80, now),
@@ -648,7 +653,7 @@ fn open_or_attach_pty(
 struct ActiveUdpPty {
     cid: u64,
     sess: ServerSession,
-    proc: PtyProcess,
+    proc: ManagedPty,
     client_addr: SocketAddr,
     session_name: String,
     unsent_udp: VecDeque<Vec<u8>>,
@@ -683,6 +688,7 @@ fn run_udp_daemon_loop(
     audit_log: Option<Arc<PersistentAuditLog>>,
     collab: SharedCollabHub,
     strict_worker_sandbox: bool,
+    exec_broker: Option<ExecBrokerClient>,
     shell: String,
     detached: SharedDetached,
     stop: Arc<AtomicBool>,
@@ -750,8 +756,8 @@ fn run_udp_daemon_loop(
                                     hub.take_confirmed_interactive_named(&body, tag, now, now_s)
                                 {
                                     let cid = keys.cid;
-                                    if strict_worker_sandbox {
-                                        eprintln!("mote-daemon: interactive UDP PTY denied under --privsep (use --sandbox for interactive shells)");
+                                    if strict_worker_sandbox && exec_broker.is_none() {
+                                        eprintln!("mote-daemon: interactive UDP PTY denied under --privsep without Monitor broker");
                                         if let Some(ref alog) = audit_log {
                                             alog.record(
                                                 &hub.server_id,
@@ -770,6 +776,8 @@ fn run_udp_daemon_loop(
                                         cli_pub,
                                         CAP_PTY,
                                         &shell,
+                                        strict_worker_sandbox,
+                                        exec_broker.as_ref(),
                                         keys,
                                         tag,
                                         confirm_mac,
@@ -1073,7 +1081,7 @@ fn handle_tcp_client(
     // Tag < 0x20 => Interactive PTY state-sync fallback over TCP
     if first_plain[0] < 0x20 {
         require_cap(link.granted_caps, CAP_PTY)?;
-        if strict_worker_sandbox {
+        if strict_worker_sandbox && exec_broker.is_none() {
             let _ = ch.send_frame(&Mote2Frame::ChanClose {
                 chan_id: 0,
                 code: 0x1000_007E,
@@ -1090,6 +1098,8 @@ fn handle_tcp_client(
             link.granted_caps,
             link.session_name,
             shell,
+            strict_worker_sandbox,
+            exec_broker,
             detached,
             collab,
             (first_ep, first_num, first_pkt.len(), first_plain),
@@ -1193,7 +1203,7 @@ fn handle_tcp_client(
             target_port: _,
         } => {
             require_cap(link.granted_caps, CAP_PTY)?;
-            if strict_worker_sandbox {
+            if strict_worker_sandbox && exec_broker.is_none() {
                 let _ = ch.send_frame(&Mote2Frame::ChanClose {
                     chan_id,
                     code: 0x1000_007E,
@@ -1203,7 +1213,15 @@ fn handle_tcp_client(
                 return Err(deny_privsep_pty(&aud, &target_host));
             }
             aud.rec("raw_pty_open", &target_host);
-            serve_raw_pty_channel(ch, chan_id, &target_host, &shell, stop)
+            serve_raw_pty_channel(
+                ch,
+                chan_id,
+                &target_host,
+                &shell,
+                strict_worker_sandbox,
+                exec_broker.as_ref(),
+                stop,
+            )
         }
         Mote2Frame::ChanOpen {
             chan_id,
@@ -1247,6 +1265,8 @@ fn run_tcp_interactive_pty(
     granted_caps: u32,
     session_name: String,
     shell: String,
+    strict_worker_sandbox: bool,
+    exec_broker: Option<ExecBrokerClient>,
     detached: SharedDetached,
     collab: SharedCollabHub,
     first_packet: (u32, u64, usize, Vec<u8>),
@@ -1260,6 +1280,8 @@ fn run_tcp_interactive_pty(
         client_pub,
         granted_caps,
         &shell,
+        strict_worker_sandbox,
+        exec_broker.as_ref(),
         ch.keys,
         1,
         confirm_mac,
@@ -1768,7 +1790,9 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
     if opts.strict_worker_sandbox {
         apply_process_hardening(!cfg!(windows)).map_err(RtErr::Owned)?;
         apply_strict_worker_sandbox().map_err(RtErr::Owned)?;
-        eprintln!("mote-daemon: privsep worker locked (no-exec/no-fork; exec via Monitor broker)");
+        eprintln!(
+            "mote-daemon: privsep worker locked (no-exec/no-fork; exec + PTY via Monitor broker)"
+        );
     } else if opts.sandbox {
         apply_process_hardening(true).map_err(RtErr::Owned)?;
         apply_daemon_seccomp().map_err(RtErr::Owned)?;
@@ -1789,6 +1813,7 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
     let strict_worker = opts.strict_worker_sandbox;
 
     let has_udp = udp_sock.is_some();
+    let udp_broker = opts.exec_broker.clone();
     let udp_handle = udp_sock.map(|sock| {
         let seed = Zeroizing::new(*cfg.server_id_seed);
         let astore = auth_store.clone();
@@ -1805,6 +1830,7 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
                 alog,
                 col,
                 strict_worker,
+                udp_broker,
                 sh,
                 det,
                 st,
@@ -2161,22 +2187,15 @@ fn run_remote_port_forward_inner(
         target_port: remote_bind_port,
     })?;
 
-    let ack_start = Instant::now();
-    loop {
-        let elapsed = ack_start.elapsed();
-        if elapsed >= EXEC_IO_TIMEOUT {
-            return Err(RtErr::Msg("rfwd bind ack timeout"));
-        }
-        let _ = ch.conn.set_read_timeout(Some(EXEC_IO_TIMEOUT - elapsed));
-        match ch.recv_frame()? {
-            None => return Err(RtErr::Msg("rfwd closed before bind ack")),
-            Some(Mote2Frame::ChanData {
-                chan_id: 1,
-                eof: false,
-                ..
-            }) => break,
-            Some(_) => return Err(RtErr::Msg("invalid reverse forward bind ack")),
-        }
+    let _ = ch.conn.set_read_timeout(Some(EXEC_IO_TIMEOUT));
+    match ch.recv_frame()? {
+        None => return Err(RtErr::Msg("rfwd closed before bind ack")),
+        Some(Mote2Frame::ChanData {
+            chan_id: 1,
+            eof: false,
+            ..
+        }) => {}
+        Some(_) => return Err(RtErr::Msg("invalid reverse forward bind ack")),
     }
 
     let local_addr = resolve_host_addr(local_dst_host, local_dst_port)?;

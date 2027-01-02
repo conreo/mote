@@ -23,6 +23,7 @@ use crate::mote2_runtime::{
     resolve_client_auth, verify_env_known_hosts, wall_unix_seconds, RtErr,
 };
 use crate::openssh_compat::{parse_target_spec, resolve_host_addr};
+use crate::privsep::ManagedPty;
 use crate::pty_sys::{
     read_stdin_nonblocking, write_secret_file_0600, LineMode, LocalTty, PtyExit, PtyProcess,
 };
@@ -93,7 +94,7 @@ fn wait_udp_or_fd(sock: &UdpSocket, extra_fd: Option<i32>, timeout: Duration) {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pump_server_pty_step(
     sess: &mut ServerSession,
-    proc: &mut PtyProcess,
+    proc: &mut ManagedPty,
     vt_replies: &mut VecDeque<Vec<u8>>,
     pty_buf: &mut [u8],
     child_exit: &mut Option<PtyExit>,
@@ -487,7 +488,9 @@ fn run_live_server_inner(
         fmt_sock_addr(client_addr)
     );
 
-    let mut proc = PtyProcess::spawn(shell, &[], 24, 80).map_err(|e| RtErr::Io("spawn pty", e))?;
+    let mut proc = ManagedPty::Local(
+        PtyProcess::spawn(shell, &[], 24, 80).map_err(|e| RtErr::Io("spawn pty", e))?,
+    );
     let mut rx_buf = [0u8; 2048];
     let mut pty_buf = [0u8; 8192];
     let mut unsent_udp: VecDeque<Vec<u8>> = VecDeque::new();

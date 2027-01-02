@@ -326,7 +326,7 @@ pub fn print_main_help() {
   {c}blob fetch{r} <sha256> <host>    {d}[experimental]{r} Fetch a stored exec output blob
 
 {b}SERVER & AUDIT{r}
-  {c}daemon{r}                        Multi-session PQ server {d}(--sandbox for PTYs | --privsep non-PTY){r}
+  {c}daemon{r}                        Multi-session PQ server {d}(--privsep multi-process | --sandbox){r}
   {c}cert{r} issue|inspect            Issue or inspect capability-scoped Ed25519 certificates
   {c}audit verify{r} <jsonl> --server-pub <hex>  Verify Ed25519 hash-chained audit logs
   {c}bench{r}                         Run built-in PQ handshake, VT & sync benchmarks
@@ -507,8 +507,8 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
   {c}--listen-tcp <ip:port>{r}      Exec/cp/forward/fallback TCP listener {d}(alias: --tcp, default 0.0.0.0:4443){r}
   {c}--no-udp{r} / {c}--no-tcp{r}         Disable UDP or TCP listener {d}(cannot disable both){r}
   {c}--audit-log <jsonl>{r}         Ed25519 hash-chained signed event log
-  {c}--sandbox{r}                   Recommended interactive mode (Linux seccomp-bpf denylist; allows PTYs)
-  {c}--privsep{r}                   Restricted non-PTY mode (Monitor broker + locked no-exec/no-fork worker; denies PTYs)
+  {c}--sandbox{r}                   Single-process seccomp-bpf denylist hardening
+  {c}--privsep{r}                   Multi-process isolation (Monitor exec+PTY broker + locked no-exec/no-fork worker)
   {c}--run-as <user>{r}             Drop privileges after binding sockets {d}(not combinable with --privsep){r}
   {c}--shell <path>{r}              Override default login shell for PTYs"
         )),

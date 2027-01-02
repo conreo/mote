@@ -718,3 +718,230 @@ fn sec_v04_anti_squatting_and_privsep_bootstrap_loopback_only() {
         "forged non-loopback bootstrap frame must be rejected"
     );
 }
+
+#[test]
+fn privsep_pty_broker_auth_resize_exit_and_live_daemon_e2e() {
+    use mote::privsep::spawn_privsep_broker;
+    use mote::pty_sys::{resolve_default_shell, PtyExit};
+    use std::process::{Command, Stdio};
+    use std::thread;
+
+    // 1. Direct MPP1 broker test: bad-token rejection + valid spawn + I/O + resize + exit code
+    let stop = Arc::new(AtomicBool::new(false));
+    let (client, bh) =
+        spawn_privsep_broker(stop.clone(), resolve_default_shell()).expect("spawn privsep broker");
+
+    let mut bad = client.clone();
+    bad.token = Zeroizing::new([0xEE; 32]);
+    assert!(
+        bad.spawn_pty(24, 80).is_err(),
+        "MPP1 PTY broker must reject wrong bearer token"
+    );
+
+    let mut pty = client.spawn_pty(24, 80).expect("spawn broker PTY");
+    pty.resize(30, 100).expect("resize broker PTY");
+    #[cfg(unix)]
+    let cmd = b"printf 'MPP1_DIRECT_OK\\n'; exit 42\n";
+    #[cfg(windows)]
+    let cmd = b"echo MPP1_DIRECT_OK & exit 42\r\n";
+    let mut off = 0usize;
+    let dl = Instant::now() + Duration::from_secs(5);
+    while off < cmd.len() && Instant::now() < dl {
+        match pty.write_nonblocking(&cmd[off..]) {
+            Ok(n) => off += n,
+            Err(_) => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    let mut buf = [0u8; 4096];
+    let mut collected = Vec::new();
+    let mut exit_seen = None;
+    let dl = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < dl {
+        match pty.read_nonblocking(&mut buf) {
+            Ok(n) if n > 0 => collected.extend_from_slice(&buf[..n]),
+            _ => {}
+        }
+        if let Some(ex) = pty.try_wait() {
+            exit_seen = Some(ex);
+            // Drain any trailing bytes queued before EOF
+            while let Ok(n) = pty.read_nonblocking(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                collected.extend_from_slice(&buf[..n]);
+            }
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let out_s = String::from_utf8_lossy(&collected);
+    assert!(
+        out_s.contains("MPP1_DIRECT_OK"),
+        "expected MPP1_DIRECT_OK in broker PTY output, got: {out_s:?}"
+    );
+    assert_eq!(exit_seen, Some(PtyExit::Code(42)));
+    drop(pty);
+    stop.store(true, Ordering::Relaxed);
+    let _ = bh.join();
+
+    // 2. Full two-process `mote daemon --privsep` E2E on Unix:
+    //    verifies interactive UDP PTY, TCP PTY, --raw PTY, and exec all work through Monitor broker
+    //    while the network worker stays kernel-locked (seccomp-bpf / Seatbelt).
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        let dir = unique_tmp_dir("privsep_pty_e2e");
+        let srv_key = dir.join("host.key");
+        let cli_key = dir.join("cli.key");
+        let auth_file = dir.join("authorized_keys");
+        let audit_file = dir.join("audit.jsonl");
+
+        let srv_seed = [0x61; 32];
+        let cli_seed = [0x62; 32];
+        let srv_pub = IdentityKey::from_seed(srv_seed).public;
+        let cli_pub = IdentityKey::from_seed(cli_seed).public;
+        let srv_pub_hex = mote::varint::hex_encode(&srv_pub);
+        fs::write(&srv_key, mote::varint::hex_encode(&srv_seed)).unwrap();
+        fs::write(&cli_key, mote::varint::hex_encode(&cli_seed)).unwrap();
+        fs::write(&auth_file, mote::openssh_compat::format_openssh_ed25519_pub(&cli_pub, "t") + "\n").unwrap();
+
+        let udp_port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let tcp_port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let bin = env!("CARGO_BIN_EXE_mote");
+        let mut daemon = Command::new(bin)
+            .args([
+                "daemon",
+                "--host-key",
+                srv_key.to_str().unwrap(),
+                "--auth",
+                auth_file.to_str().unwrap(),
+                "--listen-udp",
+                &format!("127.0.0.1:{udp_port}"),
+                "--listen-tcp",
+                &format!("127.0.0.1:{tcp_port}"),
+                "--audit-log",
+                audit_file.to_str().unwrap(),
+                "--shell",
+                "/bin/sh",
+                "--privsep",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn --privsep daemon");
+
+        // Wait for TCP listener to come up
+        let ready_dl = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < ready_dl {
+            if std::net::TcpStream::connect(("127.0.0.1", tcp_port)).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        // 2a. Non-interactive exec through Monitor MPS1 broker
+        let ex = Command::new(bin)
+            .args([
+                "-i",
+                cli_key.to_str().unwrap(),
+                "--server-pub",
+                &srv_pub_hex,
+                &format!("127.0.0.1:{tcp_port}"),
+                "--",
+                "printf PRIVSEP_EXEC_OK",
+            ])
+            .output()
+            .expect("run privsep exec");
+        assert!(ex.status.success(), "privsep exec failed: {:?}", ex);
+        assert_eq!(String::from_utf8_lossy(&ex.stdout), "PRIVSEP_EXEC_OK");
+
+        let run_pty_cmd = |args: &[&str], input: &[u8]| -> (Option<i32>, String, String) {
+            use std::io::Read;
+            let mut child = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn pty client");
+            let mut sin = child.stdin.take().unwrap();
+            let mut sout = child.stdout.take().unwrap();
+            let mut serr = child.stderr.take().unwrap();
+            let out_h = thread::spawn(move || {
+                let mut b = Vec::new();
+                let _ = sout.read_to_end(&mut b);
+                String::from_utf8_lossy(&b).into_owned()
+            });
+            let err_h = thread::spawn(move || {
+                let mut b = Vec::new();
+                let _ = serr.read_to_end(&mut b);
+                String::from_utf8_lossy(&b).into_owned()
+            });
+            thread::sleep(Duration::from_millis(120));
+            sin.write_all(input).unwrap();
+            sin.flush().unwrap();
+            let status = child.wait().expect("wait pty client");
+            drop(sin);
+            (status.code(), out_h.join().unwrap(), err_h.join().unwrap())
+        };
+
+        let tcp_target = format!("127.0.0.1:{tcp_port}");
+        let udp_target = format!("127.0.0.1:{udp_port}");
+
+        // 2b. Interactive --raw PTY through Monitor MPP1 broker
+        let (raw_code, raw_s, raw_err) = run_pty_cmd(
+            &["--raw", "-i", cli_key.to_str().unwrap(), "--server-pub", &srv_pub_hex, &tcp_target],
+            b"printf 'PRIVSEP_RAW_OK\\n'; exit 11\n",
+        );
+        assert!(
+            raw_s.contains("PRIVSEP_RAW_OK"),
+            "expected PRIVSEP_RAW_OK in --privsep --raw output, got stdout={raw_s:?} stderr={raw_err:?}",
+        );
+        assert_eq!(raw_code, Some(11));
+
+        // 2c. Interactive TCP state-sync PTY through Monitor MPP1 broker
+        let (tcp_code, tcp_s, tcp_err) = run_pty_cmd(
+            &["--tcp", "-i", cli_key.to_str().unwrap(), "--server-pub", &srv_pub_hex, &tcp_target],
+            b"printf 'PRIVSEP_TCP_PTY_OK\\n'; exit 9\n",
+        );
+        assert!(
+            tcp_s.contains("PRIVSEP_TCP_PTY_OK"),
+            "expected PRIVSEP_TCP_PTY_OK in --privsep --tcp PTY, got stdout={tcp_s:?} stderr={tcp_err:?}",
+        );
+        assert_eq!(tcp_code, Some(9));
+
+        // 2d. Interactive UDP roaming PTY through Monitor MPP1 broker
+        let (udp_code, udp_s, udp_err) = run_pty_cmd(
+            &["-i", cli_key.to_str().unwrap(), "--server-pub", &srv_pub_hex, &udp_target],
+            b"printf 'PRIVSEP_UDP_PTY_OK\\n'; exit 7\n",
+        );
+        assert!(
+            udp_s.contains("PRIVSEP_UDP_PTY_OK"),
+            "expected PRIVSEP_UDP_PTY_OK in --privsep UDP PTY, got stdout={udp_s:?} stderr={udp_err:?}",
+        );
+        assert_eq!(udp_code, Some(7));
+
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+
+        let audit_txt = fs::read_to_string(&audit_file).expect("read privsep audit log");
+        assert!(audit_txt.contains("\"event\":\"exec\""));
+        assert!(audit_txt.contains("\"event\":\"raw_pty_open\""));
+        assert!(audit_txt.contains("\"event\":\"tcp_pty_open\""));
+        assert!(audit_txt.contains("\"event\":\"udp_pty_open\""));
+        let count = mote::v03_ops::verify_audit_jsonl(&audit_txt, &srv_pub)
+            .expect("verify privsep audit log");
+        assert!(count >= 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

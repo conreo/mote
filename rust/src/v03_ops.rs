@@ -46,7 +46,8 @@ use crate::openssh_compat::{
     format_openssh_fingerprint_sha256, parse_target_spec,
     resolve_host_addr, OpenSshError, SkAuthorizedKey,
 };
-use crate::pty_sys::{read_stdin_nonblocking, LocalTty, PtyProcess};
+use crate::privsep::{ExecBrokerClient, ManagedPty};
+use crate::pty_sys::{read_stdin_nonblocking, LocalTty};
 use crate::varint::{hex_decode_32, hex_encode_into};
 
 pub const UDP_PUBKEY_PROBE_LEN: usize = 34;
@@ -916,7 +917,7 @@ fn probe_server_pub_tcp_inner(target_spec: &str, default_port: u16) -> Result<[u
         if n == 0 {
             break;
         }
-        for p in tb.push_and_drain(&rx[..n])? {
+        if let Some(p) = tb.push_and_drain(&rx[..n])?.into_iter().next() {
             if p.len() == 34 && p[0] == PKT_V2_PUBKEY_PROBE && p[1] == PROTO_V2 {
                 let mut pub_k = [0u8; 32];
                 pub_k.copy_from_slice(&p[2..34]);
@@ -1539,7 +1540,7 @@ fn unpack_dir_archive_inner(bytes: &[u8], dst_dir: &Path) -> Result<usize, RtErr
                 }
                 extracted += 1;
             }
-            _ => unreachable!(),
+            _ => return Err(RtErr::Msg("invalid archive entry kind")),
         }
     }
     Ok(extracted)
@@ -2004,7 +2005,7 @@ pub fn parse_raw_pty_size(spec: &str) -> (u16, u16) {
     (24, 80)
 }
 
-fn flush_raw_pty_input(proc: &mut PtyProcess, pending_in: &mut Vec<u8>, in_off: &mut usize) -> bool {
+fn flush_raw_pty_input(proc: &mut ManagedPty, pending_in: &mut Vec<u8>, in_off: &mut usize) -> bool {
     let mut progressed = false;
     while *in_off < pending_in.len() {
         match proc.write_nonblocking(&pending_in[*in_off..]) {
@@ -2049,10 +2050,12 @@ pub(crate) fn serve_raw_pty_channel(
     chan_id: u64,
     size_spec: &str,
     shell: &str,
+    strict_worker_sandbox: bool,
+    exec_broker: Option<&ExecBrokerClient>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), RtErr> {
     let (rows, cols) = parse_raw_pty_size(size_spec);
-    let mut proc = PtyProcess::spawn(shell, &[], rows, cols)
+    let mut proc = ManagedPty::spawn(shell, rows, cols, strict_worker_sandbox, exec_broker)
         .map_err(|e| RtErr::Io("spawn raw pty", e))?;
     let _ = ch.conn.set_nonblocking(true);
     let mut pty_buf = [0u8; MAX_TCP_EXT_DATA];
@@ -2411,10 +2414,7 @@ fn run_raw_pty_scripted_inner(
     let _ = ch.conn.set_read_timeout(Some(Duration::from_secs(10)));
     let mut captured = Vec::new();
     let mut code = 0u32;
-    loop {
-        let Some(frame) = ch.recv_frame()? else {
-            break;
-        };
+    while let Some(frame) = ch.recv_frame()? {
         match frame {
             Mote2Frame::ChanData {
                 chan_id: 1,

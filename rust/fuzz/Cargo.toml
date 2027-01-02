@@ -17,3 +17,24 @@ path = "fuzz_targets/fuzz_parsers.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_handshake"
+path = "fuzz_targets/fuzz_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_vt"
+path = "fuzz_targets/fuzz_vt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_archive_audit"
+path = "fuzz_targets/fuzz_archive_audit.rs"
+test = false
+doc = false
+bench = false

@@ -104,14 +104,14 @@ fn version_bits(ver: u8) -> u32 {
 
 fn mask_bit(mask: u8, r: usize, c: usize) -> bool {
     match mask {
-        0 => (r + c) % 2 == 0,
-        1 => r % 2 == 0,
-        2 => c % 3 == 0,
-        3 => (r + c) % 3 == 0,
-        4 => ((r / 2) + (c / 3)) % 2 == 0,
+        0 => (r + c).is_multiple_of(2),
+        1 => r.is_multiple_of(2),
+        2 => c.is_multiple_of(3),
+        3 => (r + c).is_multiple_of(3),
+        4 => ((r / 2) + (c / 3)).is_multiple_of(2),
         5 => ((r * c) % 2) + ((r * c) % 3) == 0,
-        6 => (((r * c) % 2) + ((r * c) % 3)) % 2 == 0,
-        _ => (((r + c) % 2) + ((r * c) % 3)) % 2 == 0,
+        6 => (((r * c) % 2) + ((r * c) % 3)).is_multiple_of(2),
+        _ => (((r + c) % 2) + ((r * c) % 3)).is_multiple_of(2),
     }
 }
 
@@ -287,11 +287,11 @@ impl QrCode {
         // Terminator (up to 4 zero bits)
         let rem_bits = (total_data * 8).saturating_sub(bits.len()).min(4);
         push_bits(&mut bits, 0, rem_bits);
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits.push(false);
         }
         let mut data_cw = Vec::with_capacity(total_data);
-        for chunk in bits.chunks_exact(8) {
+        for chunk in bits.as_chunks::<8>().0 {
             let mut byte = 0u8;
             for &bit in chunk {
                 byte = (byte << 1) | (bit as u8);

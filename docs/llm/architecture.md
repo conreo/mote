@@ -9,7 +9,7 @@
 | `rust/src/main.rs` | CLI dispatcher, unified endpoint/port/TOFU/ProxyJump resolver, identity precedence, `mote id`/`keygen`/`pair`/`join`/`grant`/`cert`/`audit`/`cp`/`forward`/`attach`/`handoff`/`blob`/`daemon`/`bench` |
 | `rust/src/cli_ui.rs` | Zero-dependency TTY/`NO_COLOR`-aware styling, stdout help screens, 5×9 visual key identicons, OS-CSPRNG keygen animation, actionable error hints |
 | `rust/src/daemon.rs` | Multi-session UDP + TCP daemon, detached named PTYs (1h TTL), `cp` server/client with semantic `ChanClose` error codes, `-L`/`-R` relays, SIGHUP reload |
-| `rust/src/privsep.rs` | `--privsep` Monitor exec broker (`MPB1` stdin bootstrap, loopback auth), SIGHUP forwarding to worker, OS sandboxing (Linux/Android `seccomp-bpf`, macOS Seatbelt, Windows Job Object) |
+| `rust/src/privsep.rs` | `--privsep` Monitor `MPS1` exec + `MPP1` PTY broker (`MPB1` stdin bootstrap, Monitor-pinned shell, loopback constant-time auth, `ManagedPty`), SIGHUP forwarding to worker, OS sandboxing (Linux/Android `seccomp-bpf`, macOS Seatbelt, Windows Job Object) |
 | `rust/src/mote2_crypto.rs` | Unified PQ handshake (`ML-KEM-768 + X25519 + Ed25519` Suite 2 & FIDO2 `sk-ssh-ed25519` Suite 3), HKDF key schedule, epoch rekey/retirement, stateless UDP cookie, `MoteCert`, `AuditLog` |
 | `rust/src/mote2_features.rs` | Extension frames (`0x20..=0x2B`), `TcpFrameBuffer` (`<=16,384 B`), `BlobStore`, `Mote2DaemonHub`, JSON formatting (`push_json_escaped`) |
 | `rust/src/mote2_runtime.rs` | TCP handshake & `TcpV2Channel`, bounded dual-pipe `exec` (`<=16 MiB`), `LogicalKnownHostsGuard` for ProxyJump, `bench-v2` |

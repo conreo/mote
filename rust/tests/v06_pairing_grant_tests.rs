@@ -21,11 +21,15 @@ use mote::pairing::{
 use mote::qr::QrCode;
 use zeroize::Zeroizing;
 
-static NEXT_PORT: AtomicU16 = AtomicU16::new(35200);
+static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
 
 fn free_tcp_addr() -> SocketAddr {
-    for _ in 0..256 {
-        let p = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+    // Use ports below Linux's ephemeral range (32768..60999), seeded by PID so parallel
+    // client sockets never race with listener binds.
+    let base = 24200u16 + ((std::process::id() % 4000) as u16);
+    for _ in 0..512 {
+        let off = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+        let p = base.wrapping_add(off % 4000);
         if let Ok(l) = TcpListener::bind(("127.0.0.1", p)) {
             return l.local_addr().unwrap();
         }
@@ -398,7 +402,7 @@ fn cp_remote_errors_return_readable_messages_not_eof() {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = stop.clone();
     let daemon_h = std::thread::spawn(move || {
-        let _ = run_daemon(DaemonConfig {
+        if let Err(e) = run_daemon(DaemonConfig {
             udp_bind: None,
             tcp_bind: Some(daemon_tcp),
             server_id_seed: Zeroizing::new(srv_seed),
@@ -406,15 +410,20 @@ fn cp_remote_errors_return_readable_messages_not_eof() {
             trusted_cas: Vec::new(),
             shell: mote::pty_sys::resolve_default_shell(),
             stop: stop_c,
-        });
+        }) {
+            eprintln!("cli_modern_ux daemon failed on {daemon_tcp}: {e}");
+        }
     });
+    let mut ready = false;
     let dl = Instant::now() + Duration::from_secs(3);
     while Instant::now() < dl {
         if std::net::TcpStream::connect(daemon_tcp).is_ok() {
+            ready = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(15));
     }
+    assert!(ready, "daemon failed to listen on {daemon_tcp} within 3s");
 
     // 1. Upload to non-existent remote parent dir -> readable ENOENT error (not unexpected EOF)
     let missing_remote = tmp
@@ -1080,7 +1089,7 @@ fn cli_modern_ux_help_version_id_and_default_key_beats_agent() {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = stop.clone();
     let daemon_h = std::thread::spawn(move || {
-        let _ = run_daemon(DaemonConfig {
+        if let Err(e) = run_daemon(DaemonConfig {
             udp_bind: None,
             tcp_bind: Some(daemon_tcp),
             server_id_seed: Zeroizing::new(srv_seed),
@@ -1088,15 +1097,20 @@ fn cli_modern_ux_help_version_id_and_default_key_beats_agent() {
             trusted_cas: Vec::new(),
             shell: mote::pty_sys::resolve_default_shell(),
             stop: stop_c,
-        });
+        }) {
+            eprintln!("cli_modern_ux daemon failed on {daemon_tcp}: {e}");
+        }
     });
+    let mut ready = false;
     let dl = Instant::now() + Duration::from_secs(3);
     while Instant::now() < dl {
         if std::net::TcpStream::connect(daemon_tcp).is_ok() {
+            ready = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(15));
     }
+    assert!(ready, "daemon failed to listen on {daemon_tcp} within 3s");
 
     append_known_host_ed25519(
         &tmp.join(".ssh").join("known_hosts"),

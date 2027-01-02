@@ -73,11 +73,9 @@ impl SimLink {
             self.dropped += 1;
             return;
         }
-        let ser_us = if self.bw_kbps > 0 {
-            (pkt.len() as u64 * 8000) / self.bw_kbps
-        } else {
-            0
-        };
+        let ser_us = (pkt.len() as u64 * 8000)
+            .checked_div(self.bw_kbps)
+            .unwrap_or(0);
         let start_tx = if from_server {
             let s = now_us.max(self.next_s2c_us);
             self.next_s2c_us = s + ser_us;

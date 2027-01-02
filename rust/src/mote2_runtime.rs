@@ -1,7 +1,7 @@
 //! Live MOTE/2 Cross-Platform Runtime (Linux, macOS, Windows):
 //! - Binary-clean non-interactive `exec-serve` / `exec` over TCP/443 PQ hybrid handshake
 //!   (R1 direct argv for restricted grants, R2 UTC `SystemTime`, R7 binary stdout+stderr,
-//!    R8 concurrent bounded 16 MiB pipe drain, R9 single-shot immediate exit & `req_id` correlation)
+//!   R8 concurrent bounded 16 MiB pipe drain, R9 single-shot immediate exit & `req_id` correlation)
 //! - OpenSSH `ssh-ed25519` key & `authorized_keys` loader + `SSH_AUTH_SOCK` agent support
 //! - Optional `MOTE_KNOWN_HOSTS` host-key & `@revoked` verification
 //! - MOTE/2 benchmark report (`bench-v2`) with warmed PQ handshake & AEAD round-trip medians
@@ -337,7 +337,7 @@ mod exec_sys {
             cargs.push(CString::new(sh).map_err(|_| RtErr::Msg("invalid NUL in shell"))?);
             cargs.push(CString::new(command).map_err(|_| RtErr::Msg("invalid NUL in command"))?);
             ptrs.push(cargs[0].as_ptr());
-            ptrs.push(b"-c\0".as_ptr().cast());
+            ptrs.push(c"-c".as_ptr());
             ptrs.push(cargs[1].as_ptr());
         }
         ptrs.push(core::ptr::null());
@@ -397,8 +397,8 @@ mod exec_sys {
                     let _ = libc::dup2(rfd, 0);
                     libc::close(rfd);
                 } else {
-                    let dn = libc::open(b"/dev/null\0".as_ptr().cast(), libc::O_RDONLY);
-                    if dn >= 0 && dn != 0 {
+                    let dn = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                    if dn > 0 {
                         let _ = libc::dup2(dn, 0);
                         libc::close(dn);
                     }
@@ -441,9 +441,7 @@ mod exec_sys {
             };
             if n > 0 {
                 got_errno += n as usize;
-            } else if n == 0 {
-                break;
-            } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 break;
             }
         }

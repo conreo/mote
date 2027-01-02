@@ -1,0 +1,62 @@
+name: Security, Fuzzing & Soak Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  clippy-audit-and-mcp:
+    name: Clippy, RustSec Audit & MCP Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Enforce zero clippy warnings across all targets
+        working-directory: rust
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: RustSec vulnerability advisory audit
+        uses: rustsec/audit-check@v2
+        with:
+          cargo-lock: rust/Cargo.lock
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Python MCP server unit tests
+        run: python3 -m unittest discover -s integrations/mote-mcp -v
+
+  kat-and-soak-chaos:
+    name: Independent KAT & Live --privsep Soak/Chaos
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary (panic=abort, LTO)
+        working-directory: rust
+        run: cargo build --release --locked
+      - name: Independent Python KAT wire & audit-chain verifier
+        run: python3 tests/verify_kat.py
+      - name: Live --privsep UDP chaos, flood, SIGHUP & FD/zombie soak
+        run: python3 tests/soak_chaos.py --quick
+
+  fuzz-smoke-asan:
+    name: libFuzzer + ASan Smoke (4 Targets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz all 4 untrusted parser targets under ASan
+        working-directory: rust
+        run: |
+          for t in fuzz_parsers fuzz_handshake fuzz_vt fuzz_archive_audit; do
+            echo "=== Fuzzing $t (ASan, 20s) ==="
+            cargo +nightly fuzz run "$t" -- -max_total_time=20 -max_len=4096
+          done

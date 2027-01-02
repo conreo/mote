@@ -93,7 +93,7 @@ Interactive VT state-sync frames use tags `< 0x20` (defined in [rust/src/frame.r
 | `0x22` | `ExecExit { req_id, exit_code }` | Server → Client |
 | `0x23` | `ChanOpen { chan_id, kind, target_host, target_port }` | Client → Server (`target_host <= 256 B`) |
 | `0x24` | `ChanData { chan_id, offset, eof, data }` | Bidirectional |
-| `0x25` | `ChanClose { chan_id, code }` | Bidirectional (bulk `cp` error codes: `0` normal, `2` ENOENT, `13` denied, `21` EISDIR, `22` EINVAL, `27` EFBIG; collab observer codes: `0` normal, `2` not found, `13` denied, `110` cert expired; raw PTY passes POSIX exit codes `0..=255` through verbatim, emits `0x1000_007E` for `--privsep` refusal, and reserves `0x1000_006E` as a client-recognized sentinel not currently emitted by the daemon—raw PTY sessions do not enforce mid-session cert expiry) |
+| `0x25` | `ChanClose { chan_id, code }` | Bidirectional (bulk `cp` error codes: `0` normal, `2` ENOENT, `13` denied, `21` EISDIR, `22` EINVAL, `27` EFBIG; collab observer codes: `0` normal, `2` not found, `13` denied, `110` cert expired; raw PTY passes POSIX exit codes `0..=255` through verbatim, emits `0x1000_007E` only if a strict `--privsep` worker has no Monitor PTY broker, and reserves `0x1000_006E` as a client-recognized sentinel not currently emitted by the daemon—raw PTY sessions do not enforce mid-session cert expiry) |
 | `0x26` | `BlobNotice { hash, total_len, summary }` | Server → Client |
 | `0x27` | `BlobFetch { hash, offset, max_len }` | Client → Server |
 | `0x28` | `BlobChunk { hash, offset, eof, data }` | Server → Client |

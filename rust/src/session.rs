@@ -201,7 +201,7 @@ fn compute_rto_us(srtt_us: u64) -> u64 {
 #[inline]
 pub fn adaptive_coalesce_us(srtt_us: u64, unacked_diff: bool) -> u64 {
     if unacked_diff {
-        srtt_us.max(CONGESTED_COALESCE_US).min(500_000)
+        srtt_us.clamp(CONGESTED_COALESCE_US, 500_000)
     } else if srtt_us >= 100_000 {
         40_000
     } else {
@@ -922,18 +922,19 @@ impl ServerSession {
                         let mut batch_bytes = 0usize;
                         for line in lines {
                             let cost = line.len() + 4;
-                            if !batch_lines.is_empty() && batch_bytes + cost > 800 {
-                                if self.pending_p2.len() < MAX_PENDING_P2 {
-                                    let sent = batch_lines.len() as u64;
-                                    self.pending_p2.push(Frame::ScrollbackResp {
-                                        req_id,
-                                        start_line: batch_start,
-                                        total_scrollback: total_sb,
-                                        lines: core::mem::take(&mut batch_lines),
-                                    });
-                                    batch_start += sent;
-                                    batch_bytes = 0;
-                                }
+                            if !batch_lines.is_empty()
+                                && batch_bytes + cost > 800
+                                && self.pending_p2.len() < MAX_PENDING_P2
+                            {
+                                let sent = batch_lines.len() as u64;
+                                self.pending_p2.push(Frame::ScrollbackResp {
+                                    req_id,
+                                    start_line: batch_start,
+                                    total_scrollback: total_sb,
+                                    lines: core::mem::take(&mut batch_lines),
+                                });
+                                batch_start += sent;
+                                batch_bytes = 0;
                             }
                             batch_bytes += cost;
                             batch_lines.push(line);

@@ -239,11 +239,11 @@ pub fn base64_decode(text: &str) -> Result<Vec<u8>, OpenSshError> {
     if s.is_empty() {
         return Ok(Vec::new());
     }
-    if s.len() % 4 != 0 {
+    if !s.len().is_multiple_of(4) {
         return Err(OpenSshError::MalformedBase64);
     }
     let mut out = Vec::with_capacity((s.len() / 4) * 3);
-    for (idx, chunk) in s.chunks_exact(4).enumerate() {
+    for (idx, chunk) in s.as_chunks::<4>().0.iter().enumerate() {
         let last = (idx + 1) * 4 == s.len();
         let v0 = b64_val(chunk[0])?;
         let v1 = b64_val(chunk[1])?;

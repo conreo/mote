@@ -39,7 +39,9 @@ use mote::openssh_compat::{
     resolve_ssh_config, ssh_agent_list_identities, verify_known_hosts_unique, AgentIdentity,
     OpenSshError,
 };
-use mote::privsep::{read_privsep_bootstrap_from_stdin, spawn_exec_broker, spawn_privsep_worker};
+use mote::privsep::{
+    read_privsep_bootstrap_from_stdin, spawn_privsep_broker, spawn_privsep_worker,
+};
 use mote::pty_sys::resolve_default_shell;
 use mote::runtime::{
     generate_identity_file, parse_hex_32, run_live_client_with_cert, run_live_server,
@@ -922,7 +924,7 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
     }
     if sandbox && privsep {
         return Err(CliErr::Msg(
-            "--sandbox and --privsep are mutually exclusive (use --sandbox for interactive PTYs, or --privsep for non-PTY restricted mode)",
+            "--sandbox and --privsep are mutually exclusive (choose either --sandbox or --privsep)",
         ));
     }
     if privsep && run_as_user.is_some() {
@@ -931,12 +933,13 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
         ));
     }
 
-    // Monitor parent process for `--privsep`: disables core dumps, starts the Monitor exec broker,
-    // and launches an isolated worker receiving the broker token strictly over stdin pipe (never env).
+    // Monitor parent process for `--privsep`: disables core dumps, starts the Monitor exec+PTY
+    // broker with the configured shell, and launches an isolated worker receiving credentials over
+    // an anonymous stdin pipe (never in env or argv).
     if privsep && !is_privsep_worker {
         apply_process_hardening(false)?;
         let stop = Arc::new(AtomicBool::new(false));
-        let (broker_client, broker_h) = spawn_exec_broker(stop.clone())?;
+        let (broker_client, broker_h) = spawn_privsep_broker(stop.clone(), shell.clone())?;
         let code = spawn_privsep_worker(args, &broker_client)?;
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = broker_h.join();
@@ -2110,7 +2113,7 @@ fn cmd_grant(args: &[String]) -> Result<ExitCode, CliErr> {
         s.push('}');
         println!("{s}");
     } else {
-        println!("{}", &*grant_str);
+        println!("{}", *grant_str);
         eprintln!(
             "Issued ephemeral grant (serial={}, ttl={}s, caps={}). Treat as a bearer secret; run command-scoped: MOTE_GRANT='...' mote <host>",
             cert.serial,
@@ -2182,10 +2185,8 @@ fn run_cli(args: &[String]) -> Result<ExitCode, CliErr> {
             );
             return Ok(ExitCode::SUCCESS);
         }
-        sub if args_request_help(&args[1..]) => {
-            if print_subcommand_help(sub) {
-                return Ok(ExitCode::SUCCESS);
-            }
+        sub if args_request_help(&args[1..]) && print_subcommand_help(sub) => {
+            return Ok(ExitCode::SUCCESS);
         }
         _ => {}
     }
