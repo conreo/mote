@@ -3164,7 +3164,7 @@ fn run_mote2_tcp_exec_client_inner(
 }
 
 #[allow(dead_code)]
-enum ExecClientSignalAction {
+pub(crate) enum ExecClientSignalAction {
     Send(u8),
     ForceExit(u8),
 }
@@ -3197,7 +3197,7 @@ mod client_exec_sig {
         STATE.get_or_init(|| Mutex::new(None))
     }
 
-    pub(super) struct ExecSignalGuard {
+    pub(crate) struct ExecSignalGuard {
         seen_int: usize,
         seen_term: usize,
         sent_int: bool,
@@ -3205,7 +3205,7 @@ mod client_exec_sig {
     }
 
     impl ExecSignalGuard {
-        pub(super) fn install() -> Self {
+        pub(crate) fn install() -> Self {
             if let Ok(mut guard) = lock_state().lock() {
                 match guard.as_mut() {
                     Some(st) => st.refcount += 1,
@@ -3234,7 +3234,7 @@ mod client_exec_sig {
             }
         }
 
-        pub(super) fn poll(&mut self) -> Option<ExecClientSignalAction> {
+        pub(crate) fn poll(&mut self) -> Option<ExecClientSignalAction> {
             let cur_int = INT_COUNT.load(Ordering::Acquire);
             if cur_int != self.seen_int {
                 let delta = cur_int.wrapping_sub(self.seen_int);
@@ -3286,18 +3286,20 @@ mod client_exec_sig {
 mod client_exec_sig {
     use super::ExecClientSignalAction;
 
-    pub(super) struct ExecSignalGuard;
+    pub(crate) struct ExecSignalGuard;
 
     impl ExecSignalGuard {
-        pub(super) fn install() -> Self {
+        pub(crate) fn install() -> Self {
             Self
         }
 
-        pub(super) fn poll(&mut self) -> Option<ExecClientSignalAction> {
+        pub(crate) fn poll(&mut self) -> Option<ExecClientSignalAction> {
             None
         }
     }
 }
+
+pub(crate) use client_exec_sig::ExecSignalGuard;
 
 #[cold]
 #[inline(never)]
@@ -3330,7 +3332,7 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
         .set_nonblocking(true)
         .map_err(|e| RtErr::Io("tcp nonblocking", e))?;
 
-    let mut sig_guard = client_exec_sig::ExecSignalGuard::install();
+    let mut sig_guard = ExecSignalGuard::install();
 
     let mut tx_buf: Vec<u8> = Vec::with_capacity(32_768);
     let mut tx_off = 0usize;

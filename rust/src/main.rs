@@ -1357,7 +1357,37 @@ fn run_forward_resolved(
                     if mux_check(cp).is_ok() {
                         let _sig_guard = FwdSignalGuard::install();
                         let stop = Arc::new(AtomicBool::new(false));
-                        mux_run_local_port_forward(cp, bind_addr, dst_host, dst_port, stop)?;
+                        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+                        let cp_owned = cp.clone();
+                        let dh_owned = dst_host.clone();
+                        let st = stop.clone();
+                        let handle = std::thread::spawn(move || {
+                            let res = mux_run_local_port_forward(
+                                &cp_owned, bind_addr, &dh_owned, dst_port, st,
+                            );
+                            let _ = tx.send(res);
+                        });
+                        let mut fatal_err: Option<String> = None;
+                        loop {
+                            if FWD_SIG_STOP.load(std::sync::atomic::Ordering::Acquire) {
+                                stop.store(true, std::sync::atomic::Ordering::Release);
+                                break;
+                            }
+                            match rx.recv_timeout(Duration::from_millis(20)) {
+                                Ok(Ok(())) => break,
+                                Ok(Err(e)) => {
+                                    fatal_err = Some(e);
+                                    break;
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        stop.store(true, std::sync::atomic::Ordering::Release);
+                        let _ = handle.join();
+                        if let Some(err) = fatal_err {
+                            return Err(CliErr::Owned(err));
+                        }
                         return Ok(ExitCode::SUCCESS);
                     }
                 }

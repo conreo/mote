@@ -47,14 +47,15 @@ use crate::daemon::enable_tcp_keepalive;
 use crate::mote2_crypto::CAP_ALL_INTERACTIVE;
 #[cfg(unix)]
 use crate::mote2_features::{
-    Mote2Frame, CHAN_KIND_AGENT_FWD, CHAN_KIND_MUX_PING, CHAN_KIND_TCP_FWD, MAX_TCP_EXT_DATA,
-    STREAM_STDERR, STREAM_STDIN, STREAM_STDOUT,
+    is_valid_exec_signal, Mote2Frame, CHAN_KIND_AGENT_FWD, CHAN_KIND_MUX_PING, CHAN_KIND_TCP_FWD,
+    EXEC_SIG_TERM, MAX_TCP_EXT_DATA, STREAM_STDERR, STREAM_STDIN, STREAM_STDOUT,
 };
 #[cfg(unix)]
 use crate::mote2_runtime::{
     client_batch_mode, client_quiet_mode, connect_pq_tcp_with_cert_timeout, flush_tcp_tx,
     fmt_rt_err, ignore_sigpipe, is_would_block, poll_tcp_nb, set_client_batch_mode,
-    set_client_connect_timeout, set_client_quiet_mode, RtErr,
+    set_client_connect_timeout, set_client_quiet_mode, ExecClientSignalAction, ExecSignalGuard,
+    RtErr,
 };
 #[cfg(unix)]
 use crate::v03_ops::{create_dir_all_mode, fmt_sock_addr, push_u64_str};
@@ -80,6 +81,8 @@ const MTMX_TAG_AGENT_RESP: u8 = 0x05;
 const MTMX_TAG_FWD_DATA: u8 = 0x06;
 #[cfg(unix)]
 const MTMX_TAG_FWD_EOF: u8 = 0x07;
+#[cfg(unix)]
+const MTMX_TAG_SIGNAL: u8 = 0x15;
 
 #[cfg(unix)]
 const MTMX_TAG_OK: u8 = 0x80;
@@ -108,6 +111,8 @@ const MTMX_MAX_LOCAL_CLIENTS: usize = 64;
 const MTMX_MAX_PQ_TX_BUF: usize = 262_144;
 #[cfg(unix)]
 const MTMX_MAX_LOCAL_TX_BUF: usize = 262_144;
+#[cfg(unix)]
+const MTMX_MAX_PENDING_STDIN_BUF: usize = 65_536;
 #[cfg(unix)]
 const MTMX_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 #[cfg(unix)]
@@ -232,6 +237,15 @@ pub fn is_control_path_none(path: &str) -> bool {
     path.trim().eq_ignore_ascii_case("none")
 }
 
+fn validate_control_path_token(tok: char, val: &str) -> Result<(), String> {
+    if val.contains('/') || val.contains('\\') || val.contains('\0') || val.contains("..") {
+        return Err(format!(
+            "refusing unsafe ControlPath %{tok} substitution value (path traversal/separator forbidden)"
+        ));
+    }
+    Ok(())
+}
+
 /// Expand OpenSSH-style `ControlPath` tokens (`%r`, `%h`, `%p`, `%n`, `%%`) and leading `~/`.
 /// Returns `Ok(None)` when `template` is `"none"` (multiplexing disabled).
 pub fn expand_control_path(
@@ -267,10 +281,19 @@ pub fn expand_control_path(
             };
             match tok {
                 '%' => expanded.push('%'),
-                'r' => expanded.push_str(&eff_user),
-                'h' => expanded.push_str(host),
+                'r' => {
+                    validate_control_path_token('r', &eff_user)?;
+                    expanded.push_str(&eff_user);
+                }
+                'h' => {
+                    validate_control_path_token('h', host)?;
+                    expanded.push_str(host);
+                }
                 'p' => expanded.push_str(&port_str),
-                'n' => expanded.push_str(alias),
+                'n' => {
+                    validate_control_path_token('n', alias)?;
+                    expanded.push_str(alias);
+                }
                 other => {
                     return Err(format!(
                         "unsupported ControlPath token '%{other}' (supported: %r, %h, %p, %n, %%)"
@@ -571,7 +594,10 @@ mod unix_imp {
             req_id: u64,
             agent_chan_id: u64,
             command: String,
-            queued_stdin: Vec<(bool, Vec<u8>)>,
+            queued_stdin: Vec<Vec<u8>>,
+            queued_bytes: usize,
+            queued_eof: bool,
+            queued_signal: Option<u8>,
         },
         ExecActive {
             req_id: u64,
@@ -648,6 +674,18 @@ mod unix_imp {
             }
             push_mtmx_frame(&mut self.tx_buf, tag, payload);
             let _ = self.flush_tx();
+        }
+
+        fn can_read_from_local(&self, pq_room: bool) -> bool {
+            if self.aborted || matches!(self.state, LocalClientState::Closing) {
+                return false;
+            }
+            match &self.state {
+                LocalClientState::ExecPendingAgent { queued_bytes, .. } => {
+                    *queued_bytes < MTMX_MAX_PENDING_STDIN_BUF
+                }
+                _ => pq_room,
+            }
         }
 
         fn is_done(&self) -> bool {
@@ -894,6 +932,9 @@ mod unix_imp {
                                 agent_chan_id,
                                 command,
                                 queued_stdin,
+                                queued_bytes: _,
+                                queued_eof,
+                                queued_signal,
                             } = prev
                             {
                                 let _ = ch.seal_frame_into(
@@ -901,12 +942,36 @@ mod unix_imp {
                                     false,
                                     &mut pq_tx,
                                 );
-                                for (s_eof, s_data) in queued_stdin {
+                                for s_data in queued_stdin {
+                                    let mut off = 0usize;
+                                    while off < s_data.len() {
+                                        let take = (s_data.len() - off).min(MAX_TCP_EXT_DATA);
+                                        let _ = ch.seal_exec_data_into(
+                                            req_id,
+                                            STREAM_STDIN,
+                                            false,
+                                            &s_data[off..off + take],
+                                            &mut pq_tx,
+                                        );
+                                        off += take;
+                                    }
+                                }
+                                if queued_eof {
                                     let _ = ch.seal_exec_data_into(
                                         req_id,
                                         STREAM_STDIN,
-                                        s_eof,
-                                        &s_data,
+                                        true,
+                                        &[],
+                                        &mut pq_tx,
+                                    );
+                                }
+                                if let Some(sig) = queued_signal {
+                                    let _ = ch.seal_frame_into(
+                                        &Mote2Frame::ExecSignal {
+                                            req_id,
+                                            signal: sig,
+                                        },
+                                        false,
                                         &mut pq_tx,
                                     );
                                 }
@@ -996,12 +1061,16 @@ mod unix_imp {
                 if cli.flush_tx() {
                     did_work = true;
                 }
-                if !cli.aborted
-                    && !matches!(cli.state, LocalClientState::Closing)
-                    && pq_tx.len().saturating_sub(pq_tx_off) < MTMX_MAX_PQ_TX_BUF
-                {
+                let pq_room = pq_tx.len().saturating_sub(pq_tx_off) < MTMX_MAX_PQ_TX_BUF;
+                if cli.can_read_from_local(pq_room) {
                     let mut peer_eof = false;
-                    for _ in 0..4 {
+                    let max_reads = if matches!(cli.state, LocalClientState::ExecPendingAgent { .. })
+                    {
+                        1
+                    } else {
+                        4
+                    };
+                    for _ in 0..max_reads {
                         match cli.stream.read(&mut u_tmp) {
                             Ok(0) => {
                                 peer_eof = true;
@@ -1129,6 +1198,9 @@ mod unix_imp {
                                         agent_chan_id: ag_cid,
                                         command,
                                         queued_stdin: Vec::new(),
+                                        queued_bytes: 0,
+                                        queued_eof: false,
+                                        queued_signal: None,
                                     };
                                 } else {
                                     let _ = ch.seal_frame_into(
@@ -1170,14 +1242,32 @@ mod unix_imp {
                                     remote_eof: false,
                                 };
                             }
-                            LocalClientState::ExecPendingAgent { queued_stdin, .. }
-                                if tag == MTMX_TAG_STDIN || tag == MTMX_TAG_STDIN_EOF =>
-                            {
-                                let is_eof = tag == MTMX_TAG_STDIN_EOF;
-                                if queued_stdin.len() < 16 {
-                                    queued_stdin.push((is_eof, payload));
+                            LocalClientState::ExecPendingAgent {
+                                queued_stdin,
+                                queued_bytes,
+                                queued_eof,
+                                queued_signal,
+                                ..
+                            } => match tag {
+                                MTMX_TAG_STDIN => {
+                                    if !*queued_eof && !payload.is_empty() {
+                                        *queued_bytes = queued_bytes.saturating_add(payload.len());
+                                        queued_stdin.push(payload);
+                                    }
                                 }
-                            }
+                                MTMX_TAG_STDIN_EOF => {
+                                    *queued_eof = true;
+                                }
+                                MTMX_TAG_SIGNAL
+                                    if payload.len() == 1 && is_valid_exec_signal(payload[0]) =>
+                                {
+                                    *queued_signal = Some(payload[0]);
+                                }
+                                _ => {
+                                    cli.aborted = true;
+                                    break;
+                                }
+                            },
                             LocalClientState::ExecActive {
                                 req_id,
                                 agent_chan_id,
@@ -1203,6 +1293,18 @@ mod unix_imp {
                                         STREAM_STDIN,
                                         true,
                                         &[],
+                                        &mut pq_tx,
+                                    );
+                                }
+                                MTMX_TAG_SIGNAL
+                                    if payload.len() == 1 && is_valid_exec_signal(payload[0]) =>
+                                {
+                                    let _ = ch.seal_frame_into(
+                                        &Mote2Frame::ExecSignal {
+                                            req_id: *req_id,
+                                            signal: payload[0],
+                                        },
+                                        false,
                                         &mut pq_tx,
                                     );
                                 }
@@ -1310,6 +1412,12 @@ mod unix_imp {
                     }
 
                     if peer_eof {
+                        cli.aborted = true;
+                    }
+                }
+
+                if cli.is_done() {
+                    if cli.aborted {
                         match cli.state {
                             LocalClientState::TcpFwdActive { chan_id, .. } => {
                                 let _ = ch.seal_frame_into(
@@ -1319,10 +1427,29 @@ mod unix_imp {
                                 );
                             }
                             LocalClientState::ExecActive {
-                                agent_chan_id: Some(ag_cid),
-                                ..
+                                req_id,
+                                agent_chan_id,
+                            } => {
+                                let _ = ch.seal_frame_into(
+                                    &Mote2Frame::ExecSignal {
+                                        req_id,
+                                        signal: EXEC_SIG_TERM,
+                                    },
+                                    false,
+                                    &mut pq_tx,
+                                );
+                                if let Some(ag_cid) = agent_chan_id {
+                                    let _ = ch.seal_frame_into(
+                                        &Mote2Frame::ChanClose {
+                                            chan_id: ag_cid,
+                                            code: 0,
+                                        },
+                                        false,
+                                        &mut pq_tx,
+                                    );
+                                }
                             }
-                            | LocalClientState::ExecPendingAgent {
+                            LocalClientState::ExecPendingAgent {
                                 agent_chan_id: ag_cid,
                                 ..
                             } => {
@@ -1337,11 +1464,7 @@ mod unix_imp {
                             }
                             _ => {}
                         }
-                        cli.aborted = true;
                     }
-                }
-
-                if cli.is_done() {
                     clients.swap_remove(cidx);
                     last_active = Instant::now();
                     did_work = true;
@@ -1361,7 +1484,12 @@ mod unix_imp {
                 }
             }
 
-            if !did_work && !exit_requested {
+            let pq_room = pq_tx.len().saturating_sub(pq_tx_off) < MTMX_MAX_PQ_TX_BUF;
+            let has_local_rx = clients
+                .iter()
+                .any(|c| c.rx_off < c.rx_buf.len() && c.can_read_from_local(pq_room));
+
+            if !did_work && !exit_requested && !has_local_rx {
                 let mut pfds = Vec::with_capacity(2 + clients.len());
                 pfds.push(libc::pollfd {
                     fd: ch.conn.as_raw_fd(),
@@ -1378,10 +1506,9 @@ mod unix_imp {
                     events: libc::POLLIN,
                     revents: 0,
                 });
-                let pq_room = pq_tx.len().saturating_sub(pq_tx_off) < MTMX_MAX_PQ_TX_BUF;
                 for cli in &clients {
                     let mut ev: libc::c_short = 0;
-                    if !matches!(cli.state, LocalClientState::Closing) && pq_room {
+                    if cli.can_read_from_local(pq_room) {
                         ev |= libc::POLLIN;
                     }
                     if cli.tx_off < cli.tx_buf.len() {
@@ -1546,6 +1673,7 @@ mod unix_imp {
             .set_nonblocking(true)
             .map_err(|e| format!("mux nonblocking: {e}"))?;
 
+        let mut sig_guard = ExecSignalGuard::install();
         let mut tx_buf: Vec<u8> = Vec::with_capacity(16_384);
         let mut tx_off = 0usize;
         let mut rx_buf: Vec<u8> = Vec::with_capacity(16_384);
@@ -1560,6 +1688,20 @@ mod unix_imp {
 
         loop {
             let mut did_work = false;
+
+            if let Some(action) = sig_guard.poll() {
+                match action {
+                    ExecClientSignalAction::Send(sig_code) => {
+                        push_mtmx_frame(&mut tx_buf, MTMX_TAG_SIGNAL, &[sig_code]);
+                        did_work = true;
+                    }
+                    ExecClientSignalAction::ForceExit(code) => {
+                        let _ = out_io.flush();
+                        let _ = err_io.flush();
+                        return Ok(code);
+                    }
+                }
+            }
 
             if !stdin_eof && tx_buf.len().saturating_sub(tx_off) < MTMX_MAX_LOCAL_TX_BUF {
                 if let Some(ref rx) = stdin_rx {
@@ -2107,6 +2249,8 @@ mod unix_imp {
             .map_err(|e| format!("locate mote binary for ControlMaster: {e}"))?;
         let mut child = std::process::Command::new(exe)
             .arg("_mux-master")
+            .env_remove("MOTE_GRANT")
+            .env_remove("MOTE_KEY_PASSPHRASE")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

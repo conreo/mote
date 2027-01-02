@@ -47,8 +47,9 @@ use crate::openssh_compat::{
     resolve_host_addr, KeyPolicyBinding, KeyUserBinding, SkAuthorizedKey,
 };
 use crate::privsep::{
-    apply_daemon_seccomp, apply_strict_worker_sandbox, ExecBrokerClient, HostSigner, ManagedPty,
-    CP_IPC_DATA, CP_IPC_EOF, CP_IPC_OK, CP_IPC_RESUME_INFO,
+    apply_daemon_seccomp, apply_strict_worker_sandbox, BrokerCpStream, ExecBrokerClient,
+    HostSigner, ManagedPty, CP_IPC_DATA, CP_IPC_EOF, CP_IPC_OK, CP_IPC_RESUME_INFO,
+    MAX_CP_IPC_PAYLOAD,
 };
 use crate::pty_sys::{
     create_exclusive_file_0600, is_user_denied_err, validate_in_process_target_user, LocalTty,
@@ -3409,6 +3410,7 @@ fn handle_tcp_client(
                 &link,
                 allow_root_users,
                 max_cp_bytes,
+                strict_worker_sandbox,
                 exec_broker.as_ref(),
                 &collab,
                 &aud,
@@ -3627,12 +3629,36 @@ enum MuxBulkCp {
         hasher: Sha256,
         total: u64,
     },
+    BrokerUpload {
+        chan_id: u64,
+        stream: BrokerCpStream,
+        hasher: Sha256,
+        total: u64,
+    },
+    BrokerDownload {
+        chan_id: u64,
+        stream: BrokerCpStream,
+        hasher: Sha256,
+        total: u64,
+    },
 }
 
 impl MuxBulkCp {
     fn chan_id(&self) -> u64 {
         match self {
-            Self::Upload { chan_id, .. } | Self::Download { chan_id, .. } => *chan_id,
+            Self::Upload { chan_id, .. }
+            | Self::Download { chan_id, .. }
+            | Self::BrokerUpload { chan_id, .. }
+            | Self::BrokerDownload { chan_id, .. } => *chan_id,
+        }
+    }
+
+    fn abort_broker(&mut self) {
+        match self {
+            Self::BrokerUpload { stream, .. } | Self::BrokerDownload { stream, .. } => {
+                stream.send_abort();
+            }
+            Self::Upload { .. } | Self::Download { .. } => {}
         }
     }
 }
@@ -3675,6 +3701,7 @@ fn serve_tcp_mux_session(
     link: &ConfirmedClientMeta,
     allow_root_users: bool,
     max_cp_bytes: u64,
+    strict_worker_sandbox: bool,
     exec_broker: Option<&ExecBrokerClient>,
     collab: &SharedCollabHub,
     aud: &ClientAudit<'_>,
@@ -3704,6 +3731,7 @@ fn serve_tcp_mux_session(
     let mut tcp_fwds: Vec<MuxTcpFwd> = Vec::new();
     let mut bulk_cps: Vec<MuxBulkCp> = Vec::new();
     let mut agent_fwds: Vec<MuxAgentFwd> = Vec::new();
+    let in_flight_connects = Arc::new(AtomicUsize::new(0));
     let (fwd_conn_tx, fwd_conn_rx) =
         std::sync::mpsc::channel::<(u64, Result<TcpStream, String>)>();
 
@@ -3717,6 +3745,9 @@ fn serve_tcp_mux_session(
             // Immediately drop all child processes, forwards, temp files, and remote agent sockets.
             execs.clear();
             tcp_fwds.clear();
+            for cp in &mut bulk_cps {
+                cp.abort_broker();
+            }
             bulk_cps.clear();
             agent_fwds.clear();
             let _ = ch.conn.set_nonblocking(false);
@@ -3764,8 +3795,15 @@ fn serve_tcp_mux_session(
             Err(_) => break,
         }
 
-        // 3. Read encrypted frames from client (with bounded backpressure).
-        if ch.pending.len() < 8 {
+        // 3. Read encrypted frames from client (with bounded TX and STDIN backpressure).
+        let stdin_backpressured = execs.iter().any(|e| {
+            !e.backend_stdin_closed
+                && e.pending_stdin.len().saturating_sub(e.stdin_off) >= MAX_MUX_STDIN_BUF
+        });
+        if ch.pending.len() < 8
+            && !stdin_backpressured
+            && tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF
+        {
             match poll_tcp_nb(&mut ch.conn, &mut ch.tb, &mut ch.pending, &mut rx_tmp) {
                 Ok(None) | Err(_) => break,
                 Ok(Some(0)) => {}
@@ -3773,11 +3811,21 @@ fn serve_tcp_mux_session(
             }
         }
 
-        while let Some(pkt) = ch.pending.pop_front() {
+        while !execs.iter().any(|e| {
+            !e.backend_stdin_closed
+                && e.pending_stdin.len().saturating_sub(e.stdin_off) >= MAX_MUX_STDIN_BUF
+        }) && tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF
+        {
+            let Some(pkt) = ch.pending.pop_front() else {
+                break;
+            };
             did_work = true;
             if rev.is_revoked() {
                 execs.clear();
                 tcp_fwds.clear();
+                for cp in &mut bulk_cps {
+                    cp.abort_broker();
+                }
                 bulk_cps.clear();
                 agent_fwds.clear();
                 let _ = ch.conn.set_nonblocking(false);
@@ -3800,6 +3848,17 @@ fn serve_tcp_mux_session(
                     ) {
                         aud.rec("exec_denied", &command);
                         seal_mux_exec_error(&mut ch, &mut tx_buf, req_id, 126, &e.to_string())?;
+                        continue;
+                    }
+                    if strict_worker_sandbox && exec_broker.is_none() {
+                        aud.rec("exec_denied", &command);
+                        seal_mux_exec_error(
+                            &mut ch,
+                            &mut tx_buf,
+                            req_id,
+                            126,
+                            "privsep worker requires exec broker",
+                        )?;
                         continue;
                     }
                     if execs.len() >= MAX_MUX_EXECS || execs.iter().any(|e| e.req_id == req_id) {
@@ -3859,11 +3918,8 @@ fn serve_tcp_mux_session(
                 } => {
                     if let Some(ex) = execs.iter_mut().find(|e| e.req_id == req_id) {
                         if !data.is_empty() && !ex.backend_stdin_closed && !ex.client_stdin_eof {
-                            let queued = ex.pending_stdin.len().saturating_sub(ex.stdin_off);
-                            if queued.saturating_add(data.len()) <= MAX_MUX_STDIN_BUF * 2 {
-                                ex.pending_stdin.extend_from_slice(&data);
-                                ex.flush_stdin();
-                            }
+                            ex.pending_stdin.extend_from_slice(&data);
+                            ex.flush_stdin();
                         }
                         if eof {
                             ex.client_stdin_eof = true;
@@ -3933,6 +3989,16 @@ fn serve_tcp_mux_session(
                         )?;
                         continue;
                     }
+                    let Some(connect_slot) =
+                        ActiveSlotGuard::try_acquire(&in_flight_connects, MAX_MUX_FWDS)
+                    else {
+                        ch.seal_frame_into(
+                            &Mote2Frame::ChanClose { chan_id, code: 1 },
+                            false,
+                            &mut tx_buf,
+                        )?;
+                        continue;
+                    };
                     let det = fmt_host_port_plain(&target_host, target_port);
                     aud.rec("tcp_fwd", &det);
                     tcp_fwds.push(MuxTcpFwd {
@@ -3947,6 +4013,7 @@ fn serve_tcp_mux_session(
                     });
                     let tx_c = fwd_conn_tx.clone();
                     std::thread::spawn(move || {
+                        let _connect_slot = connect_slot;
                         let res = resolve_host_addr(&target_host, target_port)
                             .map_err(|e| e.to_string())
                             .and_then(|addr| {
@@ -3983,7 +4050,86 @@ fn serve_tcp_mux_session(
                         )?;
                         continue;
                     }
+                    let path = match validate_cp_path(&target_host) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let code = cp_err_to_code(&e).unwrap_or(CP_ERR_IO);
+                            ch.seal_frame_into(
+                                &Mote2Frame::ChanClose { chan_id, code },
+                                false,
+                                &mut tx_buf,
+                            )?;
+                            continue;
+                        }
+                    };
                     if let Some(ref u) = link.target_user {
+                        if let Some(brk) = exec_broker {
+                            if target_port != CP_MODE_UPLOAD && target_port != CP_MODE_DOWNLOAD {
+                                ch.seal_frame_into(
+                                    &Mote2Frame::ChanClose {
+                                        chan_id,
+                                        code: CP_ERR_IO,
+                                    },
+                                    false,
+                                    &mut tx_buf,
+                                )?;
+                                continue;
+                            }
+                            match brk.open_cp_session(u, target_port, &target_host, max_cp_bytes) {
+                                Ok(stream) => {
+                                    let mut det = String::with_capacity(20 + u.len() + target_host.len());
+                                    det.push_str("mode=");
+                                    push_u64_str(&mut det, target_port as u64);
+                                    det.push_str(":user=");
+                                    det.push_str(u);
+                                    det.push(':');
+                                    det.push_str(&target_host);
+                                    aud.rec("bulk_cp", &det);
+                                    let cp_state = if target_port == CP_MODE_UPLOAD {
+                                        MuxBulkCp::BrokerUpload {
+                                            chan_id,
+                                            stream,
+                                            hasher: Sha256::new(),
+                                            total: 0,
+                                        }
+                                    } else {
+                                        MuxBulkCp::BrokerDownload {
+                                            chan_id,
+                                            stream,
+                                            hasher: Sha256::new(),
+                                            total: 0,
+                                        }
+                                    };
+                                    bulk_cps.push(cp_state);
+                                }
+                                Err((code, msg)) => {
+                                    if is_user_denied_err(&msg) {
+                                        aud.rec("user_denied", &msg);
+                                    }
+                                    ch.seal_frame_into(
+                                        &Mote2Frame::ChanClose { chan_id, code },
+                                        false,
+                                        &mut tx_buf,
+                                    )?;
+                                }
+                            }
+                            continue;
+                        }
+                        if strict_worker_sandbox {
+                            let msg = format!(
+                                "privsep worker cannot perform user={u} bulk_cp without broker"
+                            );
+                            aud.rec("user_denied", &msg);
+                            ch.seal_frame_into(
+                                &Mote2Frame::ChanClose {
+                                    chan_id,
+                                    code: CP_ERR_PERMISSION,
+                                },
+                                false,
+                                &mut tx_buf,
+                            )?;
+                            continue;
+                        }
                         if let Err(e) = validate_in_process_target_user(u, allow_root_users) {
                             aud.rec("user_denied", &e.to_string());
                             ch.seal_frame_into(
@@ -3998,7 +4144,6 @@ fn serve_tcp_mux_session(
                         }
                     }
                     let cp_open_res: Result<MuxBulkCp, RtErr> = (|| {
-                        let path = validate_cp_path(&target_host)?;
                         if target_port == CP_MODE_UPLOAD {
                             let (guard, file) = open_exclusive_temp_sibling(path)?;
                             Ok(MuxBulkCp::Upload {
@@ -4124,57 +4269,151 @@ fn serve_tcp_mux_session(
                     } else if let Some(pos) = bulk_cps.iter().position(|c| c.chan_id() == chan_id) {
                         let mut finished = false;
                         let mut err_code: Option<u32> = None;
-                        if let MuxBulkCp::Upload {
-                            dst_path,
-                            guard,
-                            file,
-                            hasher,
-                            total,
-                            ..
-                        } = &mut bulk_cps[pos]
-                        {
-                            if offset != *total {
-                                err_code = Some(CP_ERR_IO);
-                            } else {
-                                let next_total = total.checked_add(data.len() as u64);
-                                if next_total.is_none_or(|t| t > max_cp_bytes) {
-                                    err_code = Some(CP_ERR_TOO_LARGE);
+                        match &mut bulk_cps[pos] {
+                            MuxBulkCp::Upload {
+                                dst_path,
+                                guard,
+                                file,
+                                hasher,
+                                total,
+                                ..
+                            } => {
+                                if offset != *total {
+                                    err_code = Some(CP_ERR_IO);
                                 } else {
-                                    let write_res: Result<(), RtErr> = (|| {
-                                        if !data.is_empty() {
-                                            hasher.update(&data);
-                                            if let Some(f) = file.as_mut() {
-                                                f.write_all(&data)
-                                                    .map_err(|e| RtErr::Io("cp write", e))?;
+                                    let next_total = total.checked_add(data.len() as u64);
+                                    if next_total.is_none_or(|t| t > max_cp_bytes) {
+                                        err_code = Some(CP_ERR_TOO_LARGE);
+                                    } else {
+                                        let write_res: Result<(), RtErr> = (|| {
+                                            if !data.is_empty() {
+                                                hasher.update(&data);
+                                                if let Some(f) = file.as_mut() {
+                                                    f.write_all(&data)
+                                                        .map_err(|e| RtErr::Io("cp write", e))?;
+                                                }
+                                                *total = next_total.unwrap();
                                             }
-                                            *total = next_total.unwrap();
-                                        }
-                                        if eof {
-                                            if let Some(mut f) = file.take() {
-                                                f.flush().map_err(|e| RtErr::Io("cp flush", e))?;
+                                            if eof {
+                                                if let Some(mut f) = file.take() {
+                                                    f.flush()
+                                                        .map_err(|e| RtErr::Io("cp flush", e))?;
+                                                    f.sync_all()
+                                                        .map_err(|e| RtErr::Io("cp sync", e))?;
+                                                }
+                                                fs::rename(guard.path(), dst_path.as_path())
+                                                    .map_err(|e| RtErr::Io("cp rename", e))?;
+                                                guard.disarm();
+                                                let digest: [u8; 32] =
+                                                    hasher.clone().finalize().into();
+                                                ch.seal_frame_into(
+                                                    &Mote2Frame::ChanData {
+                                                        chan_id,
+                                                        offset: *total,
+                                                        eof: true,
+                                                        data: digest.to_vec(),
+                                                    },
+                                                    false,
+                                                    &mut tx_buf,
+                                                )?;
+                                                finished = true;
                                             }
-                                            fs::rename(guard.path(), dst_path.as_path())
-                                                .map_err(|e| RtErr::Io("cp rename", e))?;
-                                            guard.disarm();
-                                            let digest: [u8; 32] = hasher.clone().finalize().into();
-                                            ch.seal_frame_into(
-                                                &Mote2Frame::ChanData {
-                                                    chan_id,
-                                                    offset: *total,
-                                                    eof: true,
-                                                    data: digest.to_vec(),
-                                                },
-                                                false,
-                                                &mut tx_buf,
-                                            )?;
-                                            finished = true;
+                                            Ok(())
+                                        })();
+                                        if let Err(e) = write_res {
+                                            err_code =
+                                                Some(cp_err_to_code(&e).unwrap_or(CP_ERR_IO));
                                         }
-                                        Ok(())
-                                    })();
-                                    if let Err(e) = write_res {
-                                        err_code = Some(cp_err_to_code(&e).unwrap_or(CP_ERR_IO));
                                     }
                                 }
+                            }
+                            MuxBulkCp::BrokerUpload {
+                                stream,
+                                hasher,
+                                total,
+                                ..
+                            } => {
+                                if offset != *total {
+                                    stream.send_abort();
+                                    err_code = Some(CP_ERR_IO);
+                                } else {
+                                    let next_total = total.checked_add(data.len() as u64);
+                                    if next_total.is_none_or(|t| t > max_cp_bytes) {
+                                        stream.send_abort();
+                                        err_code = Some(CP_ERR_TOO_LARGE);
+                                    } else {
+                                        let mut broker_err: Option<u32> = None;
+                                        if !data.is_empty() {
+                                            hasher.update(&data);
+                                            let mut off = 0usize;
+                                            while off < data.len() {
+                                                let take =
+                                                    (data.len() - off).min(MAX_CP_IPC_PAYLOAD);
+                                                if let Err((c, _)) = stream.write_frame(
+                                                    CP_IPC_DATA,
+                                                    &data[off..off + take],
+                                                ) {
+                                                    broker_err = Some(c);
+                                                    break;
+                                                }
+                                                off += take;
+                                            }
+                                            if broker_err.is_none() {
+                                                *total = next_total.unwrap();
+                                            }
+                                        }
+                                        if broker_err.is_none() && eof {
+                                            let worker_sha: [u8; 32] =
+                                                hasher.clone().finalize().into();
+                                            if let Err((c, _)) = stream
+                                                .write_frame(CP_IPC_EOF, &worker_sha)
+                                                .and_then(|()| stream.flush())
+                                            {
+                                                broker_err = Some(c);
+                                            } else {
+                                                match stream.read_frame() {
+                                                    Ok((CP_IPC_OK, pl)) if pl.len() == 40 => {
+                                                        let ipc_total = u64::from_le_bytes(
+                                                            pl[0..8].try_into().unwrap(),
+                                                        );
+                                                        let ipc_sha: [u8; 32] =
+                                                            pl[8..40].try_into().unwrap();
+                                                        if ipc_total != *total
+                                                            || !ct_eq_32(&ipc_sha, &worker_sha)
+                                                        {
+                                                            broker_err = Some(CP_ERR_IO);
+                                                        } else {
+                                                            ch.seal_frame_into(
+                                                                &Mote2Frame::ChanData {
+                                                                    chan_id,
+                                                                    offset: *total,
+                                                                    eof: true,
+                                                                    data: ipc_sha.to_vec(),
+                                                                },
+                                                                false,
+                                                                &mut tx_buf,
+                                                            )?;
+                                                            finished = true;
+                                                        }
+                                                    }
+                                                    Ok(_) => {
+                                                        broker_err = Some(CP_ERR_IO);
+                                                    }
+                                                    Err((c, _)) => {
+                                                        broker_err = Some(c);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Some(c) = broker_err {
+                                            err_code = Some(c);
+                                        }
+                                    }
+                                }
+                            }
+                            MuxBulkCp::Download { .. } | MuxBulkCp::BrokerDownload { .. } => {
+                                bulk_cps[pos].abort_broker();
+                                err_code = Some(CP_ERR_IO);
                             }
                         }
                         if let Some(code) = err_code {
@@ -4195,6 +4434,11 @@ fn serve_tcp_mux_session(
                         break;
                     }
                     tcp_fwds.retain(|f| f.chan_id != chan_id);
+                    for cp in &mut bulk_cps {
+                        if cp.chan_id() == chan_id {
+                            cp.abort_broker();
+                        }
+                    }
                     bulk_cps.retain(|c| c.chan_id() != chan_id);
                     agent_fwds.retain(|a| a.chan_id != chan_id);
                 }
@@ -4426,42 +4670,27 @@ fn serve_tcp_mux_session(
         while cidx < bulk_cps.len() {
             let mut remove_cp = false;
             if tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF {
-                if let MuxBulkCp::Download {
-                    chan_id,
-                    file,
-                    hasher,
-                    total,
-                } = &mut bulk_cps[cidx]
-                {
-                    let cid = *chan_id;
-                    for _ in 0..4 {
-                        if tx_buf.len().saturating_sub(tx_off) >= MAX_MUX_TX_BUF {
-                            break;
-                        }
-                        match file.read(&mut io_chunk) {
-                            Ok(0) => {
-                                let digest: [u8; 32] = hasher.clone().finalize().into();
-                                ch.seal_frame_into(
-                                    &Mote2Frame::ChanData {
-                                        chan_id: cid,
-                                        offset: *total,
-                                        eof: true,
-                                        data: digest.to_vec(),
-                                    },
-                                    false,
-                                    &mut tx_buf,
-                                )?;
-                                remove_cp = true;
-                                did_work = true;
+                match &mut bulk_cps[cidx] {
+                    MuxBulkCp::Download {
+                        chan_id,
+                        file,
+                        hasher,
+                        total,
+                    } => {
+                        let cid = *chan_id;
+                        for _ in 0..4 {
+                            if tx_buf.len().saturating_sub(tx_off) >= MAX_MUX_TX_BUF {
                                 break;
                             }
-                            Ok(n) => {
-                                let next_total = total.checked_add(n as u64);
-                                if next_total.is_none_or(|t| t > max_cp_bytes) {
+                            match file.read(&mut io_chunk) {
+                                Ok(0) => {
+                                    let digest: [u8; 32] = hasher.clone().finalize().into();
                                     ch.seal_frame_into(
-                                        &Mote2Frame::ChanClose {
+                                        &Mote2Frame::ChanData {
                                             chan_id: cid,
-                                            code: CP_ERR_TOO_LARGE,
+                                            offset: *total,
+                                            eof: true,
+                                            data: digest.to_vec(),
                                         },
                                         false,
                                         &mut tx_buf,
@@ -4470,36 +4699,162 @@ fn serve_tcp_mux_session(
                                     did_work = true;
                                     break;
                                 }
-                                hasher.update(&io_chunk[..n]);
-                                ch.seal_frame_into(
-                                    &Mote2Frame::ChanData {
-                                        chan_id: cid,
-                                        offset: *total,
-                                        eof: false,
-                                        data: io_chunk[..n].to_vec(),
-                                    },
-                                    false,
-                                    &mut tx_buf,
-                                )?;
-                                *total = next_total.unwrap();
-                                did_work = true;
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(_) => {
-                                ch.seal_frame_into(
-                                    &Mote2Frame::ChanClose {
-                                        chan_id: cid,
-                                        code: CP_ERR_IO,
-                                    },
-                                    false,
-                                    &mut tx_buf,
-                                )?;
-                                remove_cp = true;
-                                did_work = true;
-                                break;
+                                Ok(n) => {
+                                    let next_total = total.checked_add(n as u64);
+                                    if next_total.is_none_or(|t| t > max_cp_bytes) {
+                                        ch.seal_frame_into(
+                                            &Mote2Frame::ChanClose {
+                                                chan_id: cid,
+                                                code: CP_ERR_TOO_LARGE,
+                                            },
+                                            false,
+                                            &mut tx_buf,
+                                        )?;
+                                        remove_cp = true;
+                                        did_work = true;
+                                        break;
+                                    }
+                                    hasher.update(&io_chunk[..n]);
+                                    ch.seal_frame_into(
+                                        &Mote2Frame::ChanData {
+                                            chan_id: cid,
+                                            offset: *total,
+                                            eof: false,
+                                            data: io_chunk[..n].to_vec(),
+                                        },
+                                        false,
+                                        &mut tx_buf,
+                                    )?;
+                                    *total = next_total.unwrap();
+                                    did_work = true;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => {
+                                    ch.seal_frame_into(
+                                        &Mote2Frame::ChanClose {
+                                            chan_id: cid,
+                                            code: CP_ERR_IO,
+                                        },
+                                        false,
+                                        &mut tx_buf,
+                                    )?;
+                                    remove_cp = true;
+                                    did_work = true;
+                                    break;
+                                }
                             }
                         }
                     }
+                    MuxBulkCp::BrokerDownload {
+                        chan_id,
+                        stream,
+                        hasher,
+                        total,
+                    } => {
+                        let cid = *chan_id;
+                        for _ in 0..4 {
+                            if tx_buf.len().saturating_sub(tx_off) >= MAX_MUX_TX_BUF {
+                                break;
+                            }
+                            match stream.read_frame() {
+                                Ok((CP_IPC_DATA, pl)) => {
+                                    let next_total = total.checked_add(pl.len() as u64);
+                                    if next_total.is_none_or(|t| t > max_cp_bytes) {
+                                        stream.send_abort();
+                                        ch.seal_frame_into(
+                                            &Mote2Frame::ChanClose {
+                                                chan_id: cid,
+                                                code: CP_ERR_TOO_LARGE,
+                                            },
+                                            false,
+                                            &mut tx_buf,
+                                        )?;
+                                        remove_cp = true;
+                                        did_work = true;
+                                        break;
+                                    }
+                                    if !pl.is_empty() {
+                                        hasher.update(&pl);
+                                        let mut off = 0usize;
+                                        while off < pl.len() {
+                                            let take = (pl.len() - off).min(MAX_TCP_EXT_DATA);
+                                            ch.seal_frame_into(
+                                                &Mote2Frame::ChanData {
+                                                    chan_id: cid,
+                                                    offset: *total,
+                                                    eof: false,
+                                                    data: pl[off..off + take].to_vec(),
+                                                },
+                                                false,
+                                                &mut tx_buf,
+                                            )?;
+                                            *total += take as u64;
+                                            off += take;
+                                        }
+                                        did_work = true;
+                                    }
+                                }
+                                Ok((CP_IPC_OK, pl)) if pl.len() == 40 => {
+                                    let ipc_total =
+                                        u64::from_le_bytes(pl[0..8].try_into().unwrap());
+                                    let ipc_sha: [u8; 32] = pl[8..40].try_into().unwrap();
+                                    let local_sha: [u8; 32] = hasher.clone().finalize().into();
+                                    if ipc_total != *total || !ct_eq_32(&local_sha, &ipc_sha) {
+                                        ch.seal_frame_into(
+                                            &Mote2Frame::ChanClose {
+                                                chan_id: cid,
+                                                code: CP_ERR_IO,
+                                            },
+                                            false,
+                                            &mut tx_buf,
+                                        )?;
+                                    } else {
+                                        ch.seal_frame_into(
+                                            &Mote2Frame::ChanData {
+                                                chan_id: cid,
+                                                offset: *total,
+                                                eof: true,
+                                                data: ipc_sha.to_vec(),
+                                            },
+                                            false,
+                                            &mut tx_buf,
+                                        )?;
+                                    }
+                                    remove_cp = true;
+                                    did_work = true;
+                                    break;
+                                }
+                                Ok(_) => {
+                                    stream.send_abort();
+                                    ch.seal_frame_into(
+                                        &Mote2Frame::ChanClose {
+                                            chan_id: cid,
+                                            code: CP_ERR_IO,
+                                        },
+                                        false,
+                                        &mut tx_buf,
+                                    )?;
+                                    remove_cp = true;
+                                    did_work = true;
+                                    break;
+                                }
+                                Err((code, _)) => {
+                                    ch.seal_frame_into(
+                                        &Mote2Frame::ChanClose {
+                                            chan_id: cid,
+                                            code,
+                                        },
+                                        false,
+                                        &mut tx_buf,
+                                    )?;
+                                    remove_cp = true;
+                                    did_work = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    MuxBulkCp::Upload { .. } | MuxBulkCp::BrokerUpload { .. } => {}
                 }
             }
             if remove_cp {
@@ -4509,23 +4864,27 @@ fn serve_tcp_mux_session(
             }
         }
 
-        // 7. Pump active remote SSH agent sockets.
+        // 7. Pump active remote SSH agent sockets (gated on outbound tx_buf headroom).
         for ag in &mut agent_fwds {
-            ag_chunks.clear();
-            if ag.sock.pump_accept_and_read(&mut ag_chunks) {
-                did_work = true;
-                for (conn_id, eof, data) in ag_chunks.drain(..) {
-                    ch.seal_frame_into(
-                        &Mote2Frame::ChanData {
-                            chan_id: ag.chan_id,
-                            offset: conn_id,
-                            eof,
-                            data,
-                        },
-                        false,
-                        &mut tx_buf,
-                    )?;
+            if tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF {
+                ag_chunks.clear();
+                if ag.sock.pump_accept_and_read(&mut ag_chunks) {
+                    did_work = true;
+                    for (conn_id, eof, data) in ag_chunks.drain(..) {
+                        ch.seal_frame_into(
+                            &Mote2Frame::ChanData {
+                                chan_id: ag.chan_id,
+                                offset: conn_id,
+                                eof,
+                                data,
+                            },
+                            false,
+                            &mut tx_buf,
+                        )?;
+                    }
                 }
+            } else if ag.sock.flush_tx_only() {
+                did_work = true;
             }
         }
 
@@ -4537,14 +4896,22 @@ fn serve_tcp_mux_session(
             }
         }
 
-        let has_ready_out = execs.iter().any(|e| e.backend.has_buffered_output())
-            && tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF;
-        let has_active_dl = bulk_cps
-            .iter()
-            .any(|c| matches!(c, MuxBulkCp::Download { .. }))
-            && tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF;
+        let tx_room_now = tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF;
+        let stdin_backpressured_now = execs.iter().any(|e| {
+            !e.backend_stdin_closed
+                && e.pending_stdin.len().saturating_sub(e.stdin_off) >= MAX_MUX_STDIN_BUF
+        });
+        let has_ready_in = !ch.pending.is_empty() && !stdin_backpressured_now && tx_room_now;
+        let has_ready_out =
+            execs.iter().any(|e| e.backend.has_buffered_output()) && tx_room_now;
+        let has_active_dl = bulk_cps.iter().any(|c| {
+            matches!(
+                c,
+                MuxBulkCp::Download { .. } | MuxBulkCp::BrokerDownload { .. }
+            )
+        }) && tx_room_now;
 
-        if !did_work && !has_ready_out && !has_active_dl {
+        if !did_work && !has_ready_in && !has_ready_out && !has_active_dl {
             let short_wait = execs
                 .iter()
                 .any(|e| e.stdout_eof && e.stderr_eof && e.exit_code.is_none())
@@ -4555,16 +4922,21 @@ fn serve_tcp_mux_session(
                 let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(
                     1 + execs.len() * 3 + tcp_fwds.len() + agent_fwds.len() * 2,
                 );
-                let mut conn_ev = libc::POLLIN;
+                let mut conn_ev = 0i16;
+                if !stdin_backpressured_now && tx_room_now {
+                    conn_ev |= libc::POLLIN;
+                }
                 if tx_off < tx_buf.len() {
                     conn_ev |= libc::POLLOUT;
                 }
-                pfds.push(libc::pollfd {
-                    fd: ch.conn.as_raw_fd(),
-                    events: conn_ev,
-                    revents: 0,
-                });
-                let tx_room = tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF;
+                if conn_ev != 0 {
+                    pfds.push(libc::pollfd {
+                        fd: ch.conn.as_raw_fd(),
+                        events: conn_ev,
+                        revents: 0,
+                    });
+                }
+                let tx_room = tx_room_now;
                 for ex in &execs {
                     match &ex.backend {
                         ExecBackend::Local(p) => {
@@ -4636,7 +5008,7 @@ fn serve_tcp_mux_session(
                     }
                 }
                 for ag in &agent_fwds {
-                    ag.sock.push_poll_fds(&mut pfds);
+                    ag.sock.push_poll_fds(&mut pfds, tx_room);
                 }
                 let timeout_ms: libc::c_int = if short_wait { 5 } else { 20 };
                 let _ = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };

@@ -32,7 +32,10 @@ use crate::mote2_features::{
 };
 use crate::mote2_features::{Mote2Frame, MAX_TCP_EXT_DATA};
 #[cfg(unix)]
-use crate::mote2_runtime::{connect_pq_tcp_with_cert, fmt_rt_err, ignore_sigpipe, is_would_block};
+use crate::mote2_runtime::{
+    connect_pq_tcp_with_cert, fmt_rt_err, ignore_sigpipe, is_would_block, ExecClientSignalAction,
+    ExecSignalGuard,
+};
 use crate::mote2_runtime::{flush_tcp_tx, poll_tcp_nb, RtErr, TcpV2Channel};
 use crate::v03_ops::SessionRevocationGuard;
 
@@ -58,6 +61,7 @@ pub const SSH_AGENTC_EXTENSION: u8 = 27;
 pub const AGENT_FAILURE_FRAME: [u8; 5] = [0, 0, 0, 1, SSH_AGENT_FAILURE];
 
 const MAX_CONCURRENT_AGENT_CONNS: usize = 32;
+const MAX_AGENT_CHANNEL_TX_BUF: usize = 262_144;
 #[cfg(unix)]
 const MAX_REMOTE_AGENT_TX_BUF: usize = 512 * 1024;
 #[cfg(unix)]
@@ -574,27 +578,65 @@ mod remote_sock_imp {
             };
 
             let setup_res: Result<UnixListener, RtErr> = (|| {
-                let meta = fs::symlink_metadata(&dir_path)
-                    .map_err(|e| RtErr::Io("stat agent dir", e))?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(RtErr::Msg("remote agent dir is not a real directory"));
+                struct DirFdGuard(RawFd);
+                impl Drop for DirFdGuard {
+                    fn drop(&mut self) {
+                        unsafe {
+                            libc::close(self.0);
+                        }
+                    }
                 }
-                fs::set_permissions(&dir_path, fs::Permissions::from_mode(0o700))
-                    .map_err(|e| RtErr::Io("chmod agent dir 0700", e))?;
+
+                let c_dir = CString::new(dir_path.as_os_str().as_bytes())
+                    .map_err(|_| RtErr::Msg("invalid agent dir path"))?;
+                // Open the private 0700 directory without following symlinks while still owned
+                // by the daemon, so subsequent fchownat/fchown operate exclusively on this inode.
+                let dir_fd = unsafe {
+                    libc::open(
+                        c_dir.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if dir_fd < 0 {
+                    return Err(RtErr::Io(
+                        "open private remote agent dir",
+                        io::Error::last_os_error(),
+                    ));
+                }
+                let dir_fd_guard = DirFdGuard(dir_fd);
+
+                if unsafe { libc::fchmod(dir_fd_guard.0, 0o700 as libc::mode_t) } != 0 {
+                    return Err(RtErr::Io(
+                        "fchmod agent dir 0700",
+                        io::Error::last_os_error(),
+                    ));
+                }
                 let listener = UnixListener::bind(&sock_path)
                     .map_err(|e| RtErr::Io("bind remote agent.sock", e))?;
                 fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))
                     .map_err(|e| RtErr::Io("chmod remote agent.sock 0600", e))?;
                 if let Some((uid, gid)) = switch_ids {
-                    let c_dir = CString::new(dir_path.as_os_str().as_bytes())
-                        .map_err(|_| RtErr::Msg("invalid agent dir path"))?;
-                    let c_sock = CString::new(sock_path.as_os_str().as_bytes())
-                        .map_err(|_| RtErr::Msg("invalid agent sock path"))?;
-                    if unsafe { libc::chown(c_dir.as_ptr(), uid, gid) } != 0
-                        || unsafe { libc::chown(c_sock.as_ptr(), uid, gid) } != 0
+                    // 1. Chown agent.sock WITHOUT following symlinks while dir_path is still
+                    //    0700 owned by the daemon (target_user cannot race/replace agent.sock).
+                    if unsafe {
+                        libc::fchownat(
+                            dir_fd_guard.0,
+                            c"agent.sock".as_ptr(),
+                            uid,
+                            gid,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } != 0
                     {
                         return Err(RtErr::Io(
-                            "chown remote agent socket",
+                            "fchownat remote agent.sock",
+                            io::Error::last_os_error(),
+                        ));
+                    }
+                    // 2. Only after agent.sock is chowned, transfer ownership of dir_fd itself.
+                    if unsafe { libc::fchown(dir_fd_guard.0, uid, gid) } != 0 {
+                        return Err(RtErr::Io(
+                            "fchown remote agent dir",
                             io::Error::last_os_error(),
                         ));
                     }
@@ -714,18 +756,31 @@ mod remote_sock_imp {
             self.conns.retain(|c| !c.is_done());
         }
 
-        pub(crate) fn push_poll_fds(&self, pfds: &mut Vec<libc::pollfd>) {
-            pfds.push(libc::pollfd {
-                fd: self.listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
+        pub(crate) fn flush_tx_only(&mut self) -> bool {
+            let mut did_work = false;
+            for c in &mut self.conns {
+                if c.flush_tx() {
+                    did_work = true;
+                }
+            }
+            self.conns.retain(|c| !c.is_done());
+            did_work
+        }
+
+        pub(crate) fn push_poll_fds(&self, pfds: &mut Vec<libc::pollfd>, want_read: bool) {
+            if want_read {
+                pfds.push(libc::pollfd {
+                    fd: self.listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
             for c in &self.conns {
                 if c.aborted {
                     continue;
                 }
                 let mut ev: libc::c_short = 0;
-                if !c.remote_eof {
+                if want_read && !c.remote_eof {
                     ev |= libc::POLLIN;
                 }
                 if c.tx_off < c.tx_buf.len() {
@@ -786,6 +841,10 @@ mod remote_sock_imp {
             false
         }
 
+        pub(crate) fn flush_tx_only(&mut self) -> bool {
+            false
+        }
+
         pub(crate) fn write_from_client(&mut self, _conn_id: u64, _eof: bool, _data: &[u8]) {}
     }
 }
@@ -843,27 +902,37 @@ pub(crate) fn serve_standalone_agent_fwd_channel(
             return Ok(());
         }
         let mut did_work = false;
-        chunks.clear();
-        if sock.pump_accept_and_read(&mut chunks) {
-            did_work = true;
-            for (conn_id, eof, data) in chunks.drain(..) {
-                ch.seal_frame_into(
-                    &Mote2Frame::ChanData {
-                        chan_id,
-                        offset: conn_id,
-                        eof,
-                        data,
-                    },
-                    false,
-                    &mut tx_buf,
-                )?;
-            }
-        }
         match flush_tcp_tx(&mut ch.conn, &mut tx_buf, &mut tx_off) {
             Ok(p) => did_work |= p,
             Err(_) => break,
         }
-        if ch.pending.is_empty() {
+        chunks.clear();
+        if tx_buf.len().saturating_sub(tx_off) < MAX_AGENT_CHANNEL_TX_BUF {
+            if sock.pump_accept_and_read(&mut chunks) {
+                did_work = true;
+                for (conn_id, eof, data) in chunks.drain(..) {
+                    ch.seal_frame_into(
+                        &Mote2Frame::ChanData {
+                            chan_id,
+                            offset: conn_id,
+                            eof,
+                            data,
+                        },
+                        false,
+                        &mut tx_buf,
+                    )?;
+                }
+            }
+        } else if sock.flush_tx_only() {
+            did_work = true;
+        }
+        if tx_off < tx_buf.len() {
+            match flush_tcp_tx(&mut ch.conn, &mut tx_buf, &mut tx_off) {
+                Ok(p) => did_work |= p,
+                Err(_) => break,
+            }
+        }
+        if ch.pending.is_empty() && tx_buf.len().saturating_sub(tx_off) < MAX_AGENT_CHANNEL_TX_BUF {
             match poll_tcp_nb(&mut ch.conn, &mut ch.tb, &mut ch.pending, &mut rx_tmp) {
                 Ok(None) | Err(_) => break,
                 Ok(Some(0)) => {}
@@ -871,7 +940,10 @@ pub(crate) fn serve_standalone_agent_fwd_channel(
             }
         }
         let mut closed = false;
-        while let Some(pkt) = ch.pending.pop_front() {
+        while tx_buf.len().saturating_sub(tx_off) < MAX_AGENT_CHANNEL_TX_BUF {
+            let Some(pkt) = ch.pending.pop_front() else {
+                break;
+            };
             did_work = true;
             match ch.open_pkt(&pkt)? {
                 Mote2Frame::ChanData {
@@ -892,22 +964,28 @@ pub(crate) fn serve_standalone_agent_fwd_channel(
         if closed {
             break;
         }
-        if !did_work {
+        let tx_room = tx_buf.len().saturating_sub(tx_off) < MAX_AGENT_CHANNEL_TX_BUF;
+        let has_pending_in = !ch.pending.is_empty() && tx_room;
+        if !did_work && !has_pending_in {
             #[cfg(unix)]
             {
                 use std::os::fd::AsRawFd;
                 let mut pfds = Vec::with_capacity(8);
-                pfds.push(libc::pollfd {
-                    fd: ch.conn.as_raw_fd(),
-                    events: libc::POLLIN
-                        | if tx_off < tx_buf.len() {
-                            libc::POLLOUT
-                        } else {
-                            0
-                        },
-                    revents: 0,
-                });
-                sock.push_poll_fds(&mut pfds);
+                let mut conn_ev = 0i16;
+                if tx_room {
+                    conn_ev |= libc::POLLIN;
+                }
+                if tx_off < tx_buf.len() {
+                    conn_ev |= libc::POLLOUT;
+                }
+                if conn_ev != 0 {
+                    pfds.push(libc::pollfd {
+                        fd: ch.conn.as_raw_fd(),
+                        events: conn_ev,
+                        revents: 0,
+                    });
+                }
+                sock.push_poll_fds(&mut pfds, tx_room);
                 let _ = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 20) };
             }
             #[cfg(not(unix))]
@@ -1284,6 +1362,7 @@ where
         .set_nonblocking(true)
         .map_err(|e| RtErr::Io("tcp nonblocking", e))?;
 
+    let mut sig_guard = ExecSignalGuard::install();
     let mut tx_buf: Vec<u8> = Vec::with_capacity(32_768);
     let mut tx_off = 0usize;
     let mut stdin_eof = stdin_rx.is_none();
@@ -1307,6 +1386,27 @@ where
 
     loop {
         let mut did_work = false;
+
+        if let Some(action) = sig_guard.poll() {
+            match action {
+                ExecClientSignalAction::Send(sig_code) => {
+                    ch.seal_frame_into(
+                        &Mote2Frame::ExecSignal {
+                            req_id: 1,
+                            signal: sig_code,
+                        },
+                        false,
+                        &mut tx_buf,
+                    )?;
+                    did_work = true;
+                }
+                ExecClientSignalAction::ForceExit(code) => {
+                    let _ = out_io.flush();
+                    let _ = err_io.flush();
+                    return Ok(code);
+                }
+            }
+        }
 
         if !stdin_eof && tx_buf.len().saturating_sub(tx_off) < MAX_CLIENT_EXEC_TX_BUF {
             if let Some(ref rx) = stdin_rx {
