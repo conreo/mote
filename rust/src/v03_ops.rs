@@ -477,7 +477,43 @@ pub(crate) fn open_validated_auth_command_fd(path: &Path) -> Result<File, String
     check_dir_fd(dir_file.as_raw_fd(), &mut seen_sticky_root)?;
 
     let dir_count = comps.len() - 1;
-    for comp in &comps[..dir_count] {
+    for (idx, comp) in comps[..dir_count].iter().enumerate() {
+        // On macOS, top-level `/var`, `/tmp`, and `/etc` are SIP-protected root-owned symlinks to
+        // `private/{var,tmp,etc}`. Step into `/private` with `O_NOFOLLOW` + full `check_dir_fd`
+        // only when `idx == 0` and the top-level symlink itself is root-owned; every remaining
+        // ancestor and target component still strictly enforces `O_NOFOLLOW`.
+        #[cfg(target_os = "macos")]
+        if idx == 0 && matches!(comp.as_bytes(), b"var" | b"tmp" | b"etc") {
+            let mut lst: libc::stat = unsafe { core::mem::zeroed() };
+            let rc = unsafe {
+                libc::fstatat(
+                    dir_file.as_raw_fd(),
+                    comp.as_ptr(),
+                    &mut lst,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc == 0 && (lst.st_mode & libc::S_IFMT) == libc::S_IFLNK && lst.st_uid == 0 {
+                let priv_fd = unsafe {
+                    libc::openat(
+                        dir_file.as_raw_fd(),
+                        c"private".as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if priv_fd < 0 {
+                    return Err(format!(
+                        "authorized-keys-command ancestor openat '/private' (O_NOFOLLOW): {}",
+                        io::Error::last_os_error()
+                    ));
+                }
+                dir_file = unsafe { File::from_raw_fd(priv_fd) };
+                check_dir_fd(dir_file.as_raw_fd(), &mut seen_sticky_root)?;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = idx;
+
         let next_fd = unsafe {
             libc::openat(
                 dir_file.as_raw_fd(),
