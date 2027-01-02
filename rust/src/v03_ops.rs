@@ -500,13 +500,8 @@ pub fn execute_authorized_keys_command(
             }
         };
         let make_pipe = || -> Result<[libc::c_int; 2], String> {
-            let mut p = [-1 as libc::c_int; 2];
-            if unsafe { libc::pipe(p.as_mut_ptr()) } != 0 {
-                return Err(format!("pipe: {}", io::Error::last_os_error()));
-            }
-            set_cloexec(p[0]);
-            set_cloexec(p[1]);
-            Ok(p)
+            let (r, w) = crate::pty_sys::make_cloexec_pipe().map_err(|e| format!("pipe: {e}"))?;
+            Ok([r, w])
         };
         let out_p = make_pipe()?;
         let exec_p = match make_pipe() {
@@ -565,6 +560,7 @@ pub fn execute_authorized_keys_command(
                     libc::close(dn_w);
                 }
 
+                crate::pty_sys::close_fds_except(&[xw]);
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                 if let Some(ref creds) = user_creds {
                     if let Err(errno) = crate::pty_sys::apply_target_user_in_child(creds) {
@@ -1712,12 +1708,33 @@ struct PersistentAuditState {
     need_leading_nl: bool,
 }
 
+enum PersistentAuditBackend {
+    Local(Mutex<PersistentAuditState>),
+    Broker {
+        client: ExecBrokerClient,
+        disabled: AtomicBool,
+    },
+}
+
 /// Thread-safe append-only signed JSONL audit logger that resumes existing hash chains across restarts.
+/// In `--privsep` worker mode, routes structured records over `MAU1` to the Monitor-owned log.
 pub struct PersistentAuditLog {
-    inner: Mutex<PersistentAuditState>,
+    backend: PersistentAuditBackend,
 }
 
 impl PersistentAuditLog {
+    /// Create a `--privsep` worker audit handle that routes structured audit events over `MAU1`
+    /// to the Monitor-owned `PersistentAuditLog` (worker never opens `audit.jsonl`).
+    #[inline(never)]
+    pub fn from_broker(broker: ExecBrokerClient) -> Self {
+        Self {
+            backend: PersistentAuditBackend::Broker {
+                client: broker,
+                disabled: AtomicBool::new(false),
+            },
+        }
+    }
+
     /// Open or create a persistent JSONL audit log without truncating existing entries,
     /// validating and resuming any existing hash chain.
     #[inline(never)]
@@ -1769,12 +1786,12 @@ impl PersistentAuditLog {
             verify_audit_jsonl_stream(content, server_pub)?
         };
         Ok(Self {
-            inner: Mutex::new(PersistentAuditState {
+            backend: PersistentAuditBackend::Local(Mutex::new(PersistentAuditState {
                 seq,
                 head_hash,
                 file,
                 need_leading_nl,
-            }),
+            })),
         })
     }
 
@@ -1788,13 +1805,37 @@ impl PersistentAuditLog {
         event_kind: &str,
         detail: &str,
     ) {
-        self.record_with_sign_fn(ts_us, cid, actor, event_kind, detail, |h| {
-            Ok(server_id.sign(h))
-        });
+        let _ = self.record_checked(server_id, ts_us, cid, actor, event_kind, detail);
     }
 
-    /// Append a tamper-evident Ed25519 hash-chained audit entry signed via `HostSigner`
-    /// (local `IdentityKey` or `--privsep` Monitor `MHS1` RPC). Fails closed if signing fails.
+    /// Append a tamper-evident Ed25519 hash-chained audit entry signed with `server_id`,
+    /// returning `Err` if serialization, signing, or disk write/flush fails.
+    #[inline(never)]
+    pub(crate) fn record_checked(
+        &self,
+        server_id: &IdentityKey,
+        ts_us: u64,
+        cid: u64,
+        actor: &str,
+        event_kind: &str,
+        detail: &str,
+    ) -> Result<(), String> {
+        match self.backend {
+            PersistentAuditBackend::Local(ref inner) => {
+                Self::record_local_with_sign_fn(inner, ts_us, cid, actor, event_kind, detail, |h| {
+                    Ok(server_id.sign(h))
+                })
+            }
+            PersistentAuditBackend::Broker { ref client, .. } => {
+                client.append_audit_event(ts_us, cid, actor, event_kind, detail)
+            }
+        }
+    }
+
+    /// Append a tamper-evident Ed25519 hash-chained audit entry.
+    /// In local/sandbox mode, signs directly via `HostSigner::Local`; in `--privsep` worker mode,
+    /// delegates structured event fields over `MAU1` so the Monitor owns `(seq, prev_hash)` and
+    /// the append-only file FD.
     #[inline(never)]
     pub fn record_with_signer(
         &self,
@@ -1805,47 +1846,76 @@ impl PersistentAuditLog {
         event_kind: &str,
         detail: &str,
     ) {
-        self.record_with_sign_fn(ts_us, cid, actor, event_kind, detail, |h| {
-            signer.sign_audit_entry(h)
-        });
+        match self.backend {
+            PersistentAuditBackend::Local(ref inner) => {
+                let _ = Self::record_local_with_sign_fn(
+                    inner,
+                    ts_us,
+                    cid,
+                    actor,
+                    event_kind,
+                    detail,
+                    |h| signer.sign_audit_entry(h),
+                );
+            }
+            PersistentAuditBackend::Broker {
+                ref client,
+                ref disabled,
+            } => {
+                if !disabled.load(Ordering::Acquire)
+                    && matches!(
+                        client.append_audit_event_checked(ts_us, cid, actor, event_kind, detail),
+                        Ok(false)
+                    )
+                {
+                    disabled.store(true, Ordering::Release);
+                }
+            }
+        }
     }
 
     #[inline(never)]
-    fn record_with_sign_fn<F>(
-        &self,
+    fn record_local_with_sign_fn<F>(
+        inner: &Mutex<PersistentAuditState>,
         ts_us: u64,
         cid: u64,
         actor: &str,
         event_kind: &str,
         detail: &str,
         sign_fn: F,
-    ) where
+    ) -> Result<(), String>
+    where
         F: FnOnce(&[u8; 32]) -> Result<[u8; 64], String>,
     {
-        if let Ok(mut st) = self.inner.lock() {
-            let Some(next_seq) = st.seq.checked_add(1) else {
-                return;
-            };
-            let a = truncate_utf8(actor, u16::MAX as usize);
-            let e = truncate_utf8(event_kind, u16::MAX as usize);
-            let d = truncate_utf8(detail, u16::MAX as usize);
-            let prev = st.head_hash;
-            let entry_hash = compute_audit_hash(&prev, next_seq, ts_us, cid, a, e, d);
-            let Ok(sig) = sign_fn(&entry_hash) else {
-                return;
-            };
-            let line = format_audit_line_jsonl(next_seq, ts_us, cid, a, e, d, &prev, &entry_hash, &sig);
-            let write_ok = if st.need_leading_nl {
-                st.file.write_all(b"\n").is_ok() && st.file.write_all(line.as_bytes()).is_ok()
-            } else {
-                st.file.write_all(line.as_bytes()).is_ok()
-            };
-            if write_ok && st.file.flush().is_ok() {
-                st.need_leading_nl = false;
-                st.seq = next_seq;
-                st.head_hash = entry_hash;
-            }
+        let mut st = inner
+            .lock()
+            .map_err(|_| "audit log mutex poisoned".to_owned())?;
+        let next_seq = st
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| "audit log sequence overflow".to_owned())?;
+        let a = truncate_utf8(actor, u16::MAX as usize);
+        let e = truncate_utf8(event_kind, u16::MAX as usize);
+        let d = truncate_utf8(detail, u16::MAX as usize);
+        let prev = st.head_hash;
+        let entry_hash = compute_audit_hash(&prev, next_seq, ts_us, cid, a, e, d);
+        let sig = sign_fn(&entry_hash)?;
+        let line = format_audit_line_jsonl(next_seq, ts_us, cid, a, e, d, &prev, &entry_hash, &sig);
+        if st.need_leading_nl {
+            st.file
+                .write_all(b"\n")
+                .map_err(|err| format!("write audit log: {err}"))?;
         }
+        st.file
+            .write_all(line.as_bytes())
+            .map_err(|err| format!("write audit log: {err}"))?;
+        st.file
+            .flush()
+            .map_err(|err| format!("flush audit log: {err}"))?;
+        st.need_leading_nl = false;
+        st.seq = next_seq;
+        st.head_hash = entry_hash;
+        Ok(())
     }
 }
 

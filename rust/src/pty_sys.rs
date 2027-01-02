@@ -37,7 +37,82 @@ mod imp {
         master_fd: RawFd,
         child_pid: libc::pid_t,
         eof: bool,
-        reaped: Option<PtyExit>,
+        reaped: bool,
+        exit_status: Option<PtyExit>,
+    }
+
+    /// Atomically create a pipe with `O_CLOEXEC` set on both descriptors (`pipe2` on
+    /// Linux/Android; `pipe` + `fcntl(FD_CLOEXEC)` on macOS/BSD).
+    pub(crate) fn make_cloexec_pipe() -> io::Result<(i32, i32)> {
+        let mut fds = [-1 as libc::c_int; 2];
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            unsafe {
+                for fd in fds {
+                    let fl = libc::fcntl(fd, libc::F_GETFD);
+                    if fl >= 0 {
+                        let _ = libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+                    }
+                }
+            }
+        }
+        Ok((fds[0], fds[1]))
+    }
+
+    /// Async-signal-safe, zero-allocation post-`fork()` sweep closing all file descriptors `>= 3`
+    /// except those explicitly listed in `keep`.
+    ///
+    /// # Safety
+    /// Intended for immediate post-`fork()` child cleanup before `exec*` / `_exit`.
+    pub(crate) unsafe fn close_fds_except(keep: &[i32]) {
+        let mut rlim: libc::rlimit = core::mem::zeroed();
+        let mut limit: i32 = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 {
+            let cur = rlim.rlim_cur.min(4096) as i32;
+            cur.max(256)
+        } else {
+            1024
+        };
+        for &k in keep {
+            if k >= limit && k < i32::MAX {
+                limit = k + 1;
+            }
+        }
+        for fd in 3..limit {
+            let mut should_keep = false;
+            for &k in keep {
+                if k == fd {
+                    should_keep = true;
+                    break;
+                }
+            }
+            if !should_keep {
+                let _ = libc::close(fd);
+            }
+        }
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            // Unified Linux syscall number for `close_range(first, last, flags)` (Linux >= 5.9).
+            // Older kernels return -1/ENOSYS, which is safely ignored after the 3..limit sweep.
+            const SYS_CLOSE_RANGE: libc::c_long = 436;
+            let _ = libc::syscall(
+                SYS_CLOSE_RANGE,
+                limit as libc::c_uint,
+                libc::c_uint::MAX,
+                0 as libc::c_uint,
+            );
+        }
     }
 
     /// Resolved Unix account credentials validated fail-closed prior to `fork()`.
@@ -364,6 +439,12 @@ mod imp {
             target_user: Option<&str>,
             allow_root: bool,
         ) -> io::Result<Self> {
+            super::validate_root_exec_target(
+                unsafe { libc::geteuid() },
+                target_user,
+                allow_root,
+            )
+            .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
             let user_creds = match target_user {
                 Some(u) => Some(resolve_target_user_creds(u, allow_root)?),
                 None => None,
@@ -434,6 +515,7 @@ mod imp {
                     if slave > 2 {
                         libc::close(slave);
                     }
+                    close_fds_except(&[]);
                     libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                     if let Some(ref creds) = user_creds {
                         if apply_target_user_in_child(creds).is_err() {
@@ -456,7 +538,8 @@ mod imp {
                 master_fd: master,
                 child_pid: pid,
                 eof: false,
-                reaped: None,
+                reaped: false,
+                exit_status: None,
             })
         }
 
@@ -508,6 +591,9 @@ mod imp {
         }
 
         pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
+            if self.reaped || self.child_pid <= 0 {
+                return Ok(());
+            }
             let ws = libc::winsize {
                 ws_row: rows,
                 ws_col: cols,
@@ -523,6 +609,9 @@ mod imp {
         }
 
         pub fn signal(&self, sig_code: u8) -> io::Result<()> {
+            if self.reaped || self.child_pid <= 0 {
+                return Ok(());
+            }
             let sig = match sig_code {
                 1 => libc::SIGHUP,
                 2 => libc::SIGINT,
@@ -553,8 +642,8 @@ mod imp {
         }
 
         pub fn try_wait(&mut self) -> Option<PtyExit> {
-            if self.reaped.is_some() {
-                return self.reaped;
+            if self.reaped {
+                return self.exit_status;
             }
             let mut status: libc::c_int = 0;
             let r = unsafe { libc::waitpid(self.child_pid, &mut status, libc::WNOHANG) };
@@ -566,8 +655,9 @@ mod imp {
                 } else {
                     PtyExit::Code(1)
                 };
-                self.reaped = Some(ex);
-                return self.reaped;
+                self.reaped = true;
+                self.exit_status = Some(ex);
+                return self.exit_status;
             }
             None
         }
@@ -579,7 +669,7 @@ mod imp {
             unsafe {
                 libc::close(self.master_fd);
             }
-            if self.reaped.is_none() {
+            if !self.reaped && self.child_pid > 0 {
                 unsafe {
                     libc::kill(-self.child_pid, libc::SIGHUP);
                     let mut st: libc::c_int = 0;
@@ -773,7 +863,8 @@ mod imp {
         out_read: HANDLE,
         proc_handle: HANDLE,
         eof: bool,
-        reaped: Option<PtyExit>,
+        reaped: bool,
+        exit_status: Option<PtyExit>,
     }
 
     pub fn current_os_username() -> Option<String> {
@@ -927,7 +1018,8 @@ mod imp {
                     out_read,
                     proc_handle: pi.hProcess,
                     eof: false,
-                    reaped: None,
+                    reaped: false,
+                    exit_status: None,
                 })
             }
         }
@@ -989,6 +1081,9 @@ mod imp {
         }
 
         pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
+            if self.reaped {
+                return Ok(());
+            }
             let hr = unsafe {
                 ResizePseudoConsole(
                     self.hpc,
@@ -1006,6 +1101,9 @@ mod imp {
         }
 
         pub fn signal(&mut self, sig_code: u8) -> io::Result<()> {
+            if self.reaped {
+                return Ok(());
+            }
             match sig_code {
                 2 => {
                     let _ = self.write_nonblocking(&[0x03])?;
@@ -1028,15 +1126,16 @@ mod imp {
         }
 
         pub fn try_wait(&mut self) -> Option<PtyExit> {
-            if self.reaped.is_some() {
-                return self.reaped;
+            if self.reaped {
+                return self.exit_status;
             }
             let mut code: u32 = 0;
             if unsafe { GetExitCodeProcess(self.proc_handle, &mut code) } != 0
                 && code != STILL_ACTIVE as u32
             {
-                self.reaped = Some(PtyExit::Code(code));
-                return self.reaped;
+                self.reaped = true;
+                self.exit_status = Some(PtyExit::Code(code));
+                return self.exit_status;
             }
             None
         }
@@ -1047,7 +1146,7 @@ mod imp {
         fn drop(&mut self) {
             unsafe {
                 ClosePseudoConsole(self.hpc);
-                if self.reaped.is_none() {
+                if !self.reaped {
                     TerminateProcess(self.proc_handle, 1);
                 }
                 CloseHandle(self.in_write);
@@ -1213,14 +1312,32 @@ pub use imp::{
 pub use imp::{
     apply_target_user_in_child, poll_two, resolve_target_user_creds, TargetUserCreds,
 };
+#[cfg(unix)]
+pub(crate) use imp::{close_fds_except, make_cloexec_pipe};
 #[cfg(windows)]
 pub use imp::sleep_brief;
+
+/// Fail-closed root execution guard (SEC-1): when running as UID 0 without `--allow-root-users`,
+/// require an explicit non-root `user=<account>` target rather than implicitly executing as root.
+pub fn validate_root_exec_target(
+    euid: u32,
+    target_user: Option<&str>,
+    allow_root_users: bool,
+) -> Result<(), &'static str> {
+    if euid == 0 && !allow_root_users && target_user.is_none() {
+        return Err(
+            "root daemon requires explicit non-root target user (user=<account>) or --allow-root-users",
+        );
+    }
+    Ok(())
+}
 
 /// Returns true if an error message represents a fail-closed `user=<target>` isolation denial.
 pub fn is_user_denied_err(msg: &str) -> bool {
     msg.contains("target user '")
         || msg.contains("unknown target user '")
         || msg.contains("invalid target user '")
+        || msg.contains("root daemon requires explicit non-root target user")
 }
 
 pub fn default_shell() -> &'static str {

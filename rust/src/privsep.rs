@@ -15,10 +15,14 @@
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+#[cfg(not(unix))]
+use std::net::TcpListener;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::path::Path;
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex, OnceLock,
@@ -37,7 +41,7 @@ use crate::daemon::{
     CP_MODE_UPLOAD_RESUME, MAX_CP_FILE_BYTES,
 };
 use crate::mote2_crypto::{
-    ct_eq_32, CIPHER_SUITE_MLKEM768_X25519_ED25519, PROTO_V2, SH2_SIGN_IN_LEN,
+    ct_eq_32, truncate_utf8, CIPHER_SUITE_MLKEM768_X25519_ED25519, PROTO_V2, SH2_SIGN_IN_LEN,
 };
 use crate::mote2_features::MAX_TCP_EXT_DATA;
 #[cfg(unix)]
@@ -49,8 +53,11 @@ use crate::mote2_runtime::{
     StreamingExecProcess, EXEC_IO_TIMEOUT, MAX_EXEC_CAPTURE_BYTES,
 };
 use crate::openssh_compat::is_valid_os_username;
+pub use crate::pty_sys::validate_root_exec_target;
 use crate::pty_sys::{resolve_default_shell, LineMode, PtyExit, PtyProcess};
-use crate::v03_ops::{check_unpack_dst_dir, pack_dir_stream_inner, unpack_dir_stream_inner};
+use crate::v03_ops::{
+    check_unpack_dst_dir, pack_dir_stream_inner, unpack_dir_stream_inner, PersistentAuditLog,
+};
 
 // ============================================================================
 // 1. Cross-Platform Kernel Syscall Sandboxing (Linux seccomp-bpf / macOS / Windows)
@@ -460,14 +467,18 @@ const IPC_HOST_SIGN_MAGIC: &[u8; 4] = b"MHS1";
 const IPC_CP_MAGIC: &[u8; 4] = b"MPC1";
 /// Monitor <-> Worker IPC magic for dynamic `--authorized-keys-command` lookup under `--privsep`.
 pub const IPC_AUTH_CMD_MAGIC: &[u8; 4] = b"MAK1";
+/// Monitor <-> Worker IPC magic for Monitor-owned structured audit log append under `--privsep`.
+pub const IPC_AUDIT_APPEND_MAGIC: &[u8; 4] = b"MAU1";
 const BOOTSTRAP_MAGIC: &[u8; 4] = b"MPB1";
 const BOOTSTRAP_V2_MAGIC: &[u8; 4] = b"MPB2";
+const BOOTSTRAP_V3_MAGIC: &[u8; 4] = b"MPB3";
 #[cfg(unix)]
 const CP_HELPER_CFG_MAGIC: &[u8; 4] = b"MHC1";
 
 /// Monitor `MHS1` signing domain for MOTE/2 `ServerHello2` handshake signatures.
 pub const DOMAIN_SERVER_HELLO2: u8 = 1;
-/// Monitor `MHS1` signing domain for 32-byte SHA-256 tamper-evident audit entries.
+/// Monitor `MHS1` signing domain for 32-byte SHA-256 tamper-evident audit entries (disabled on
+/// `MHS1`; structured `MAU1` audit append is enforced instead).
 pub const DOMAIN_AUDIT_ENTRY: u8 = 2;
 /// Hard upper bound on `MHS1` host-signing RPC payload size.
 pub const MAX_HOST_SIGN_MSG_LEN: usize = 2048;
@@ -475,11 +486,145 @@ pub const MAX_HOST_SIGN_MSG_LEN: usize = 2048;
 const MAX_IPC_CMD_LEN: usize = 4096;
 const MAX_IPC_USER_LEN: usize = 32;
 const MAX_IPC_CP_PATH_LEN: usize = 1024;
+const MAX_UNIX_BROKER_PATH_LEN: usize = 256;
+const MAX_AUDIT_ACTOR_LEN: usize = 256;
+const MAX_AUDIT_EVENT_LEN: usize = 128;
+const MAX_AUDIT_DETAIL_LEN: usize = 4096;
+const AUDIT_IPC_DISABLED_STATUS: u8 = 2;
 const MAX_BROKER_CONNS: usize = 32;
 const MAX_BROKER_PTYS: usize = 32;
 const MAX_BROKER_SIGN_CONNS: usize = 32;
 const MAX_BROKER_CP_CONNS: usize = 32;
+const MAX_BROKER_AUTH_CMD_CONNS: usize = 16;
+const MAX_BROKER_AUDIT_CONNS: usize = 16;
+const MAX_BROKER_PREAUTH_CONNS: usize = 128;
+const BROKER_AUTH_DEADLINE: Duration = Duration::from_millis(500);
 const BROKER_REQ_DEADLINE: Duration = Duration::from_secs(15);
+
+/// Unified Monitor <-> Worker stream: private `0600` Unix domain socket inside a `0700` temp dir
+/// on Unix (with `SO_PEERCRED` / `getpeereid` UID verification), and loopback TCP on Windows
+/// (or legacy `MPB1`/`MPB2` client fallback).
+enum BrokerStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl BrokerStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(dur),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(dur),
+        }
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(dur),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_write_timeout(dur),
+        }
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_nonblocking(nonblocking),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_nonblocking(nonblocking),
+        }
+    }
+
+    fn set_nodelay(&self, nodelay: bool) {
+        match self {
+            Self::Tcp(s) => {
+                let _ = s.set_nodelay(nodelay);
+            }
+            #[cfg(unix)]
+            Self::Unix(_) => {}
+        }
+    }
+
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.shutdown(how),
+            #[cfg(unix)]
+            Self::Unix(s) => s.shutdown(how),
+        }
+    }
+
+    #[cfg(unix)]
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(s) => s.as_raw_fd(),
+            Self::Unix(s) => s.as_raw_fd(),
+        }
+    }
+
+    fn graceful_drain_after_exit(&mut self) {
+        match self {
+            Self::Tcp(s) => graceful_drain_after_exit(s),
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let _ = s.shutdown(Shutdown::Write);
+                let deadline = Instant::now() + Duration::from_millis(500);
+                let mut sink = [0u8; 4096];
+                let mut drained = 0usize;
+                while Instant::now() < deadline && drained < 4 * 1024 * 1024 {
+                    match s.read(&mut sink) {
+                        Ok(0) => break,
+                        Ok(n) => drained = drained.saturating_add(n),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) if is_would_block(&e) => {
+                            let rem = deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_millis()
+                                .min(50) as libc::c_int;
+                            if rem <= 0 {
+                                break;
+                            }
+                            let mut pfd = libc::pollfd {
+                                fd: s.as_raw_fd(),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            let _ = unsafe { libc::poll(&mut pfd, 1, rem) };
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Read for BrokerStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for BrokerStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
 
 // MPC1 brokered per-user `mote cp` IPC frame tags (Worker <-> Monitor/Helper)
 pub(crate) const CP_IPC_DATA: u8 = 0x01;
@@ -552,7 +697,11 @@ fn push_pty_ipc_frame(dst: &mut Vec<u8>, tag: u8, payload: &[u8]) {
     dst.extend_from_slice(payload);
 }
 
-fn flush_tx_buf(conn: &mut TcpStream, tx_buf: &mut Vec<u8>, tx_off: &mut usize) -> io::Result<bool> {
+fn flush_tx_buf(
+    conn: &mut BrokerStream,
+    tx_buf: &mut Vec<u8>,
+    tx_off: &mut usize,
+) -> io::Result<bool> {
     let mut progressed = false;
     while *tx_off < tx_buf.len() {
         match conn.write(&tx_buf[*tx_off..]) {
@@ -582,9 +731,9 @@ fn flush_tx_buf(conn: &mut TcpStream, tx_buf: &mut Vec<u8>, tx_off: &mut usize) 
 }
 
 /// Interactive PTY handle inside the sandboxed `--privsep` worker, backed by a real `PtyProcess`
-/// owned by the Monitor parent process over an authenticated loopback `MPP1` channel.
+/// owned by the Monitor parent process over an authenticated `MPP1` channel.
 pub struct BrokerPty {
-    conn: TcpStream,
+    conn: BrokerStream,
     rx_buf: Vec<u8>,
     rx_off: usize,
     out_queue: VecDeque<u8>,
@@ -887,10 +1036,10 @@ impl ManagedPty {
 }
 
 /// Full-duplex non-blocking streaming `exec` handle inside the sandboxed `--privsep` worker,
-/// backed by a real child process owned by the Monitor over an authenticated loopback `MPS2`
+/// backed by a real child process owned by the Monitor over an authenticated `MPS2`
 /// channel. Supports unlimited stream size and bidirectional open-stdin I/O in bounded memory.
 pub struct BrokerExecStream {
-    conn: TcpStream,
+    conn: BrokerStream,
     rx_buf: Vec<u8>,
     rx_off: usize,
     out_buf: Vec<u8>,
@@ -1231,6 +1380,222 @@ type BrokerHostPubEntry = (SocketAddr, [u8; 32], [u8; 32]);
 static BROKER_HOST_PUBS: OnceLock<Mutex<Vec<BrokerHostPubEntry>>> = OnceLock::new();
 const MAX_TRACKED_BROKER_PUBS: usize = 256;
 
+#[cfg(unix)]
+static BROKER_UNIX_PATHS: OnceLock<Mutex<Vec<(SocketAddr, PathBuf)>>> = OnceLock::new();
+#[cfg(unix)]
+static NEXT_UNIX_BROKER_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+#[cfg(unix)]
+fn register_broker_unix_path(path: PathBuf) -> SocketAddr {
+    let reg = BROKER_UNIX_PATHS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut list) = reg.lock() {
+        if let Some((existing_addr, _)) = list.iter().find(|(_, p)| *p == path) {
+            return *existing_addr;
+        }
+        let id = NEXT_UNIX_BROKER_ID.fetch_add(1, Ordering::Relaxed);
+        let port = ((id % 65_535) + 1) as u16;
+        let hi = id / 65_535;
+        let b2 = ((hi >> 8) & 0xFF) as u8;
+        let b3 = (hi & 0xFF) as u8;
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 254, b2, b3)), port);
+        if list.len() >= MAX_TRACKED_BROKER_PUBS {
+            list.remove(0);
+        }
+        list.push((addr, path));
+        return addr;
+    }
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 254, 0, 1)), 1)
+}
+
+#[cfg(unix)]
+fn lookup_broker_unix_path(addr: SocketAddr) -> Option<PathBuf> {
+    let reg = BROKER_UNIX_PATHS.get()?;
+    let list = reg.lock().ok()?;
+    list.iter()
+        .find(|(a, _)| *a == addr)
+        .map(|(_, p)| p.clone())
+}
+
+#[cfg(unix)]
+struct UnixBrokerDirGuard {
+    dir_path: PathBuf,
+    sock_path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for UnixBrokerDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.sock_path);
+        let _ = fs::remove_dir(&self.dir_path);
+    }
+}
+
+#[cfg(unix)]
+fn unix_peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut cred: libc::ucred = unsafe { core::mem::zeroed() };
+        let mut len = core::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 || len as usize != core::mem::size_of::<libc::ucred>() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(cred.uid)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        let mut euid: libc::uid_t = 0;
+        let mut egid: libc::gid_t = 0;
+        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(euid)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = stream;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unix peer credential verification unsupported on this OS",
+        ))
+    }
+}
+
+#[cfg(unix)]
+#[cold]
+#[inline(never)]
+fn create_private_unix_broker_listener(
+    worker_uid_gid: Option<(libc::uid_t, libc::gid_t)>,
+) -> Result<(UnixListener, UnixBrokerDirGuard), RtErr> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let base = {
+        let d = std::env::temp_dir();
+        #[cfg(not(target_os = "android"))]
+        if d.as_os_str().as_bytes().len() > 60 {
+            PathBuf::from("/tmp")
+        } else {
+            d
+        }
+        #[cfg(target_os = "android")]
+        {
+            d
+        }
+    };
+
+    let euid = unsafe { libc::geteuid() };
+    let mut created_dir: Option<(PathBuf, CString)> = None;
+    for _ in 0..8 {
+        let rand = random_bytes::<8>()?;
+        let mut name = String::with_capacity(28);
+        name.push_str("mp-");
+        crate::v03_ops::push_u64_str(&mut name, std::process::id() as u64);
+        name.push('-');
+        crate::varint::hex_encode_into(&rand, &mut name);
+        let dir_path = base.join(&name);
+        let sock_len = dir_path.join("b.sock").as_os_str().as_bytes().len();
+        if sock_len > 103 || sock_len > MAX_UNIX_BROKER_PATH_LEN {
+            return Err(RtErr::Msg("privsep unix broker socket path exceeds OS limit"));
+        }
+        let dir_c = CString::new(dir_path.as_os_str().as_bytes())
+            .map_err(|_| RtErr::Msg("invalid NUL in privsep broker dir"))?;
+        let rc = unsafe { libc::mkdir(dir_c.as_ptr(), 0o700) };
+        if rc == 0 {
+            created_dir = Some((dir_path, dir_c));
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            continue;
+        }
+        return Err(RtErr::Io("privsep broker mkdir", err));
+    }
+    let Some((dir_path, dir_c)) = created_dir else {
+        return Err(RtErr::Msg("failed to allocate unique privsep broker temp dir"));
+    };
+    let sock_path = dir_path.join("b.sock");
+    let guard = UnixBrokerDirGuard {
+        dir_path: dir_path.clone(),
+        sock_path: sock_path.clone(),
+    };
+
+    if unsafe { libc::chmod(dir_c.as_ptr(), 0o700) } != 0 {
+        return Err(RtErr::Io("privsep broker dir chmod", io::Error::last_os_error()));
+    }
+    let dmeta = fs::symlink_metadata(&dir_path)
+        .map_err(|e| RtErr::Io("privsep broker dir stat", e))?;
+    if dmeta.file_type().is_symlink()
+        || !dmeta.is_dir()
+        || dmeta.uid() != euid
+        || (dmeta.mode() & 0o777) != 0o700
+    {
+        return Err(RtErr::Msg("privsep broker dir failed 0700 ownership check"));
+    }
+
+    let listener = UnixListener::bind(&sock_path)
+        .map_err(|e| RtErr::Io("privsep unix broker bind", e))?;
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| RtErr::Io("privsep unix broker chmod", e))?;
+    let smeta = fs::symlink_metadata(&sock_path)
+        .map_err(|e| RtErr::Io("privsep unix broker stat", e))?;
+    if (smeta.mode() & 0o777) != 0o600 {
+        return Err(RtErr::Msg("privsep unix broker socket failed 0600 mode check"));
+    }
+
+    if euid == 0 {
+        if let Some((wuid, wgid)) = worker_uid_gid {
+            if wuid != 0 {
+                let sock_c = CString::new(sock_path.as_os_str().as_bytes())
+                    .map_err(|_| RtErr::Msg("invalid NUL in privsep broker sock"))?;
+                if unsafe { libc::chown(sock_c.as_ptr(), wuid, wgid) } != 0 {
+                    return Err(RtErr::Io(
+                        "privsep unix broker sock chown",
+                        io::Error::last_os_error(),
+                    ));
+                }
+                if unsafe { libc::chown(dir_c.as_ptr(), wuid, wgid) } != 0 {
+                    return Err(RtErr::Io(
+                        "privsep unix broker dir chown",
+                        io::Error::last_os_error(),
+                    ));
+                }
+            }
+        }
+    }
+
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| RtErr::Io("privsep unix broker nonblocking", e))?;
+    Ok((listener, guard))
+}
+
 fn broker_token_fingerprint(token: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"MOTE-PRIVSEP-TOK-FP");
@@ -1265,12 +1630,42 @@ fn lookup_broker_host_pub(addr: SocketAddr, token: &[u8; 32]) -> Option<[u8; 32]
         .map(|(_, _, pk)| *pk)
 }
 
-/// Encode loopback broker address + 32-byte bearer token (+ optional 32-byte host public key)
-/// into a compact zeroizing pipe frame (`MPB1` without host pubkey, `MPB2` with 32-byte host
-/// Ed25519 public key — NEVER the private seed). Never placed in env or argv.
+/// Encode broker endpoint + 32-byte bearer token (+ optional 32-byte host public key)
+/// into a compact zeroizing pipe frame:
+/// - `MPB3` for private Unix domain socket brokers on Unix (`b"MPB3" + token(32) + has_host_pub(1) + [host_pub(32)] + path_len(u16 LE) + unix_sock_path`)
+/// - `MPB1` (without host pubkey, 43-byte IPv4 KAT) / `MPB2` (with host pubkey) for loopback TCP.
+///
+/// Never contains the host private seed and never placed in env or argv.
 #[cold]
 #[inline(never)]
 pub fn encode_privsep_bootstrap(client: &ExecBrokerClient) -> Result<Zeroizing<Vec<u8>>, String> {
+    #[cfg(unix)]
+    if let Some(sock_path) = client.unix_socket_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let path_b = sock_path.as_os_str().as_bytes();
+        if path_b.is_empty()
+            || path_b.len() > MAX_UNIX_BROKER_PATH_LEN
+            || path_b[0] != b'/'
+            || path_b.contains(&0)
+        {
+            return Err("invalid privsep unix socket path".to_owned());
+        }
+        let host_pub = client.host_public_key();
+        let cap = 4 + 32 + 1 + if host_pub.is_some() { 32 } else { 0 } + 2 + path_b.len();
+        let mut out = Zeroizing::new(Vec::with_capacity(cap));
+        out.extend_from_slice(BOOTSTRAP_V3_MAGIC);
+        out.extend_from_slice(&*client.token);
+        if let Some(pk) = host_pub {
+            out.push(1);
+            out.extend_from_slice(&pk);
+        } else {
+            out.push(0);
+        }
+        out.extend_from_slice(&(path_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(path_b);
+        return Ok(out);
+    }
+
     if !client.addr.ip().is_loopback() || client.addr.port() == 0 {
         return Err("privsep broker must be a loopback endpoint".to_owned());
     }
@@ -1299,11 +1694,59 @@ pub fn encode_privsep_bootstrap(client: &ExecBrokerClient) -> Result<Zeroizing<V
     Ok(out)
 }
 
-/// Decode and validate a zeroizing pipe bootstrap frame (`MPB1` or `MPB2`) read from Monitor ->
-/// Worker stdin pipe.
+/// Decode and validate a zeroizing pipe bootstrap frame (`MPB1`, `MPB2`, or `MPB3`) read from
+/// Monitor -> Worker stdin pipe.
 #[cold]
 #[inline(never)]
 pub fn decode_privsep_bootstrap(bytes: &[u8]) -> Result<ExecBrokerClient, String> {
+    if bytes.len() < 4 {
+        return Err("invalid privsep bootstrap header".to_owned());
+    }
+    if &bytes[..4] == BOOTSTRAP_V3_MAGIC {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            if bytes.len() < 4 + 32 + 1 + 2 {
+                return Err("invalid privsep MPB3 bootstrap length".to_owned());
+            }
+            let mut tok = Zeroizing::new([0u8; 32]);
+            tok.copy_from_slice(&bytes[4..36]);
+            let has_host_pub = bytes[36];
+            let (host_pub, len_off) = match has_host_pub {
+                0 => (None, 37usize),
+                1 => {
+                    if bytes.len() < 4 + 32 + 1 + 32 + 2 {
+                        return Err("invalid privsep MPB3 host pub length".to_owned());
+                    }
+                    let mut pk = [0u8; 32];
+                    pk.copy_from_slice(&bytes[37..69]);
+                    (Some(pk), 69usize)
+                }
+                _ => return Err("invalid privsep MPB3 host_pub flag".to_owned()),
+            };
+            let path_len = u16::from_le_bytes([bytes[len_off], bytes[len_off + 1]]) as usize;
+            if path_len == 0
+                || path_len > MAX_UNIX_BROKER_PATH_LEN
+                || bytes.len() != len_off + 2 + path_len
+            {
+                return Err("invalid privsep MPB3 unix socket path length".to_owned());
+            }
+            let path_b = &bytes[len_off + 2..len_off + 2 + path_len];
+            if path_b[0] != b'/' || path_b.contains(&0) {
+                return Err("invalid privsep MPB3 unix socket path".to_owned());
+            }
+            let sock_path = PathBuf::from(std::ffi::OsStr::from_bytes(path_b));
+            let addr = register_broker_unix_path(sock_path);
+            if let Some(pk) = host_pub {
+                register_broker_host_pub(addr, &tok, pk);
+            }
+            return Ok(ExecBrokerClient { addr, token: tok });
+        }
+        #[cfg(not(unix))]
+        {
+            return Err("MPB3 unix socket bootstrap is only supported on Unix".to_owned());
+        }
+    }
     if bytes.len() < 5 {
         return Err("invalid privsep bootstrap header".to_owned());
     }
@@ -1342,8 +1785,8 @@ pub fn decode_privsep_bootstrap(bytes: &[u8]) -> Result<ExecBrokerClient, String
     Ok(ExecBrokerClient { addr, token: tok })
 }
 
-/// Read the Monitor's `MPB1`/`MPB2` bootstrap credentials from stdin (never from env vars) and
-/// detach stdin to `/dev/null` on Unix immediately afterward.
+/// Read the Monitor's `MPB1`/`MPB2`/`MPB3` bootstrap credentials from stdin (never from env vars)
+/// and detach stdin to `/dev/null` on Unix immediately afterward.
 #[cold]
 #[inline(never)]
 pub fn read_privsep_bootstrap_from_stdin() -> Result<ExecBrokerClient, String> {
@@ -1353,28 +1796,59 @@ pub fn read_privsep_bootstrap_from_stdin() -> Result<ExecBrokerClient, String> {
 #[cold]
 #[inline(never)]
 fn read_privsep_bootstrap_inner() -> Result<ExecBrokerClient, RtErr> {
-    let mut hdr = Zeroizing::new([0u8; 5]);
+    let mut magic = [0u8; 4];
     let mut stdin = io::stdin().lock();
     stdin
-        .read_exact(&mut *hdr)
+        .read_exact(&mut magic)
         .map_err(|e| RtErr::Io("privsep bootstrap", e))?;
-    let pub_extra = if &hdr[..4] == BOOTSTRAP_MAGIC {
-        0
-    } else if &hdr[..4] == BOOTSTRAP_V2_MAGIC {
-        32
+    let full = if &magic == BOOTSTRAP_V3_MAGIC {
+        let mut tok_flag = Zeroizing::new([0u8; 33]);
+        stdin
+            .read_exact(&mut *tok_flag)
+            .map_err(|e| RtErr::Io("privsep bootstrap", e))?;
+        let pub_extra = match tok_flag[32] {
+            0 => 0usize,
+            1 => 32usize,
+            _ => return Err(RtErr::Msg("invalid privsep MPB3 host_pub flag")),
+        };
+        let mut pub_and_len = Zeroizing::new(vec![0u8; pub_extra + 2]);
+        stdin
+            .read_exact(&mut pub_and_len)
+            .map_err(|e| RtErr::Io("privsep bootstrap", e))?;
+        let path_len =
+            u16::from_le_bytes([pub_and_len[pub_extra], pub_and_len[pub_extra + 1]]) as usize;
+        if path_len == 0 || path_len > MAX_UNIX_BROKER_PATH_LEN {
+            return Err(RtErr::Msg("invalid privsep MPB3 unix socket path length"));
+        }
+        let mut buf = Zeroizing::new(vec![0u8; 4 + 33 + pub_extra + 2 + path_len]);
+        buf[0..4].copy_from_slice(&magic);
+        buf[4..37].copy_from_slice(&*tok_flag);
+        buf[37..37 + pub_extra + 2].copy_from_slice(&pub_and_len);
+        stdin
+            .read_exact(&mut buf[37 + pub_extra + 2..])
+            .map_err(|e| RtErr::Io("privsep bootstrap", e))?;
+        buf
+    } else if &magic == BOOTSTRAP_MAGIC || &magic == BOOTSTRAP_V2_MAGIC {
+        let pub_extra = if &magic == BOOTSTRAP_V2_MAGIC { 32 } else { 0 };
+        let mut fam = [0u8; 1];
+        stdin
+            .read_exact(&mut fam)
+            .map_err(|e| RtErr::Io("privsep bootstrap", e))?;
+        let body_len = match fam[0] {
+            4 => 4 + 2 + 32 + pub_extra,
+            6 => 16 + 2 + 32 + pub_extra,
+            _ => return Err(RtErr::Msg("invalid privsep bootstrap family")),
+        };
+        let mut buf = Zeroizing::new(vec![0u8; 5 + body_len]);
+        buf[0..4].copy_from_slice(&magic);
+        buf[4] = fam[0];
+        stdin
+            .read_exact(&mut buf[5..])
+            .map_err(|e| RtErr::Io("privsep bootstrap", e))?;
+        buf
     } else {
         return Err(RtErr::Msg("invalid privsep bootstrap header"));
     };
-    let body_len = match hdr[4] {
-        4 => 4 + 2 + 32 + pub_extra,
-        6 => 16 + 2 + 32 + pub_extra,
-        _ => return Err(RtErr::Msg("invalid privsep bootstrap family")),
-    };
-    let mut full = Zeroizing::new(vec![0u8; 5 + body_len]);
-    full[..5].copy_from_slice(&*hdr);
-    stdin
-        .read_exact(&mut full[5..])
-        .map_err(|e| RtErr::Io("privsep bootstrap", e))?;
     drop(stdin);
     #[cfg(unix)]
     unsafe {
@@ -1436,9 +1910,14 @@ fn filter_worker_daemon_args(daemon_args: &[String]) -> Vec<&str> {
             i += 1;
             continue;
         }
-        // Strip `--worker-user <u'>` and `--host-key`/`--key`/`-k <path>` so the worker never
-        // sees the host key path in argv and never attempts to re-apply worker user drops.
-        if a == "--worker-user" || a == "--key" || a == "--host-key" || a == "-k" {
+        // Strip `--worker-user <u'>`, `--host-key`/`--key`/`-k <path>`, and `--audit-log <path>`
+        // so the worker never sees host key or audit log paths in argv and never opens either file.
+        if a == "--worker-user"
+            || a == "--key"
+            || a == "--host-key"
+            || a == "-k"
+            || a == "--audit-log"
+        {
             i += 2;
             continue;
         }
@@ -1453,7 +1932,6 @@ fn filter_worker_daemon_args(daemon_args: &[String]) -> Vec<&str> {
                 | "-a"
                 | "--ca"
                 | "--trusted-ca"
-                | "--audit-log"
                 | "--run-as"
                 | "--max-cp-bytes"
                 | "--shell"
@@ -1539,18 +2017,9 @@ fn spawn_privsep_worker_inner(
         }
         ptrs.push(core::ptr::null());
 
-        let mut fds = [-1 as libc::c_int; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(RtErr::Io("privsep pipe", io::Error::last_os_error()));
-        }
-        unsafe {
-            for fd in fds {
-                let fl = libc::fcntl(fd, libc::F_GETFD);
-                if fl >= 0 {
-                    let _ = libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
-                }
-            }
-        }
+        let (rd_fd, wr_fd) = crate::pty_sys::make_cloexec_pipe()
+            .map_err(|e| RtErr::Io("privsep pipe", e))?;
+        let fds = [rd_fd, wr_fd];
 
         let pid = unsafe { libc::fork() };
         if pid < 0 {
@@ -1573,6 +2042,7 @@ fn spawn_privsep_worker_inner(
                         let _ = libc::fcntl(0, libc::F_SETFD, fl & !libc::FD_CLOEXEC);
                     }
                 }
+                crate::pty_sys::close_fds_except(&[]);
                 if let Some(ref creds) = worker_creds {
                     if crate::pty_sys::apply_target_user_in_child(creds).is_err() {
                         libc::_exit(126);
@@ -1669,6 +2139,36 @@ fn spawn_privsep_worker_inner(
 }
 
 impl ExecBrokerClient {
+    /// Return the private Unix domain socket path for this Monitor broker on Unix (if backed by
+    /// a Unix domain socket rather than a legacy loopback TCP endpoint).
+    pub fn unix_socket_path(&self) -> Option<PathBuf> {
+        #[cfg(unix)]
+        {
+            lookup_broker_unix_path(self.addr)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    fn connect_broker(&self, timeout: Duration) -> io::Result<BrokerStream> {
+        #[cfg(unix)]
+        if let Some(sock_path) = self.unix_socket_path() {
+            let s = UnixStream::connect(&sock_path)?;
+            return Ok(BrokerStream::Unix(s));
+        }
+        if !self.addr.ip().is_loopback() || self.addr.port() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "privsep broker must be loopback",
+            ));
+        }
+        let s = TcpStream::connect_timeout(&self.addr, timeout)?;
+        let _ = s.set_nodelay(true);
+        Ok(BrokerStream::Tcp(s))
+    }
+
     #[inline(never)]
     pub fn run_exec(
         &self,
@@ -1704,9 +2204,6 @@ impl ExecBrokerClient {
         if cancel.as_deref_mut().is_some_and(|c| c()) {
             return Err(RtErr::Msg("session revoked"));
         }
-        if !self.addr.ip().is_loopback() || self.addr.port() == 0 {
-            return Err(RtErr::Msg("privsep broker must be loopback"));
-        }
         let user_b: &[u8] = match target_user {
             Some(u) => {
                 if !is_valid_os_username(u) {
@@ -1723,9 +2220,10 @@ impl ExecBrokerClient {
         if stdin_data.len() > MAX_EXEC_CAPTURE_BYTES {
             return Err(RtErr::Msg("privsep exec stdin exceeds capture limit"));
         }
-        let mut conn = TcpStream::connect_timeout(&self.addr, Duration::from_secs(5))
+        let mut conn = self
+            .connect_broker(Duration::from_secs(5))
             .map_err(|e| RtErr::Io("privsep broker", e))?;
-        let _ = conn.set_nodelay(true);
+        conn.set_nodelay(true);
         let _ = conn.set_read_timeout(Some(Duration::from_secs(60)));
         let _ = conn.set_write_timeout(Some(Duration::from_secs(30)));
 
@@ -1816,12 +2314,6 @@ impl ExecBrokerClient {
         cols: u16,
         target_user: Option<&str>,
     ) -> io::Result<BrokerPty> {
-        if !self.addr.ip().is_loopback() || self.addr.port() == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "privsep broker must be loopback",
-            ));
-        }
         let user_b: &[u8] = match target_user {
             Some(u) => {
                 if !is_valid_os_username(u) {
@@ -1834,8 +2326,8 @@ impl ExecBrokerClient {
             }
             None => &[],
         };
-        let mut conn = TcpStream::connect_timeout(&self.addr, Duration::from_secs(5))?;
-        let _ = conn.set_nodelay(true);
+        let mut conn = self.connect_broker(Duration::from_secs(5))?;
+        conn.set_nodelay(true);
         let _ = conn.set_read_timeout(Some(Duration::from_secs(15)));
         let _ = conn.set_write_timeout(Some(Duration::from_secs(15)));
 
@@ -1908,9 +2400,6 @@ impl ExecBrokerClient {
         target_user: Option<&str>,
         agent_sock: Option<&str>,
     ) -> Result<BrokerExecStream, RtErr> {
-        if !self.addr.ip().is_loopback() || self.addr.port() == 0 {
-            return Err(RtErr::Msg("privsep broker must be loopback"));
-        }
         let user_b: &[u8] = match target_user {
             Some(u) => {
                 if !is_valid_os_username(u) {
@@ -1933,9 +2422,10 @@ impl ExecBrokerClient {
         if cmd_b.is_empty() || cmd_b.len() > MAX_IPC_CMD_LEN {
             return Err(RtErr::Msg("invalid privsep exec command length"));
         }
-        let mut conn = TcpStream::connect_timeout(&self.addr, Duration::from_secs(5))
+        let mut conn = self
+            .connect_broker(Duration::from_secs(5))
             .map_err(|e| RtErr::Io("privsep broker", e))?;
-        let _ = conn.set_nodelay(true);
+        conn.set_nodelay(true);
         let _ = conn.set_read_timeout(Some(Duration::from_secs(15)));
         let _ = conn.set_write_timeout(Some(Duration::from_secs(15)));
 
@@ -2017,15 +2507,13 @@ impl ExecBrokerClient {
         domain: u8,
         msg: &[u8],
     ) -> Result<[u8; 64], RtErr> {
-        if !self.addr.ip().is_loopback() || self.addr.port() == 0 {
-            return Err(RtErr::Msg("privsep broker must be loopback"));
-        }
         if msg.len() > MAX_HOST_SIGN_MSG_LEN {
             return Err(RtErr::Msg("host sign message exceeds 2048-byte limit"));
         }
-        let mut conn = TcpStream::connect_timeout(&self.addr, Duration::from_secs(5))
+        let mut conn = self
+            .connect_broker(Duration::from_secs(5))
             .map_err(|e| RtErr::Io("privsep host-sign broker", e))?;
-        let _ = conn.set_nodelay(true);
+        conn.set_nodelay(true);
         let _ = conn.set_read_timeout(Some(Duration::from_secs(15)));
         let _ = conn.set_write_timeout(Some(Duration::from_secs(15)));
 
@@ -2068,12 +2556,10 @@ impl ExecBrokerClient {
     #[cold]
     #[inline(never)]
     fn run_authorized_keys_command_inner(&self, client_pub: &[u8; 32]) -> Result<Vec<u8>, RtErr> {
-        if !self.addr.ip().is_loopback() || self.addr.port() == 0 {
-            return Err(RtErr::Msg("privsep broker must be loopback"));
-        }
-        let mut conn = TcpStream::connect_timeout(&self.addr, Duration::from_secs(5))
+        let mut conn = self
+            .connect_broker(Duration::from_secs(5))
             .map_err(|e| RtErr::Io("privsep auth-cmd broker", e))?;
-        let _ = conn.set_nodelay(true);
+        conn.set_nodelay(true);
         let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = conn.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -2110,7 +2596,94 @@ impl ExecBrokerClient {
         Ok(out)
     }
 
-    /// Open an authenticated loopback `MPC1` per-user `mote cp` streaming session with the Monitor.
+    /// Append a structured audit event to the Monitor-owned `audit.jsonl` over `MAU1`.
+    /// Monitor sanitizes fields, maintains authoritative `(seq, prev_hash)`, and signs with
+    /// the host Ed25519 key (eliminating raw `MHS1` `DOMAIN_AUDIT_ENTRY` digest signing).
+    #[inline(never)]
+    pub fn append_audit_event(
+        &self,
+        ts_s: u64,
+        cid: u64,
+        actor: &str,
+        event: &str,
+        detail: &str,
+    ) -> Result<(), String> {
+        match self.append_audit_event_checked(ts_s, cid, actor, event, detail)? {
+            true => Ok(()),
+            false => Err("audit logging not enabled on Monitor broker".to_owned()),
+        }
+    }
+
+    /// Returns `Ok(true)` if the Monitor appended the entry, `Ok(false)` if `--audit-log` is
+    /// not configured on the Monitor, or `Err` on transport/validation failure.
+    #[inline(never)]
+    pub(crate) fn append_audit_event_checked(
+        &self,
+        ts_s: u64,
+        cid: u64,
+        actor: &str,
+        event: &str,
+        detail: &str,
+    ) -> Result<bool, String> {
+        self.append_audit_event_inner(ts_s, cid, actor, event, detail)
+            .map_err(fmt_rt_err)
+    }
+
+    #[inline(never)]
+    fn append_audit_event_inner(
+        &self,
+        ts_s: u64,
+        cid: u64,
+        actor: &str,
+        event: &str,
+        detail: &str,
+    ) -> Result<bool, RtErr> {
+        let a = truncate_utf8(actor, MAX_AUDIT_ACTOR_LEN).as_bytes();
+        let e = truncate_utf8(event, MAX_AUDIT_EVENT_LEN).as_bytes();
+        let d = truncate_utf8(detail, MAX_AUDIT_DETAIL_LEN).as_bytes();
+        if e.is_empty() {
+            return Err(RtErr::Msg("audit event name cannot be empty"));
+        }
+        let mut conn = self
+            .connect_broker(Duration::from_secs(5))
+            .map_err(|err| RtErr::Io("privsep audit broker", err))?;
+        conn.set_nodelay(true);
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = conn.set_write_timeout(Some(Duration::from_secs(5)));
+
+        conn.write_all(IPC_AUDIT_APPEND_MAGIC)
+            .and_then(|_| conn.write_all(&*self.token))
+            .and_then(|_| conn.write_all(&ts_s.to_le_bytes()))
+            .and_then(|_| conn.write_all(&cid.to_le_bytes()))
+            .and_then(|_| conn.write_all(&(a.len() as u16).to_le_bytes()))
+            .and_then(|_| conn.write_all(a))
+            .and_then(|_| conn.write_all(&(e.len() as u16).to_le_bytes()))
+            .and_then(|_| conn.write_all(e))
+            .and_then(|_| conn.write_all(&(d.len() as u16).to_le_bytes()))
+            .and_then(|_| conn.write_all(d))
+            .and_then(|_| conn.flush())
+            .map_err(|err| RtErr::Io("privsep audit broker", err))?;
+
+        let mut status = [0u8; 1];
+        conn.read_exact(&mut status)
+            .map_err(|err| RtErr::Io("privsep audit broker", err))?;
+        if status[0] == 0 {
+            return Ok(true);
+        }
+        let mut elen = [0u8; 4];
+        conn.read_exact(&mut elen)
+            .map_err(|err| RtErr::Io("privsep audit broker", err))?;
+        let n = (u32::from_le_bytes(elen) as usize).min(1024);
+        let mut eb = vec![0u8; n];
+        conn.read_exact(&mut eb)
+            .map_err(|err| RtErr::Io("privsep audit broker", err))?;
+        if status[0] == AUDIT_IPC_DISABLED_STATUS {
+            return Ok(false);
+        }
+        Err(RtErr::Owned(String::from_utf8_lossy(&eb).into_owned()))
+    }
+
+    /// Open an authenticated `MPC1` per-user `mote cp` streaming session with the Monitor.
     #[cold]
     #[inline(never)]
     pub(crate) fn open_cp_session(
@@ -2120,9 +2693,6 @@ impl ExecBrokerClient {
         path: &str,
         max_cp_bytes: u64,
     ) -> Result<BrokerCpStream, (u32, String)> {
-        if !self.addr.ip().is_loopback() || self.addr.port() == 0 {
-            return Err((CP_ERR_PERMISSION, "privsep broker must be loopback".to_owned()));
-        }
         if !is_valid_os_username(target_user) {
             return Err((
                 CP_ERR_PERMISSION,
@@ -2135,9 +2705,10 @@ impl ExecBrokerClient {
         }
         let user_b = target_user.as_bytes();
 
-        let mut conn = TcpStream::connect_timeout(&self.addr, Duration::from_secs(5))
+        let mut conn = self
+            .connect_broker(Duration::from_secs(5))
             .map_err(|e| (CP_ERR_IO, format!("privsep cp broker: {e}")))?;
-        let _ = conn.set_nodelay(true);
+        conn.set_nodelay(true);
         let _ = conn.set_read_timeout(Some(Duration::from_secs(15)));
         let _ = conn.set_write_timeout(Some(Duration::from_secs(15)));
 
@@ -2173,12 +2744,12 @@ impl ExecBrokerClient {
     }
 }
 
-/// Framed loopback `MPC1` per-user `mote cp` client stream owned by the `--privsep` worker.
+/// Framed `MPC1` per-user `mote cp` client stream owned by the `--privsep` worker.
 pub(crate) struct BrokerCpStream {
-    conn: TcpStream,
+    conn: BrokerStream,
 }
 
-fn cp_ipc_write_frame(conn: &mut TcpStream, tag: u8, payload: &[u8]) -> io::Result<()> {
+fn cp_ipc_write_frame(conn: &mut BrokerStream, tag: u8, payload: &[u8]) -> io::Result<()> {
     debug_assert!(payload.len() <= MAX_CP_IPC_PAYLOAD);
     let mut hdr = [0u8; 5];
     hdr[0] = tag;
@@ -2190,7 +2761,7 @@ fn cp_ipc_write_frame(conn: &mut TcpStream, tag: u8, payload: &[u8]) -> io::Resu
     Ok(())
 }
 
-fn cp_ipc_read_frame(conn: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
+fn cp_ipc_read_frame(conn: &mut BrokerStream) -> io::Result<(u8, Vec<u8>)> {
     let mut hdr = [0u8; 5];
     conn.read_exact(&mut hdr)?;
     let tag = hdr[0];
@@ -2263,7 +2834,7 @@ impl BrokerCpStream {
     }
 }
 
-fn read_exact_deadline(conn: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> bool {
+fn read_exact_deadline(conn: &mut BrokerStream, buf: &mut [u8], deadline: Instant) -> bool {
     let mut off = 0usize;
     while off < buf.len() {
         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
@@ -2283,34 +2854,32 @@ fn read_exact_deadline(conn: &mut TcpStream, buf: &mut [u8], deadline: Instant) 
     true
 }
 
-fn write_broker_err(conn: &mut TcpStream, msg: &str) {
+fn write_broker_status_err(conn: &mut BrokerStream, status: u8, msg: &str) {
     let mb = msg.as_bytes();
     let take = mb.len().min(1024);
-    let _ = conn.write_all(&[1u8]);
+    let _ = conn.write_all(&[status]);
     let _ = conn.write_all(&(take as u32).to_le_bytes());
     let _ = conn.write_all(&mb[..take]);
     let _ = conn.flush();
 }
 
+fn write_broker_err(conn: &mut BrokerStream, msg: &str) {
+    write_broker_status_err(conn, 1u8, msg);
+}
+
 #[cold]
 #[inline(never)]
 fn handle_exec_broker_req(
-    mut conn: TcpStream,
-    expected_token: &[u8; 32],
+    mut conn: BrokerStream,
     allow_root_users: bool,
     deadline: Instant,
 ) {
-    let mut hdr = [0u8; 32 + 2];
+    let mut hdr = [0u8; 2];
     if !read_exact_deadline(&mut conn, &mut hdr, deadline) {
         return;
     }
-    let mut tok = Zeroizing::new([0u8; 32]);
-    tok.copy_from_slice(&hdr[0..32]);
-    if !ct_eq_32(&tok, expected_token) {
-        return;
-    }
-    let restricted = hdr[32] != 0;
-    let user_len = hdr[33] as usize;
+    let restricted = hdr[0] != 0;
+    let user_len = hdr[1] as usize;
     if user_len > MAX_IPC_USER_LEN {
         write_broker_err(&mut conn, "invalid target user length");
         return;
@@ -2328,6 +2897,15 @@ fn handle_exec_broker_req(
     } else {
         None
     };
+    #[cfg(unix)]
+    if let Err(msg) = validate_root_exec_target(
+        unsafe { libc::geteuid() },
+        target_user.as_deref(),
+        allow_root_users,
+    ) {
+        write_broker_err(&mut conn, msg);
+        return;
+    }
     let mut clen_b = [0u8; 4];
     if !read_exact_deadline(&mut conn, &mut clen_b, deadline) {
         return;
@@ -2448,25 +3026,19 @@ fn flush_monitor_exec_in(
 #[cold]
 #[inline(never)]
 fn handle_exec_stream_broker_req(
-    mut conn: TcpStream,
-    expected_token: &[u8; 32],
+    mut conn: BrokerStream,
     allow_root_users: bool,
     stop: &AtomicBool,
     deadline: Instant,
 ) {
-    let mut hdr = [0u8; 32 + 1 + 4];
+    let mut hdr = [0u8; 1 + 4];
     if !read_exact_deadline(&mut conn, &mut hdr, deadline) {
         return;
     }
-    let mut tok = Zeroizing::new([0u8; 32]);
-    tok.copy_from_slice(&hdr[0..32]);
-    if !ct_eq_32(&tok, expected_token) {
-        return;
-    }
-    let flags = hdr[32];
+    let flags = hdr[0];
     let restricted = (flags & 0x01) != 0;
     let has_agent_sock = (flags & 0x02) != 0;
-    let cmd_len = u32::from_le_bytes([hdr[33], hdr[34], hdr[35], hdr[36]]) as usize;
+    let cmd_len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
     if cmd_len == 0 || cmd_len > MAX_IPC_CMD_LEN {
         return;
     }
@@ -2510,6 +3082,15 @@ fn handle_exec_stream_broker_req(
     } else {
         None
     };
+    #[cfg(unix)]
+    if let Err(msg) = validate_root_exec_target(
+        unsafe { libc::geteuid() },
+        target_user.as_deref(),
+        allow_root_users,
+    ) {
+        write_broker_err(&mut conn, msg);
+        return;
+    }
 
     let agent_sock = if has_agent_sock {
         let mut alen_b = [0u8; 2];
@@ -2871,7 +3452,7 @@ fn handle_exec_stream_broker_req(
                 Err(_) => break,
             }
         }
-        graceful_drain_after_exit(&mut conn);
+        conn.graceful_drain_after_exit();
     } else {
         // Explicit drop guarantees child kill+reap before releasing the connection.
         drop(proc);
@@ -2904,25 +3485,19 @@ fn flush_monitor_pty_in(proc: &mut PtyProcess, pending_in: &mut Vec<u8>, in_off:
 #[cold]
 #[inline(never)]
 fn handle_pty_broker_req(
-    mut conn: TcpStream,
-    expected_token: &[u8; 32],
+    mut conn: BrokerStream,
     monitor_shell: &str,
     allow_root_users: bool,
     stop: &AtomicBool,
     deadline: Instant,
 ) {
-    let mut hdr = [0u8; 32 + 5];
+    let mut hdr = [0u8; 5];
     if !read_exact_deadline(&mut conn, &mut hdr, deadline) {
         return;
     }
-    let mut tok = Zeroizing::new([0u8; 32]);
-    tok.copy_from_slice(&hdr[0..32]);
-    if !ct_eq_32(&tok, expected_token) {
-        return;
-    }
-    let rows = u16::from_le_bytes([hdr[32], hdr[33]]).clamp(1, 1000);
-    let cols = u16::from_le_bytes([hdr[34], hdr[35]]).clamp(1, 1000);
-    let user_len = hdr[36] as usize;
+    let rows = u16::from_le_bytes([hdr[0], hdr[1]]).clamp(1, 1000);
+    let cols = u16::from_le_bytes([hdr[2], hdr[3]]).clamp(1, 1000);
+    let user_len = hdr[4] as usize;
     if user_len > MAX_IPC_USER_LEN {
         write_broker_err(&mut conn, "invalid target user length");
         return;
@@ -2940,6 +3515,15 @@ fn handle_pty_broker_req(
     } else {
         None
     };
+    #[cfg(unix)]
+    if let Err(msg) = validate_root_exec_target(
+        unsafe { libc::geteuid() },
+        target_user.as_deref(),
+        allow_root_users,
+    ) {
+        write_broker_err(&mut conn, msg);
+        return;
+    }
 
     let mut proc = match PtyProcess::spawn_as_user(
         monitor_shell,
@@ -3205,22 +3789,16 @@ fn handle_pty_broker_req(
 #[cold]
 #[inline(never)]
 fn handle_host_sign_broker_req(
-    mut conn: TcpStream,
-    expected_token: &[u8; 32],
+    mut conn: BrokerStream,
     host_key: Option<&IdentityKey>,
     deadline: Instant,
 ) {
-    let mut hdr = [0u8; 32 + 1 + 4];
+    let mut hdr = [0u8; 1 + 4];
     if !read_exact_deadline(&mut conn, &mut hdr, deadline) {
         return;
     }
-    let mut tok = Zeroizing::new([0u8; 32]);
-    tok.copy_from_slice(&hdr[0..32]);
-    if !ct_eq_32(&tok, expected_token) {
-        return;
-    }
-    let domain = hdr[32];
-    let msg_len = u32::from_le_bytes(hdr[33..37].try_into().unwrap()) as usize;
+    let domain = hdr[0];
+    let msg_len = u32::from_le_bytes(hdr[1..5].try_into().unwrap()) as usize;
     if msg_len > MAX_HOST_SIGN_MSG_LEN {
         write_broker_err(&mut conn, "host sign message exceeds 2048-byte limit");
         return;
@@ -3235,7 +3813,8 @@ fn handle_host_sign_broker_req(
     };
 
     // Strict domain separation & wire-prefix validation so a compromised worker cannot
-    // abuse the Monitor as a general-purpose Ed25519 signing oracle (e.g. forging MoteCerts).
+    // abuse the Monitor as a general-purpose Ed25519 signing oracle (e.g. forging MoteCerts
+    // or signing arbitrary 32-byte digests).
     match domain {
         DOMAIN_SERVER_HELLO2 => {
             if msg.len() != SH2_SIGN_IN_LEN
@@ -3253,10 +3832,11 @@ fn handle_host_sign_broker_req(
             }
         }
         DOMAIN_AUDIT_ENTRY => {
-            if msg.len() != 32 {
-                write_broker_err(&mut conn, "audit entry hash must be exactly 32 bytes");
-                return;
-            }
+            write_broker_err(
+                &mut conn,
+                "raw audit digest signing disabled; use MAU1 structured audit append",
+            );
+            return;
         }
         _ => {
             write_broker_err(&mut conn, "invalid host signing domain");
@@ -3270,7 +3850,116 @@ fn handle_host_sign_broker_req(
     let _ = conn.flush();
 }
 
-fn write_cp_broker_init_err(conn: &mut TcpStream, code: u32, msg: &str) {
+fn sanitize_audit_field(raw: &str, strip_newlines: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        if strip_newlines && (ch == '\r' || ch == '\n') {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn handle_audit_append_broker_req(
+    mut conn: BrokerStream,
+    host_key: Option<&IdentityKey>,
+    audit_log: Option<&PersistentAuditLog>,
+    deadline: Instant,
+) {
+    let mut hdr = [0u8; 8 + 8 + 2];
+    if !read_exact_deadline(&mut conn, &mut hdr, deadline) {
+        return;
+    }
+    let ts_s = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+    let cid = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    let actor_len = u16::from_le_bytes(hdr[16..18].try_into().unwrap()) as usize;
+    if actor_len > MAX_AUDIT_ACTOR_LEN {
+        write_broker_err(&mut conn, "audit actor exceeds length limit");
+        return;
+    }
+    let mut actor_b = vec![0u8; actor_len];
+    if actor_len > 0 && !read_exact_deadline(&mut conn, &mut actor_b, deadline) {
+        return;
+    }
+    let Ok(actor_raw) = String::from_utf8(actor_b) else {
+        write_broker_err(&mut conn, "invalid audit actor UTF-8");
+        return;
+    };
+
+    let mut elen_b = [0u8; 2];
+    if !read_exact_deadline(&mut conn, &mut elen_b, deadline) {
+        return;
+    }
+    let event_len = u16::from_le_bytes(elen_b) as usize;
+    if event_len == 0 || event_len > MAX_AUDIT_EVENT_LEN {
+        write_broker_err(&mut conn, "invalid audit event length");
+        return;
+    }
+    let mut event_b = vec![0u8; event_len];
+    if !read_exact_deadline(&mut conn, &mut event_b, deadline) {
+        return;
+    }
+    let Ok(event_raw) = String::from_utf8(event_b) else {
+        write_broker_err(&mut conn, "invalid audit event UTF-8");
+        return;
+    };
+
+    let mut dlen_b = [0u8; 2];
+    if !read_exact_deadline(&mut conn, &mut dlen_b, deadline) {
+        return;
+    }
+    let detail_len = u16::from_le_bytes(dlen_b) as usize;
+    if detail_len > MAX_AUDIT_DETAIL_LEN {
+        write_broker_err(&mut conn, "audit detail exceeds length limit");
+        return;
+    }
+    let mut detail_b = vec![0u8; detail_len];
+    if detail_len > 0 && !read_exact_deadline(&mut conn, &mut detail_b, deadline) {
+        return;
+    }
+    let Ok(detail_raw) = String::from_utf8(detail_b) else {
+        write_broker_err(&mut conn, "invalid audit detail UTF-8");
+        return;
+    };
+
+    let actor = sanitize_audit_field(&actor_raw, true);
+    let event = sanitize_audit_field(&event_raw, true);
+    let detail = sanitize_audit_field(&detail_raw, false);
+    if event.trim().is_empty() {
+        write_broker_err(&mut conn, "audit event cannot be empty");
+        return;
+    }
+
+    let Some(alog) = audit_log else {
+        write_broker_status_err(
+            &mut conn,
+            AUDIT_IPC_DISABLED_STATUS,
+            "audit logging not enabled on Monitor broker",
+        );
+        return;
+    };
+    let Some(hk) = host_key else {
+        write_broker_err(&mut conn, "host key signing not enabled on Monitor broker");
+        return;
+    };
+
+    match alog.record_checked(hk, ts_s, cid, &actor, &event, &detail) {
+        Ok(()) => {
+            let _ = conn.write_all(&[0u8]);
+            let _ = conn.flush();
+        }
+        Err(msg) => write_broker_err(&mut conn, &msg),
+    }
+}
+
+fn write_cp_broker_init_err(conn: &mut BrokerStream, code: u32, msg: &str) {
     let mb = msg.as_bytes();
     let take = mb.len().min(1024);
     let _ = conn.write_all(&[1u8]);
@@ -3280,7 +3969,7 @@ fn write_cp_broker_init_err(conn: &mut TcpStream, code: u32, msg: &str) {
     let _ = conn.flush();
 }
 
-fn write_cp_ipc_err(conn: &mut TcpStream, code: u32, msg: &str) {
+fn write_cp_ipc_err(conn: &mut BrokerStream, code: u32, msg: &str) {
     let mb = msg.as_bytes();
     let take = mb.len().min(1024);
     let mut pl = Vec::with_capacity(4 + take);
@@ -3291,7 +3980,7 @@ fn write_cp_ipc_err(conn: &mut TcpStream, code: u32, msg: &str) {
     let _ = conn.shutdown(Shutdown::Write);
 }
 
-fn write_cp_ipc_ok(conn: &mut TcpStream, total: u64, sha: &[u8; 32]) -> Result<(), RtErr> {
+fn write_cp_ipc_ok(conn: &mut BrokerStream, total: u64, sha: &[u8; 32]) -> Result<(), RtErr> {
     let mut pl = [0u8; 40];
     pl[0..8].copy_from_slice(&total.to_le_bytes());
     pl[8..40].copy_from_slice(sha);
@@ -3300,7 +3989,7 @@ fn write_cp_ipc_ok(conn: &mut TcpStream, total: u64, sha: &[u8; 32]) -> Result<(
 }
 
 struct IpcCpReader<'a> {
-    conn: &'a mut TcpStream,
+    conn: &'a mut BrokerStream,
     pending: Vec<u8>,
     pos: usize,
     hasher: Option<Sha256>,
@@ -3313,7 +4002,7 @@ struct IpcCpReader<'a> {
 }
 
 impl<'a> IpcCpReader<'a> {
-    fn new(conn: &'a mut TcpStream, max_bytes: u64, stop: &'a AtomicBool) -> Self {
+    fn new(conn: &'a mut BrokerStream, max_bytes: u64, stop: &'a AtomicBool) -> Self {
         Self {
             conn,
             pending: Vec::new(),
@@ -3437,7 +4126,7 @@ impl Read for IpcCpReader<'_> {
 }
 
 struct IpcCpWriter<'a> {
-    conn: &'a mut TcpStream,
+    conn: &'a mut BrokerStream,
     buf: Vec<u8>,
     hasher: Sha256,
     total: u64,
@@ -3447,7 +4136,7 @@ struct IpcCpWriter<'a> {
 }
 
 impl<'a> IpcCpWriter<'a> {
-    fn new(conn: &'a mut TcpStream, max_bytes: u64, stop: &'a AtomicBool) -> Self {
+    fn new(conn: &'a mut BrokerStream, max_bytes: u64, stop: &'a AtomicBool) -> Self {
         Self {
             conn,
             buf: Vec::with_capacity(MAX_TCP_EXT_DATA),
@@ -3531,7 +4220,7 @@ impl Write for IpcCpWriter<'_> {
 #[cold]
 #[inline(never)]
 fn run_monitor_cp_fs_session(
-    conn: &mut TcpStream,
+    conn: &mut BrokerStream,
     mode: u16,
     path: &Path,
     max_cp_bytes: u64,
@@ -3816,10 +4505,10 @@ pub fn run_privsep_cp_helper() -> Result<(), String> {
         let path_s = String::from_utf8(path_b).map_err(|_| "invalid cp helper path utf8")?;
         let path = validate_cp_path(&path_s).map_err(fmt_rt_err)?;
 
-        // fd 3 is the authenticated loopback MPC1 socket passed across execv by Monitor.
-        let mut conn = unsafe { TcpStream::from_raw_fd(3) };
+        // fd 3 is the authenticated MPC1 Unix socket passed across execv by Monitor.
+        let mut conn = BrokerStream::Unix(unsafe { UnixStream::from_raw_fd(3) });
         let _ = conn.set_nonblocking(false);
-        let _ = conn.set_nodelay(true);
+        conn.set_nodelay(true);
         let _ = conn.set_read_timeout(Some(EXEC_IO_TIMEOUT));
         let _ = conn.set_write_timeout(Some(EXEC_IO_TIMEOUT));
         if conn.write_all(&[0u8]).and_then(|_| conn.flush()).is_err() {
@@ -3908,23 +4597,17 @@ impl Drop for CpChildReapGuard {
 #[cold]
 #[inline(never)]
 fn handle_cp_broker_req(
-    mut conn: TcpStream,
-    expected_token: &[u8; 32],
+    mut conn: BrokerStream,
     allow_root_users: bool,
     monitor_max_cp_bytes: u64,
     stop: &AtomicBool,
     deadline: Instant,
 ) {
-    let mut hdr = [0u8; 32 + 1];
+    let mut hdr = [0u8; 1];
     if !read_exact_deadline(&mut conn, &mut hdr, deadline) {
         return;
     }
-    let mut tok = Zeroizing::new([0u8; 32]);
-    tok.copy_from_slice(&hdr[0..32]);
-    if !ct_eq_32(&tok, expected_token) {
-        return;
-    }
-    let user_len = hdr[32] as usize;
+    let user_len = hdr[0] as usize;
     if user_len == 0 || user_len > MAX_IPC_USER_LEN {
         write_cp_broker_init_err(&mut conn, CP_ERR_PERMISSION, "invalid target user length");
         return;
@@ -4028,19 +4711,11 @@ fn handle_cp_broker_req(
             let ptrs: [*const libc::c_char; 3] =
                 [exe_c.as_ptr(), helper_c.as_ptr(), core::ptr::null()];
 
-            let mut pipe_fds = [-1 as libc::c_int; 2];
-            if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+            let Ok((rd_fd, wr_fd)) = crate::pty_sys::make_cloexec_pipe() else {
                 write_cp_broker_init_err(&mut conn, CP_ERR_IO, "cp helper pipe failed");
                 return;
-            }
-            unsafe {
-                for fd in pipe_fds {
-                    let fl = libc::fcntl(fd, libc::F_GETFD);
-                    if fl >= 0 {
-                        let _ = libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
-                    }
-                }
-            }
+            };
+            let pipe_fds = [rd_fd, wr_fd];
 
             let mut cfg = Vec::with_capacity(16 + path_s.len());
             cfg.extend_from_slice(CP_HELPER_CFG_MAGIC);
@@ -4103,6 +4778,7 @@ fn handle_cp_broker_req(
                             let _ = libc::close(dn);
                         }
                     }
+                    crate::pty_sys::close_fds_except(&[3]);
                     if crate::pty_sys::apply_target_user_in_child(&creds).is_err() {
                         libc::_exit(126);
                     }
@@ -4138,6 +4814,9 @@ fn handle_cp_broker_req(
                 return;
             }
             if pid == 0 {
+                unsafe {
+                    crate::pty_sys::close_fds_except(&[conn.as_raw_fd()]);
+                }
                 #[cfg(target_os = "linux")]
                 unsafe {
                     let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
@@ -4193,26 +4872,19 @@ fn handle_cp_broker_req(
 #[cold]
 #[inline(never)]
 fn handle_auth_cmd_broker_req(
-    mut conn: TcpStream,
-    expected_token: &[u8; 32],
+    mut conn: BrokerStream,
     auth_cmd: Option<&crate::v03_ops::AuthCmdConfig>,
     allow_root_users: bool,
     deadline: Instant,
 ) {
-    let mut hdr = [0u8; 32 + 32];
-    if !read_exact_deadline(&mut conn, &mut hdr, deadline) {
-        return;
-    }
-    let mut tok = Zeroizing::new([0u8; 32]);
-    tok.copy_from_slice(&hdr[0..32]);
-    if !ct_eq_32(&tok, expected_token) {
+    let mut client_pub = [0u8; 32];
+    if !read_exact_deadline(&mut conn, &mut client_pub, deadline) {
         return;
     }
     let Some(cfg) = auth_cmd else {
         write_broker_err(&mut conn, "authorized-keys-command not configured on monitor");
         return;
     };
-    let client_pub: [u8; 32] = hdr[32..64].try_into().unwrap();
     match crate::v03_ops::execute_authorized_keys_command(cfg, &client_pub, allow_root_users) {
         Ok(out) => {
             let _ = conn.write_all(&[0u8]);
@@ -4228,66 +4900,81 @@ fn handle_auth_cmd_broker_req(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn handle_broker_conn(
-    mut conn: TcpStream,
+    mut conn: BrokerStream,
+    preauth_slot: ActiveSlotGuard,
     expected_token: &[u8; 32],
     monitor_shell: &str,
     auth_cmd: Option<&crate::v03_ops::AuthCmdConfig>,
     allow_root_users: bool,
     host_key: Option<&IdentityKey>,
+    audit_log: Option<&PersistentAuditLog>,
     monitor_max_cp_bytes: u64,
     exec_active: &Arc<AtomicUsize>,
     pty_active: &Arc<AtomicUsize>,
     sign_active: &Arc<AtomicUsize>,
     cp_active: &Arc<AtomicUsize>,
+    auth_cmd_active: &Arc<AtomicUsize>,
+    audit_active: &Arc<AtomicUsize>,
     stop: &AtomicBool,
 ) {
-    let Ok(peer) = conn.peer_addr() else {
-        return;
-    };
-    if !peer.ip().is_loopback() {
-        return;
+    match conn {
+        BrokerStream::Tcp(ref tcp) => {
+            let Ok(peer) = tcp.peer_addr() else {
+                return;
+            };
+            if !peer.ip().is_loopback() {
+                return;
+            }
+        }
+        #[cfg(unix)]
+        BrokerStream::Unix(_) => {}
     }
     let _ = conn.set_nonblocking(false);
-    let _ = conn.set_nodelay(true);
+    conn.set_nodelay(true);
     let _ = conn.set_write_timeout(Some(Duration::from_secs(30)));
-    let deadline = Instant::now() + BROKER_REQ_DEADLINE;
 
-    let mut magic = [0u8; 4];
-    if !read_exact_deadline(&mut conn, &mut magic, deadline) {
+    // SEC-8: Authenticate `[magic: 4][token: 32]` under a tight 500 ms deadline BEFORE acquiring
+    // any per-subsystem concurrency slot so unauthenticated connections cannot starve valid calls.
+    let auth_deadline = Instant::now() + BROKER_AUTH_DEADLINE;
+    let mut auth_hdr = Zeroizing::new([0u8; 4 + 32]);
+    if !read_exact_deadline(&mut conn, &mut *auth_hdr, auth_deadline) {
         return;
     }
+    let magic: [u8; 4] = auth_hdr[0..4].try_into().unwrap();
+    let mut tok = Zeroizing::new([0u8; 32]);
+    tok.copy_from_slice(&auth_hdr[4..36]);
+    if !ct_eq_32(&tok, expected_token) {
+        return;
+    }
+    // Release the pre-auth slot once token authentication succeeds.
+    drop(preauth_slot);
+
+    let deadline = Instant::now() + BROKER_REQ_DEADLINE;
     if &magic == IPC_MAGIC {
         let Some(_exec_slot) = ActiveSlotGuard::try_acquire(exec_active, MAX_BROKER_CONNS) else {
             write_broker_err(&mut conn, "privsep exec broker concurrency limit reached");
             return;
         };
-        handle_exec_broker_req(conn, expected_token, allow_root_users, deadline);
+        handle_exec_broker_req(conn, allow_root_users, deadline);
     } else if &magic == IPC_EXEC_STREAM_MAGIC {
         let Some(_exec_slot) = ActiveSlotGuard::try_acquire(exec_active, MAX_BROKER_CONNS) else {
             write_broker_err(&mut conn, "privsep exec broker concurrency limit reached");
             return;
         };
-        handle_exec_stream_broker_req(conn, expected_token, allow_root_users, stop, deadline);
+        handle_exec_stream_broker_req(conn, allow_root_users, stop, deadline);
     } else if &magic == IPC_PTY_MAGIC {
         let Some(_pty_slot) = ActiveSlotGuard::try_acquire(pty_active, MAX_BROKER_PTYS) else {
             write_broker_err(&mut conn, "privsep pty broker concurrency limit reached");
             return;
         };
-        handle_pty_broker_req(
-            conn,
-            expected_token,
-            monitor_shell,
-            allow_root_users,
-            stop,
-            deadline,
-        );
+        handle_pty_broker_req(conn, monitor_shell, allow_root_users, stop, deadline);
     } else if &magic == IPC_HOST_SIGN_MAGIC {
         let Some(_sign_slot) = ActiveSlotGuard::try_acquire(sign_active, MAX_BROKER_SIGN_CONNS)
         else {
             write_broker_err(&mut conn, "privsep host-sign broker concurrency limit reached");
             return;
         };
-        handle_host_sign_broker_req(conn, expected_token, host_key, deadline);
+        handle_host_sign_broker_req(conn, host_key, deadline);
     } else if &magic == IPC_CP_MAGIC {
         let Some(_cp_slot) = ActiveSlotGuard::try_acquire(cp_active, MAX_BROKER_CP_CONNS) else {
             write_cp_broker_init_err(
@@ -4299,24 +4986,32 @@ fn handle_broker_conn(
         };
         handle_cp_broker_req(
             conn,
-            expected_token,
             allow_root_users,
             monitor_max_cp_bytes,
             stop,
             deadline,
         );
     } else if &magic == IPC_AUTH_CMD_MAGIC {
-        let Some(_exec_slot) = ActiveSlotGuard::try_acquire(exec_active, MAX_BROKER_CONNS) else {
+        let Some(_auth_cmd_slot) =
+            ActiveSlotGuard::try_acquire(auth_cmd_active, MAX_BROKER_AUTH_CMD_CONNS)
+        else {
             write_broker_err(&mut conn, "privsep auth-cmd broker concurrency limit reached");
             return;
         };
-        handle_auth_cmd_broker_req(conn, expected_token, auth_cmd, allow_root_users, deadline);
+        handle_auth_cmd_broker_req(conn, auth_cmd, allow_root_users, deadline);
+    } else if &magic == IPC_AUDIT_APPEND_MAGIC {
+        let Some(_audit_slot) = ActiveSlotGuard::try_acquire(audit_active, MAX_BROKER_AUDIT_CONNS)
+        else {
+            write_broker_err(&mut conn, "privsep audit broker concurrency limit reached");
+            return;
+        };
+        handle_audit_append_broker_req(conn, host_key, audit_log, deadline);
     }
 }
 
-/// Start the Monitor-side authenticated `exec` + `pty` broker on `127.0.0.1:0`, returning the
-/// `ExecBrokerClient` credentials + background thread handle (concurrency bounded via
-/// `ActiveSlotGuard`).
+/// Start the Monitor-side authenticated `exec` + `pty` broker (private `0600` Unix domain socket
+/// in a `0700` dir on Unix; `127.0.0.1:0` on Windows), returning the `ExecBrokerClient`
+/// credentials + background thread handle (concurrency bounded via `ActiveSlotGuard`).
 #[inline(never)]
 pub fn spawn_exec_broker(
     stop: Arc<AtomicBool>,
@@ -4386,6 +5081,32 @@ pub fn spawn_privsep_broker_all(
     max_cp_bytes: Option<u64>,
     auth_cmd: Option<crate::v03_ops::AuthCmdConfig>,
 ) -> Result<(ExecBrokerClient, std::thread::JoinHandle<()>), String> {
+    spawn_privsep_broker_with_audit(
+        stop,
+        monitor_shell,
+        allow_root_users,
+        host_key,
+        max_cp_bytes,
+        auth_cmd,
+        None,
+        None,
+    )
+}
+
+/// Start the full Monitor-side privsep broker (`MPS1`/`MPS2`/`MPP1`/`MHS1`/`MPC1`/`MAK1`/`MAU1`)
+/// with optional Monitor-owned `PersistentAuditLog` and `--worker-user` peer UID allowlisting.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_privsep_broker_with_audit(
+    stop: Arc<AtomicBool>,
+    monitor_shell: String,
+    allow_root_users: bool,
+    host_key: Option<IdentityKey>,
+    max_cp_bytes: Option<u64>,
+    auth_cmd: Option<crate::v03_ops::AuthCmdConfig>,
+    audit_log: Option<Arc<PersistentAuditLog>>,
+    worker_user: Option<&str>,
+) -> Result<(ExecBrokerClient, std::thread::JoinHandle<()>), String> {
     spawn_privsep_broker_inner(
         stop,
         monitor_shell,
@@ -4393,12 +5114,15 @@ pub fn spawn_privsep_broker_all(
         host_key,
         max_cp_bytes,
         auth_cmd,
+        audit_log,
+        worker_user,
     )
     .map_err(fmt_rt_err)
 }
 
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn spawn_privsep_broker_inner(
     stop: Arc<AtomicBool>,
     monitor_shell: String,
@@ -4406,17 +5130,55 @@ fn spawn_privsep_broker_inner(
     host_key: Option<IdentityKey>,
     max_cp_bytes: Option<u64>,
     auth_cmd: Option<crate::v03_ops::AuthCmdConfig>,
+    audit_log: Option<Arc<PersistentAuditLog>>,
+    worker_user: Option<&str>,
 ) -> Result<(ExecBrokerClient, std::thread::JoinHandle<()>), RtErr> {
     ignore_sigpipe();
     let token = Zeroizing::new(random_bytes::<32>()?);
-    let listener =
-        TcpListener::bind("127.0.0.1:0").map_err(|e| RtErr::Io("privsep broker bind", e))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| RtErr::Io("privsep broker nonblocking", e))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|e| RtErr::Io("privsep broker local_addr", e))?;
+
+    #[cfg(unix)]
+    let (listener, dir_guard, addr, allowed_monitor_uid, allowed_worker_uid) = {
+        let worker_uid_gid = match worker_user {
+            Some(u) => {
+                validate_worker_user_inner(u)?;
+                let creds = crate::pty_sys::resolve_target_user_creds(u, false)
+                    .map_err(|e| RtErr::Owned(format!("--worker-user '{u}': {e}")))?;
+                if creds.uid == 0 {
+                    return Err(RtErr::Msg(
+                        "--worker-user resolves to UID 0; specify an unprivileged OS user",
+                    ));
+                }
+                Some((creds.uid, creds.gid))
+            }
+            None => None,
+        };
+        let (listener, dir_guard) = create_private_unix_broker_listener(worker_uid_gid)?;
+        let addr = register_broker_unix_path(dir_guard.sock_path.clone());
+        let mon_uid = unsafe { libc::geteuid() };
+        (
+            listener,
+            dir_guard,
+            addr,
+            mon_uid,
+            worker_uid_gid.map(|(u, _)| u),
+        )
+    };
+
+    #[cfg(not(unix))]
+    let (listener, addr) = {
+        if let Some(u) = worker_user {
+            validate_worker_user_inner(u)?;
+        }
+        let listener =
+            TcpListener::bind("127.0.0.1:0").map_err(|e| RtErr::Io("privsep broker bind", e))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| RtErr::Io("privsep broker nonblocking", e))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| RtErr::Io("privsep broker local_addr", e))?;
+        (listener, addr)
+    };
 
     if let Some(ref hk) = host_key {
         register_broker_host_pub(addr, &token, hk.public);
@@ -4427,30 +5189,58 @@ fn spawn_privsep_broker_inner(
         token: Zeroizing::new(*token),
     };
     let tok_srv = token;
-    let total_active = Arc::new(AtomicUsize::new(0));
+    let preauth_active = Arc::new(AtomicUsize::new(0));
     let exec_active = Arc::new(AtomicUsize::new(0));
     let pty_active = Arc::new(AtomicUsize::new(0));
     let sign_active = Arc::new(AtomicUsize::new(0));
     let cp_active = Arc::new(AtomicUsize::new(0));
+    let auth_cmd_active = Arc::new(AtomicUsize::new(0));
+    let audit_active = Arc::new(AtomicUsize::new(0));
     let shell_arc = Arc::new(monitor_shell);
     let host_key_arc = host_key.map(Arc::new);
     let monitor_max_cp_bytes = max_cp_bytes.unwrap_or(MAX_CP_FILE_BYTES);
     let auth_cmd_arc = Arc::new(auth_cmd);
+    let audit_log_arc = audit_log;
+
     let h = std::thread::spawn(move || {
+        #[cfg(unix)]
+        let _dir_guard = dir_guard;
+
         while !stop.load(Ordering::Relaxed) {
-            match listener.accept() {
+            #[cfg(unix)]
+            let accepted = match listener.accept() {
+                Ok((conn, _)) => {
+                    let Ok(peer_uid) = unix_peer_uid(&conn) else {
+                        drop(conn);
+                        continue;
+                    };
+                    let uid_ok = peer_uid == allowed_monitor_uid
+                        || allowed_worker_uid.is_some_and(|wu| peer_uid == wu);
+                    if !uid_ok {
+                        drop(conn);
+                        continue;
+                    }
+                    Ok(BrokerStream::Unix(conn))
+                }
+                Err(e) => Err(e),
+            };
+            #[cfg(not(unix))]
+            let accepted = match listener.accept() {
                 Ok((conn, peer)) => {
                     if !peer.ip().is_loopback() {
                         drop(conn);
                         continue;
                     }
-                    let Some(slot) = ActiveSlotGuard::try_acquire(
-                        &total_active,
-                        MAX_BROKER_CONNS
-                            + MAX_BROKER_PTYS
-                            + MAX_BROKER_SIGN_CONNS
-                            + MAX_BROKER_CP_CONNS,
-                    ) else {
+                    Ok(BrokerStream::Tcp(conn))
+                }
+                Err(e) => Err(e),
+            };
+
+            match accepted {
+                Ok(conn) => {
+                    let Some(preauth_slot) =
+                        ActiveSlotGuard::try_acquire(&preauth_active, MAX_BROKER_PREAUTH_CONNS)
+                    else {
                         drop(conn);
                         continue;
                     };
@@ -4459,24 +5249,30 @@ fn spawn_privsep_broker_inner(
                     let pa = pty_active.clone();
                     let sa = sign_active.clone();
                     let ca = cp_active.clone();
+                    let aca = auth_cmd_active.clone();
+                    let aua = audit_active.clone();
                     let sh = shell_arc.clone();
                     let hk = host_key_arc.clone();
                     let ac = auth_cmd_arc.clone();
+                    let al = audit_log_arc.clone();
                     let st = stop.clone();
                     std::thread::spawn(move || {
-                        let _slot = slot;
                         handle_broker_conn(
                             conn,
+                            preauth_slot,
                             &t,
                             &sh,
                             ac.as_ref().as_ref(),
                             allow_root_users,
                             hk.as_deref(),
+                            al.as_deref(),
                             monitor_max_cp_bytes,
                             &ea,
                             &pa,
                             &sa,
                             &ca,
+                            &aca,
+                            &aua,
                             &st,
                         );
                     });
