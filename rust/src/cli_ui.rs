@@ -94,16 +94,19 @@ pub fn colors_enabled(is_tty: bool) -> bool {
     !matches!(std::env::var("TERM").as_deref(), Ok("dumb"))
 }
 
-/// Format a byte count into compact human units (`512 B`, `12.4 KiB`, `3.2 MiB`).
+/// Format a byte count into compact human units (`512 B`, `12.4 KiB`, `3.2 MiB`, `1.5 GiB`).
 pub fn format_bytes_human(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else if bytes < 1024 * 1024 {
         let tenths = (bytes * 10) / 1024;
         format!("{}.{} KiB", tenths / 10, tenths % 10)
-    } else {
+    } else if bytes < 1024 * 1024 * 1024 {
         let tenths = (bytes * 10) / (1024 * 1024);
         format!("{}.{} MiB", tenths / 10, tenths % 10)
+    } else {
+        let tenths = ((bytes as u128 * 10) / (1024 * 1024 * 1024)) as u64;
+        format!("{}.{} GiB", tenths / 10, tenths % 10)
     }
 }
 
@@ -316,7 +319,7 @@ pub fn print_main_help() {
   {c}grant{r}                         Mint or inspect an ephemeral bearer grant (`MOTE_GRANT`)
 
 {b}FILES & TUNNELS{r}
-  {c}cp{r} [-r] <src> <dst>           Encrypted, SHA-256 verified file / directory copy {d}(<=256 MiB){r}
+  {c}cp{r} [-r|--resume] <src> <dst>  Encrypted, SHA-256 verified file / dir copy {d}(<=16 GiB / 256 MiB dir){r}
   {c}forward{r} -L|-R|-D <spec> <h>   Local, remote, Unix socket, or SOCKS5 forwarding
   {c}mote -N -L|-R|-D <spec> <h>{r}   Inline tunnel-only forwarding shorthand {d}(no remote shell){r}
 
@@ -452,11 +455,12 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
 {b}mote cp{r} — Encrypted, SHA-256 verified file and recursive directory transfer
 
 {b}USAGE{r}
-  {c}mote cp{r} [-r] [opts] <local> <host[:port]:/remote/path>
-  {c}mote cp{r} [-r] [opts] <host[:port]:/remote/path> <local>
+  {c}mote cp{r} [-r|--resume] [opts] <local> <host[:port]:/remote/path>
+  {c}mote cp{r} [-r|--resume] [opts] <host[:port]:/remote/path> <local>
 
 {b}OPTIONS{r}
   {c}-r, --recursive{r}           Transfer an entire directory tree {d}(<=10,000 entries, depth 64, <=256 MiB){r}
+  {c}--resume{r}                  Resume partial single-file upload/download via `.mote-part` prefix SHA-256
   {c}-i, --key <path>{r}          Override client identity
   {c}-J, --jump <host>{r}         Transfer through a bastion jump host
   {c}--batch{r} / {c}-q, --quiet{r}     Non-interactive batch mode / suppress transfer summary
@@ -466,7 +470,7 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
 
 {b}NOTES{r}
   • Destination filename must be explicit (trailing `/` or `.` is rejected).
-  • Single files and recursive archives are bounded at 256 MiB."
+  • Single files stream up to 16 GiB; recursive archives are bounded at 256 MiB."
         )),
         "forward" => Some(format!(
             "\
@@ -481,7 +485,7 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
 {b}NOTES{r}
   • Inline syntax `mote [-N] -L|-R|-D <spec> <host>` is equivalent (no remote shell).
   • Supports `--batch`, `-q`/`--quiet`, `--connect-timeout <secs>`, and `-o <Key=Value>`.
-  • `-R` accepts one inbound connection (120s accept timeout) and exits when that relay finishes."
+  • `-R` keeps the remote listener open across multiple sequential and concurrent connections with keepalives."
         )),
         "grant" => Some(format!(
             "\
@@ -519,6 +523,7 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
   {c}--audit-log <jsonl>{r}         Ed25519 hash-chained signed event log
   {c}--sandbox{r}                   Single-process seccomp-bpf denylist hardening
   {c}--privsep{r}                   Multi-process isolation (Monitor exec+PTY broker + locked no-exec/no-fork worker)
+  {c}--allow-root-users{r}          Permit `user=root` entries in authorized_keys (denied by default)
   {c}--run-as <user>{r}             Drop privileges after binding sockets {d}(not combinable with --privsep){r}
   {c}--shell <path>{r}              Override default login shell for PTYs"
         )),

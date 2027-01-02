@@ -264,6 +264,8 @@ fn session_auth_identity_fast_path_and_revocation_matrix() {
             require_uv: false,
         }],
         trusted_cas: vec![ca_a, ca_b],
+        key_users: Vec::new(),
+        allow_root_users: false,
         auth_path: Some(auth_path.clone()),
         ca_path: Some(ca_path.clone()),
         reloaded_epoch: init_ep,

@@ -40,6 +40,266 @@ mod imp {
         reaped: Option<PtyExit>,
     }
 
+    /// Resolved Unix account credentials validated fail-closed prior to `fork()`.
+    pub struct TargetUserCreds {
+        pub uid: libc::uid_t,
+        pub gid: libc::gid_t,
+        pub needs_switch: bool,
+        pub name: CString,
+        pub home: CString,
+        pub shell: CString,
+    }
+
+    fn lookup_pw_by_uid(uid: libc::uid_t) -> io::Result<Option<(String, String, String)>> {
+        let mut pwd: libc::passwd = unsafe { core::mem::zeroed() };
+        let mut res: *mut libc::passwd = core::ptr::null_mut();
+        let mut buf = vec![0u8; 1024];
+        loop {
+            let rc = unsafe {
+                libc::getpwuid_r(
+                    uid,
+                    &mut pwd,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    &mut res,
+                )
+            };
+            if rc == libc::ERANGE && buf.len() < 65_536 {
+                buf.resize(buf.len() * 2, 0);
+                continue;
+            }
+            if rc != 0 {
+                return Err(io::Error::from_raw_os_error(rc));
+            }
+            break;
+        }
+        if res.is_null() || pwd.pw_name.is_null() {
+            return Ok(None);
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+            .to_string_lossy()
+            .into_owned();
+        let dir = if pwd.pw_dir.is_null() {
+            String::new()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let sh = if pwd.pw_shell.is_null() {
+            String::new()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(pwd.pw_shell) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        Ok(Some((name, dir, sh)))
+    }
+
+    fn lookup_pw_by_name(
+        cname: &std::ffi::CStr,
+    ) -> io::Result<Option<(libc::uid_t, libc::gid_t, String, String)>> {
+        let mut pwd: libc::passwd = unsafe { core::mem::zeroed() };
+        let mut res: *mut libc::passwd = core::ptr::null_mut();
+        let mut buf = vec![0u8; 1024];
+        loop {
+            let rc = unsafe {
+                libc::getpwnam_r(
+                    cname.as_ptr(),
+                    &mut pwd,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    &mut res,
+                )
+            };
+            if rc == libc::ERANGE && buf.len() < 65_536 {
+                buf.resize(buf.len() * 2, 0);
+                continue;
+            }
+            if rc != 0 {
+                return Err(io::Error::from_raw_os_error(rc));
+            }
+            break;
+        }
+        if res.is_null() {
+            return Ok(None);
+        }
+        let dir = if pwd.pw_dir.is_null() {
+            String::new()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let sh = if pwd.pw_shell.is_null() {
+            String::new()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(pwd.pw_shell) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        Ok(Some((pwd.pw_uid, pwd.pw_gid, dir, sh)))
+    }
+
+    /// Return the current effective OS username via `getpwuid_r(geteuid())`.
+    pub fn current_os_username() -> Option<String> {
+        let euid = unsafe { libc::geteuid() };
+        lookup_pw_by_uid(euid).ok().flatten().map(|(name, _, _)| name)
+    }
+
+    /// Resolve and strictly authorize a `user=<target>` OS account before spawning a child.
+    #[cold]
+    #[inline(never)]
+    pub fn resolve_target_user_creds(
+        target_user: &str,
+        allow_root: bool,
+    ) -> io::Result<TargetUserCreds> {
+        if !crate::openssh_compat::is_valid_os_username(target_user) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("invalid target user '{target_user}'"),
+            ));
+        }
+        if target_user == "root" && !allow_root {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "target user 'root' requires --allow-root-users",
+            ));
+        }
+        let cname = CString::new(target_user)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid target user"))?;
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            let Some((uid, gid, dir, sh)) = lookup_pw_by_name(&cname)? else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("unknown target user '{target_user}'"),
+                ));
+            };
+            if uid == 0 && !allow_root {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "target user '{target_user}' resolves to uid 0 (requires --allow-root-users)"
+                    ),
+                ));
+            }
+            let home = CString::new(if dir.is_empty() { "/" } else { dir.as_str() })
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid home dir"))?;
+            let shell = CString::new(if sh.is_empty() {
+                super::default_shell()
+            } else {
+                sh.as_str()
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid shell"))?;
+            Ok(TargetUserCreds {
+                uid,
+                gid,
+                needs_switch: true,
+                name: cname,
+                home,
+                shell,
+            })
+        } else {
+            let cur = lookup_pw_by_uid(euid)?;
+            match cur {
+                Some((cur_name, dir, sh)) if cur_name == target_user => {
+                    let egid = unsafe { libc::getegid() };
+                    let home = CString::new(if dir.is_empty() { "/" } else { dir.as_str() })
+                        .map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "invalid home dir")
+                        })?;
+                    let shell = CString::new(if sh.is_empty() {
+                        super::default_shell()
+                    } else {
+                        sh.as_str()
+                    })
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid shell"))?;
+                    Ok(TargetUserCreds {
+                        uid: euid,
+                        gid: egid,
+                        needs_switch: false,
+                        name: cname,
+                        home,
+                        shell,
+                    })
+                }
+                _ => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "target user '{target_user}' requires root Monitor or matching daemon account"
+                    ),
+                )),
+            }
+        }
+    }
+
+    /// Apply resolved OS account credentials in a forked child process before `execvp`.
+    /// Drops supplementary groups + GID + UID via `initgroups`/`setgid`/`setuid` when switching
+    /// from root, verifies non-regainability, and sets clean `HOME`/`USER`/`LOGNAME`/`SHELL`.
+    ///
+    /// # Safety
+    /// Must only be called in the forked child process immediately prior to `execvp` / `_exit`.
+    pub unsafe fn apply_target_user_in_child(creds: &TargetUserCreds) -> Result<(), i32> {
+        if creds.needs_switch {
+            if libc::initgroups(creds.name.as_ptr(), creds.gid as _) != 0 {
+                return Err(io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EPERM));
+            }
+            if libc::setgid(creds.gid) != 0 {
+                return Err(io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EPERM));
+            }
+            if libc::setuid(creds.uid) != 0 {
+                return Err(io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EPERM));
+            }
+            if libc::getuid() != creds.uid
+                || libc::geteuid() != creds.uid
+                || libc::getgid() != creds.gid
+                || libc::getegid() != creds.gid
+            {
+                return Err(libc::EPERM);
+            }
+            if creds.uid != 0 && libc::seteuid(0) == 0 {
+                return Err(libc::EPERM);
+            }
+            let _ = libc::setenv(c"HOME".as_ptr(), creds.home.as_ptr(), 1);
+            let _ = libc::setenv(c"USER".as_ptr(), creds.name.as_ptr(), 1);
+            let _ = libc::setenv(c"LOGNAME".as_ptr(), creds.name.as_ptr(), 1);
+            let _ = libc::setenv(c"SHELL".as_ptr(), creds.shell.as_ptr(), 1);
+        } else {
+            let _ = libc::setenv(c"USER".as_ptr(), creds.name.as_ptr(), 1);
+            let _ = libc::setenv(c"LOGNAME".as_ptr(), creds.name.as_ptr(), 1);
+            let _ = libc::setenv(c"HOME".as_ptr(), creds.home.as_ptr(), 0);
+            let _ = libc::setenv(c"SHELL".as_ptr(), creds.shell.as_ptr(), 0);
+        }
+        Ok(())
+    }
+
+    pub fn validate_target_user_access(target_user: &str, allow_root: bool) -> io::Result<()> {
+        resolve_target_user_creds(target_user, allow_root).map(|_| ())
+    }
+
+    pub fn validate_in_process_target_user(target_user: &str, allow_root: bool) -> io::Result<()> {
+        let creds = resolve_target_user_creds(target_user, allow_root)?;
+        if creds.needs_switch {
+            let cur = current_os_username();
+            if cur.as_deref() != Some(target_user) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "target user '{target_user}' requires matching daemon account for in-process file transfer"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(not(target_os = "android"))]
     fn open_pty_pair(ws: &mut libc::winsize) -> io::Result<(RawFd, RawFd)> {
         let mut master: RawFd = -1;
@@ -92,6 +352,23 @@ mod imp {
     impl PtyProcess {
         #[inline(never)]
         pub fn spawn(shell: &str, args: &[&str], rows: u16, cols: u16) -> io::Result<Self> {
+            Self::spawn_as_user(shell, args, rows, cols, None, false)
+        }
+
+        #[inline(never)]
+        pub fn spawn_as_user(
+            shell: &str,
+            args: &[&str],
+            rows: u16,
+            cols: u16,
+            target_user: Option<&str>,
+            allow_root: bool,
+        ) -> io::Result<Self> {
+            let user_creds = match target_user {
+                Some(u) => Some(resolve_target_user_creds(u, allow_root)?),
+                None => None,
+            };
+
             let mut ws = libc::winsize {
                 ws_row: rows,
                 ws_col: cols,
@@ -108,6 +385,11 @@ mod imp {
                 if sf >= 0 {
                     libc::fcntl(slave, libc::F_SETFD, sf | libc::FD_CLOEXEC);
                 }
+                if let Some(ref creds) = user_creds {
+                    if creds.needs_switch {
+                        let _ = libc::fchown(slave, creds.uid, creds.gid);
+                    }
+                }
             }
 
             let c_shell = CString::new(shell)
@@ -123,7 +405,7 @@ mod imp {
             let mut ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
             ptrs.push(core::ptr::null());
 
-            // SAFETY: fork + immediate child setup + execvp
+            // SAFETY: fork + immediate child setup + optional privilege drop + execvp
             let pid = unsafe { libc::fork() };
             if pid < 0 {
                 unsafe {
@@ -153,6 +435,11 @@ mod imp {
                         libc::close(slave);
                     }
                     libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                    if let Some(ref creds) = user_creds {
+                        if apply_target_user_in_child(creds).is_err() {
+                            libc::_exit(126);
+                        }
+                    }
                     libc::execvp(c_shell.as_ptr(), ptrs.as_ptr());
                     libc::_exit(127);
                 }
@@ -489,6 +776,39 @@ mod imp {
         reaped: Option<PtyExit>,
     }
 
+    pub fn current_os_username() -> Option<String> {
+        std::env::var("USERNAME").ok().filter(|s| !s.is_empty())
+    }
+
+    pub fn validate_target_user_access(target_user: &str, allow_root: bool) -> io::Result<()> {
+        if !crate::openssh_compat::is_valid_os_username(target_user) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("invalid target user '{target_user}'"),
+            ));
+        }
+        if target_user == "root" && !allow_root {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "target user 'root' requires --allow-root-users",
+            ));
+        }
+        let cur = current_os_username().unwrap_or_default();
+        if cur.is_empty() || !cur.eq_ignore_ascii_case(target_user) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "target user '{target_user}' requires root Monitor or matching daemon account"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_in_process_target_user(target_user: &str, allow_root: bool) -> io::Result<()> {
+        validate_target_user_access(target_user, allow_root)
+    }
+
     // SAFETY: Windows kernel HANDLE and HPCON descriptors are process-wide OS handles
     // owned exclusively by `PtyProcess` and only accessed through `&mut self`.
     unsafe impl Send for PtyProcess {}
@@ -496,6 +816,21 @@ mod imp {
     impl PtyProcess {
         #[inline(never)]
         pub fn spawn(shell: &str, args: &[&str], rows: u16, cols: u16) -> io::Result<Self> {
+            Self::spawn_as_user(shell, args, rows, cols, None, false)
+        }
+
+        #[inline(never)]
+        pub fn spawn_as_user(
+            shell: &str,
+            args: &[&str],
+            rows: u16,
+            cols: u16,
+            target_user: Option<&str>,
+            allow_root: bool,
+        ) -> io::Result<Self> {
+            if let Some(u) = target_user {
+                validate_target_user_access(u, allow_root)?;
+            }
             unsafe {
                 let mut in_read: HANDLE = core::ptr::null_mut();
                 let mut in_write: HANDLE = core::ptr::null_mut();
@@ -870,13 +1205,23 @@ mod imp {
 }
 
 pub use imp::{
-    create_exclusive_file_0600, read_stdin_nonblocking, write_secret_file_0600, LocalTty,
+    create_exclusive_file_0600, current_os_username, read_stdin_nonblocking,
+    validate_in_process_target_user, validate_target_user_access, write_secret_file_0600, LocalTty,
     PtyProcess,
 };
 #[cfg(unix)]
-pub use imp::poll_two;
+pub use imp::{
+    apply_target_user_in_child, poll_two, resolve_target_user_creds, TargetUserCreds,
+};
 #[cfg(windows)]
 pub use imp::sleep_brief;
+
+/// Returns true if an error message represents a fail-closed `user=<target>` isolation denial.
+pub fn is_user_denied_err(msg: &str) -> bool {
+    msg.contains("target user '")
+        || msg.contains("unknown target user '")
+        || msg.contains("invalid target user '")
+}
 
 pub fn default_shell() -> &'static str {
     #[cfg(target_os = "android")]

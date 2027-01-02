@@ -25,7 +25,7 @@ use crate::crypto::IdentityKey;
 use crate::daemon::spawn_fwd_channel;
 use crate::daemon::{
     relay_encrypted_peer, run_tcp_fwd_accept_loop, validate_fwd_host, ActiveSlotGuard, RelayPeer,
-    MAX_CP_FILE_BYTES, MAX_FWD_CONNS,
+    MAX_CP_ARCHIVE_BYTES, MAX_FWD_CONNS,
 };
 use crate::mote2_crypto::{
     compute_audit_hash, ct_eq_32, truncate_utf8, verify_ed25519, MoteCert, CAP_AGENT_STREAM,
@@ -40,12 +40,12 @@ use crate::mote2_features::CHAN_KIND_UNIX_FWD;
 use crate::mote2_runtime::{
     client_batch_mode, client_connect_timeout, client_quiet_mode, client_stdin_null,
     connect_pq_tcp_with_cert, fmt_rt_err, is_would_block, load_authorized_keys_any,
-    load_authorized_keys_full, read_text_bounded, wall_unix_seconds, write_tcp_frame, RtErr,
+    load_authorized_keys_with_users, read_text_bounded, wall_unix_seconds, write_tcp_frame, RtErr,
     TcpV2Channel, MAX_AUTH_FILE_BYTES,
 };
 use crate::openssh_compat::{
-    format_openssh_fingerprint_sha256, parse_target_spec,
-    resolve_host_addr, OpenSshError, SkAuthorizedKey,
+    format_openssh_fingerprint_sha256, parse_target_spec, resolve_host_addr, KeyUserBinding,
+    OpenSshError, SkAuthorizedKey,
 };
 use crate::privsep::{ExecBrokerClient, ManagedPty};
 use crate::pty_sys::{read_stdin_nonblocking, LocalTty};
@@ -342,9 +342,11 @@ fn apply_process_hardening_inner(sandbox: bool) -> Result<(), RtErr> {
 pub struct AuthStore {
     pub authorized_clients: Vec<[u8; 32]>,
     pub authorized_sk_clients: Vec<SkAuthorizedKey>,
+    pub key_users: Vec<KeyUserBinding>,
     pub trusted_cas: Vec<[u8; 32]>,
     pub auth_path: Option<PathBuf>,
     pub ca_path: Option<PathBuf>,
+    pub allow_root_users: bool,
     pub reloaded_epoch: u64,
 }
 
@@ -544,22 +546,25 @@ pub fn request_auth_reload() {
 /// previous keys intact if the edited file is unreadable, malformed, or empty).
 #[inline(never)]
 pub fn reload_auth_store_now(store: &SharedAuthStore) -> Result<(usize, usize), String> {
-    let (auth_path, ca_path, cur_auth, cur_sk, cur_cas) = {
+    let (auth_path, ca_path, allow_root_users, cur_auth, cur_sk, cur_users, cur_cas) = {
         let g = store.read().map_err(|_| "auth store poisoned".to_owned())?;
         (
             g.auth_path.clone(),
             g.ca_path.clone(),
+            g.allow_root_users,
             g.authorized_clients.clone(),
             g.authorized_sk_clients.clone(),
+            g.key_users.clone(),
             g.trusted_cas.clone(),
         )
     };
-    let (new_auth, new_sk) = match &auth_path {
+    let (new_auth, new_sk, new_users) = match &auth_path {
         Some(p) => {
             let s = p.to_str().ok_or("non-UTF-8 auth path")?;
-            load_authorized_keys_full(s)?
+            let parsed = load_authorized_keys_with_users(s, allow_root_users)?;
+            (parsed.ed_keys, parsed.sk_keys, parsed.key_users)
         }
-        None => (cur_auth, cur_sk),
+        None => (cur_auth, cur_sk, cur_users),
     };
     let new_cas = match &ca_path {
         Some(p) => {
@@ -581,6 +586,7 @@ pub fn reload_auth_store_now(store: &SharedAuthStore) -> Result<(usize, usize), 
     }
     g.authorized_clients = new_auth;
     g.authorized_sk_clients = new_sk;
+    g.key_users = new_users;
     g.trusted_cas = new_cas;
     g.reloaded_epoch = target_epoch;
     Ok(counts)
@@ -629,6 +635,47 @@ pub fn snapshot_auth_full_with_epoch(
             g.reloaded_epoch,
         ),
         Err(_) => (Vec::new(), Vec::new(), Vec::new(), current_reload_epoch()),
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub fn snapshot_auth_with_users(
+    store: &SharedAuthStore,
+) -> (
+    Vec<[u8; 32]>,
+    Vec<SkAuthorizedKey>,
+    Vec<KeyUserBinding>,
+    Vec<[u8; 32]>,
+) {
+    let (a, sk, ku, c, _) = snapshot_auth_with_users_and_epoch(store);
+    (a, sk, ku, c)
+}
+
+#[allow(clippy::type_complexity)]
+pub fn snapshot_auth_with_users_and_epoch(
+    store: &SharedAuthStore,
+) -> (
+    Vec<[u8; 32]>,
+    Vec<SkAuthorizedKey>,
+    Vec<KeyUserBinding>,
+    Vec<[u8; 32]>,
+    u64,
+) {
+    match store.read() {
+        Ok(g) => (
+            g.authorized_clients.clone(),
+            g.authorized_sk_clients.clone(),
+            g.key_users.clone(),
+            g.trusted_cas.clone(),
+            g.reloaded_epoch,
+        ),
+        Err(_) => (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            current_reload_epoch(),
+        ),
     }
 }
 
@@ -1467,7 +1514,7 @@ fn pack_dir_walk(
         if meta.is_dir() {
             *entries += 1;
             let need = 1 + 2 + rb.len() + 4;
-            if (out.len() as u64).saturating_add(need as u64) >= MAX_CP_FILE_BYTES {
+            if (out.len() as u64).saturating_add(need as u64) >= MAX_CP_ARCHIVE_BYTES {
                 return Err(RtErr::Msg("archive exceeds 256 MiB limit"));
             }
             push_archive_entry_hdr(out, ARCHIVE_KIND_DIR, rb, mode);
@@ -1475,7 +1522,7 @@ fn pack_dir_walk(
         } else if meta.is_file() {
             *entries += 1;
             let hdr_need = 1 + 2 + rb.len() + 4 + 8 + 1;
-            let rem = MAX_CP_FILE_BYTES
+            let rem = MAX_CP_ARCHIVE_BYTES
                 .checked_sub(out.len() as u64)
                 .and_then(|r| r.checked_sub(hdr_need as u64))
                 .ok_or("archive exceeds 256 MiB limit")?;
@@ -1583,7 +1630,7 @@ fn unpack_dir_archive_inner(bytes: &[u8], dst_dir: &Path) -> Result<usize, RtErr
     if bytes.len() < 9 || &bytes[..8] != ARCHIVE_MAGIC {
         return Err(RtErr::Msg("invalid MOTEDIR1 archive header"));
     }
-    if bytes.len() as u64 > MAX_CP_FILE_BYTES {
+    if bytes.len() as u64 > MAX_CP_ARCHIVE_BYTES {
         return Err(RtErr::Msg("archive exceeds 256 MiB limit"));
     }
 
@@ -1624,7 +1671,7 @@ fn unpack_dir_archive_inner(bytes: &[u8], dst_dir: &Path) -> Result<usize, RtErr
                 }
                 let dlen_u64 = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
                 pos += 8;
-                if dlen_u64 > MAX_CP_FILE_BYTES {
+                if dlen_u64 > MAX_CP_ARCHIVE_BYTES {
                     return Err(RtErr::Msg("archive file exceeds 256 MiB limit"));
                 }
                 let dlen = usize::try_from(dlen_u64)
@@ -2247,13 +2294,16 @@ fn send_raw_pty_chunk(ch: &mut TcpV2Channel, chan_id: u64, data: &[u8]) -> bool 
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn serve_raw_pty_channel(
+pub(crate) fn serve_raw_pty_channel<F: FnOnce()>(
     mut ch: TcpV2Channel,
     chan_id: u64,
     size_spec: &str,
     shell: &str,
     strict_worker_sandbox: bool,
     exec_broker: Option<&ExecBrokerClient>,
+    target_user: Option<&str>,
+    allow_root_users: bool,
+    on_opened: F,
     mut rev: Option<&mut SessionRevocationGuard<'_>>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), RtErr> {
@@ -2267,8 +2317,17 @@ pub(crate) fn serve_raw_pty_channel(
         return Ok(());
     }
     let (rows, cols) = parse_raw_pty_size(size_spec);
-    let mut proc = ManagedPty::spawn(shell, rows, cols, strict_worker_sandbox, exec_broker)
-        .map_err(|e| RtErr::Io("spawn raw pty", e))?;
+    let mut proc = ManagedPty::spawn_as_user(
+        shell,
+        rows,
+        cols,
+        strict_worker_sandbox,
+        exec_broker,
+        target_user,
+        allow_root_users,
+    )
+    .map_err(|e| RtErr::Io("spawn raw pty", e))?;
+    on_opened();
     let _ = ch.conn.set_nonblocking(true);
     let mut pty_buf = [0u8; MAX_TCP_EXT_DATA];
     let mut pending_in: Vec<u8> = Vec::new();

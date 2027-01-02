@@ -122,7 +122,7 @@ Use the ready-made [Agent Skill (`SKILL.md`)](integrations/agent-skill/SKILL.md)
 
 - **Transport.** Roaming UDP on 4242, with encrypted TCP on 4443 if the initial UDP handshake gets no response after 1.5 seconds. Hybrid ML-KEM-768 + X25519 key establishment, Ed25519 authentication and ChaCha20-Poly1305 encryption.
 - **Identity.** Plain or passphrase-encrypted Ed25519 keys, FIDO2 SK keys via `ssh-agent`, single-use QR pairing, and `known_hosts` revocation checks. The OpenSSH config reader supports `HostName`, `IdentityFile` and `Port`.
-- **Remote operations.** Binary-clean exec buffers up to 16 MiB per stream. `mote cp` and `cp -r` verify SHA-256 receipts for files or archives up to 256 MiB. Forward TCP or Unix sockets, run a SOCKS5 proxy, or use a Mote bastion.
+- **Remote operations.** Full-duplex unlimited streaming `exec` (live concurrent `stdin`/`stdout`/`stderr` for pipelines, `rsync`, and large streams, on both `--sandbox` and `--privsep`). Unattended CLI flags (`--batch`, `--connect-timeout`, `-n`, `-N`, `-q`, `-o BatchMode/ConnectTimeout/StrictHostKeyChecking/IdentityFile/Port`). `mote cp` streams single files up to 16 GiB with `--resume` prefix SHA-256 verification (`cp -r` archives up to 256 MiB). Multi-connection `-R` and `-L`/`-D`/Unix forwarding with TCP + encrypted keepalives, active `SIGHUP` session revocation, per-key `user=` OS account isolation, and atomic upgrades/rollback (`packaging/mote-upgrade.sh`).
 - **Delegation.** Short-lived grants carry an ephemeral private seed. Treat them as bearer secrets. Command prefixes allow extra arguments. Live JSON observation and signed audit logs are available. Control handoff and blob retrieval remain experimental.
 - **Build.** Pure-Rust crypto and DEFLATE, without OpenSSL or C compression libraries. Static Linux musl builds have no runtime shared-library dependencies.
 
@@ -149,7 +149,7 @@ The pinned Linux x86_64 binaries are 1,109,328 bytes (GNU) and 1,254,280 bytes (
 ## Maturity & Roadmap
 
 - **Current release:** Early beta (`v0.6.3-beta.1`). The [protocol model](docs/launch/lean4-deep-dive.md) has **37 axiom-audited Lean 4.35.0 theorems** (`0 sorryAx`). This covers the model only. CI runs the Rust release suite natively on Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x86_64`). Android `aarch64` is cross-compiled with Android NDK.
-- **Known limits & path to `v1.0`:** No multi-user PAM/setuid login switching yet; `mote handoff` and `mote blob fetch` remain experimental; signed APT/RPM/AUR repositories, continuous fuzzing, and an independent third-party cryptographic audit are required before `v1.0`.
+- **Known limits & path to `v1.0`:** On `main` (next release), full-duplex streaming `exec`, `--privsep` PTYs, per-key `user=` isolation, active `SIGHUP` revocation, multi-connection `-R`, `mote cp --resume` (16 GiB), and atomic upgrade/rollback are implemented and tested; `mote handoff` and `mote blob fetch` remain experimental; signed APT/RPM/AUR repositories, longer continuous fuzzing, and an **independent third-party cryptographic & systems audit** are required before `v1.0`.
 
 ---
 

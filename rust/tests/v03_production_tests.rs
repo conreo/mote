@@ -1230,7 +1230,8 @@ fn sec_cert_propagation_for_local_and_remote_fwd_and_unix_0600() {
 
     // 3. Remote port forward (-R) with CAP_PORT_FWD cert succeeds
     let rfwd_addr = free_tcp_addr();
-    let rf_stop = stop.clone();
+    let rf_stop = Arc::new(AtomicBool::new(false));
+    let rf_stop_bg = rf_stop.clone();
     let ck2 = cli_key_path.to_str().unwrap().to_owned();
     let fc2 = fwd_cert.clone();
     let rf_h = std::thread::spawn(move || {
@@ -1243,10 +1244,9 @@ fn sec_cert_propagation_for_local_and_remote_fwd_and_unix_0600() {
             &ck2,
             srv_id.public,
             &fc2,
-            rf_stop,
+            rf_stop_bg,
         );
     });
-    // Connect directly without a throwaway probe (CHAN_KIND_REV_FWD accepts a single client)
     let mut rc = None;
     for _ in 0..80 {
         if let Ok(s) = TcpStream::connect_timeout(&rfwd_addr, Duration::from_millis(50)) {
@@ -1262,6 +1262,7 @@ fn sec_cert_propagation_for_local_and_remote_fwd_and_unix_0600() {
     rc.read_exact(&mut rgot).unwrap();
     assert_eq!(&rgot, b"ECHO:cert-rfwd");
     drop(rc);
+    rf_stop.store(true, Ordering::Relaxed);
     let _ = rf_h.join();
 
     // 4. Unix socket forward permissions (0600) & refusing to clobber an active socket

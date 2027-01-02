@@ -32,10 +32,11 @@ use crate::mote2_features::{
 };
 use crate::openssh_compat::{
     format_openssh_ed25519_pub, parse_authorized_keys_all, parse_authorized_keys_mixed,
-    parse_openssh_ed25519_private_key_prompt, parse_openssh_sk_ed25519_key_handle_pub,
-    parse_openssh_sk_ed25519_pub, parse_target_spec, resolve_host_addr, resolve_ssh_config,
-    ssh_agent_list_identities, ssh_agent_sign_ed25519, ssh_agent_sign_sk_ed25519,
-    verify_known_hosts, AgentIdentity, OpenSshError, SkAuthorizedKey, SkEd25519PubKey,
+    parse_authorized_keys_with_users, parse_openssh_ed25519_private_key_prompt,
+    parse_openssh_sk_ed25519_key_handle_pub, parse_openssh_sk_ed25519_pub, parse_target_spec,
+    resolve_host_addr, resolve_ssh_config, ssh_agent_list_identities, ssh_agent_sign_ed25519,
+    ssh_agent_sign_sk_ed25519, verify_known_hosts, AgentIdentity, KeyUserBinding, OpenSshError,
+    ParsedAuthorizedKeys, SkAuthorizedKey, SkEd25519PubKey,
 };
 use crate::session::ProtocolError;
 use crate::varint::{encode_varint, hex_decode_32, CodecError};
@@ -297,6 +298,15 @@ pub fn load_authorized_keys_full(
     parse_authorized_keys_all(&text).map_err(|e| fmt_rt_err(e.into()))
 }
 
+pub fn load_authorized_keys_with_users(
+    path: &str,
+    allow_root: bool,
+) -> Result<ParsedAuthorizedKeys, String> {
+    let text =
+        read_text_bounded(path, MAX_AUTH_FILE_BYTES, "read auth keys").map_err(fmt_rt_err)?;
+    parse_authorized_keys_with_users(&text, allow_root).map_err(|e| fmt_rt_err(e.into()))
+}
+
 #[cfg(unix)]
 mod exec_sys {
     use super::*;
@@ -397,10 +407,19 @@ mod exec_sys {
         restricted: bool,
         stdin_data: &[u8],
         mut cancel: Option<&mut dyn FnMut() -> bool>,
+        target_user: Option<&str>,
+        allow_root: bool,
     ) -> Result<(u32, Vec<u8>, Vec<u8>), RtErr> {
         if cancel.as_deref_mut().is_some_and(|c| c()) {
             return Err(RtErr::Msg("session revoked"));
         }
+        let user_creds = match target_user {
+            Some(u) => Some(
+                crate::pty_sys::resolve_target_user_creds(u, allow_root)
+                    .map_err(|e| RtErr::Owned(e.to_string()))?,
+            ),
+            None => None,
+        };
         let mut cargs: Vec<CString> = Vec::new();
         let mut ptrs: Vec<*const libc::c_char> = Vec::new();
         if restricted {
@@ -488,6 +507,14 @@ mod exec_sys {
                 libc::close(ew);
 
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                if let Some(ref creds) = user_creds {
+                    if let Err(errno) = crate::pty_sys::apply_target_user_in_child(creds) {
+                        let code = errno.to_ne_bytes();
+                        let _ = libc::write(xw, code.as_ptr().cast(), code.len());
+                        libc::close(xw);
+                        libc::_exit(126);
+                    }
+                }
                 libc::execvp(ptrs[0], ptrs.as_ptr());
                 let code = io::Error::last_os_error()
                     .raw_os_error()
@@ -724,7 +751,19 @@ mod exec_sys {
     impl StreamingExecProcess {
         #[cold]
         #[inline(never)]
-        pub(crate) fn spawn(command: &str, restricted: bool) -> Result<Self, RtErr> {
+        pub(crate) fn spawn(
+            command: &str,
+            restricted: bool,
+            target_user: Option<&str>,
+            allow_root: bool,
+        ) -> Result<Self, RtErr> {
+            let user_creds = match target_user {
+                Some(u) => Some(
+                    crate::pty_sys::resolve_target_user_creds(u, allow_root)
+                        .map_err(|e| RtErr::Owned(e.to_string()))?,
+                ),
+                None => None,
+            };
             let mut cargs: Vec<CString> = Vec::new();
             let mut ptrs: Vec<*const libc::c_char> = Vec::new();
             if restricted {
@@ -800,6 +839,14 @@ mod exec_sys {
                     libc::close(ew);
 
                     libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                    if let Some(ref creds) = user_creds {
+                        if let Err(errno) = crate::pty_sys::apply_target_user_in_child(creds) {
+                            let code = errno.to_ne_bytes();
+                            let _ = libc::write(xw, code.as_ptr().cast(), code.len());
+                            libc::close(xw);
+                            libc::_exit(126);
+                        }
+                    }
                     libc::execvp(ptrs[0], ptrs.as_ptr());
                     let code = io::Error::last_os_error()
                         .raw_os_error()
@@ -1075,9 +1122,15 @@ mod exec_sys {
         restricted: bool,
         stdin_data: &[u8],
         mut cancel: Option<&mut dyn FnMut() -> bool>,
+        target_user: Option<&str>,
+        allow_root: bool,
     ) -> Result<(u32, Vec<u8>, Vec<u8>), RtErr> {
         if cancel.as_deref_mut().is_some_and(|c| c()) {
             return Err(RtErr::Msg("session revoked"));
+        }
+        if let Some(u) = target_user {
+            crate::pty_sys::validate_target_user_access(u, allow_root)
+                .map_err(|e| RtErr::Owned(e.to_string()))?;
         }
         let mut cmd = if restricted {
             let argv = split_safe_argv(command)?;
@@ -1134,7 +1187,16 @@ mod exec_sys {
     impl StreamingExecProcess {
         #[cold]
         #[inline(never)]
-        pub(crate) fn spawn(command: &str, restricted: bool) -> Result<Self, RtErr> {
+        pub(crate) fn spawn(
+            command: &str,
+            restricted: bool,
+            target_user: Option<&str>,
+            allow_root: bool,
+        ) -> Result<Self, RtErr> {
+            if let Some(u) = target_user {
+                crate::pty_sys::validate_target_user_access(u, allow_root)
+                    .map_err(|e| RtErr::Owned(e.to_string()))?;
+            }
             let mut cmd = if restricted {
                 let argv = split_safe_argv(command)?;
                 let mut c = Command::new(argv[0]);
@@ -1344,7 +1406,7 @@ pub fn run_noninteractive_exec(
     command: &str,
     restricted: bool,
 ) -> Result<(u32, Vec<u8>, Vec<u8>), String> {
-    exec_sys::run_exec_inner(command, restricted, &[], None).map_err(fmt_rt_err)
+    exec_sys::run_exec_inner(command, restricted, &[], None, None, false).map_err(fmt_rt_err)
 }
 
 pub fn run_noninteractive_exec_with_stdin(
@@ -1352,17 +1414,38 @@ pub fn run_noninteractive_exec_with_stdin(
     restricted: bool,
     stdin_data: &[u8],
 ) -> Result<(u32, Vec<u8>, Vec<u8>), String> {
-    exec_sys::run_exec_inner(command, restricted, stdin_data, None).map_err(fmt_rt_err)
+    exec_sys::run_exec_inner(command, restricted, stdin_data, None, None, false).map_err(fmt_rt_err)
 }
 
 #[cfg(unix)]
-pub(crate) fn run_noninteractive_exec_cancellable(
+pub(crate) fn run_noninteractive_exec_cancellable_as_user(
     command: &str,
     restricted: bool,
     stdin_data: &[u8],
     cancel: &mut dyn FnMut() -> bool,
+    target_user: Option<&str>,
+    allow_root: bool,
 ) -> Result<(u32, Vec<u8>, Vec<u8>), String> {
-    exec_sys::run_exec_inner(command, restricted, stdin_data, Some(cancel)).map_err(fmt_rt_err)
+    exec_sys::run_exec_inner(
+        command,
+        restricted,
+        stdin_data,
+        Some(cancel),
+        target_user,
+        allow_root,
+    )
+    .map_err(fmt_rt_err)
+}
+
+pub fn run_noninteractive_exec_with_stdin_as_user(
+    command: &str,
+    restricted: bool,
+    stdin_data: &[u8],
+    target_user: Option<&str>,
+    allow_root: bool,
+) -> Result<(u32, Vec<u8>, Vec<u8>), String> {
+    exec_sys::run_exec_inner(command, restricted, stdin_data, None, target_user, allow_root)
+        .map_err(fmt_rt_err)
 }
 
 static LOOPBACK_JUMP_MAP: std::sync::OnceLock<
@@ -1788,6 +1871,7 @@ pub(crate) struct ConfirmedClientMeta {
     pub session_name: String,
     pub granted_caps: u32,
     pub allowed_cmd_prefix: String,
+    pub target_user: Option<String>,
     pub used_cert: bool,
     pub cert_valid_before_s: Option<u64>,
 }
@@ -1802,6 +1886,7 @@ pub(crate) fn accept_pq_tcp_handshake(
     server_id: IdentityKey,
     authorized_clients: Vec<[u8; 32]>,
     authorized_sk_clients: Vec<SkAuthorizedKey>,
+    key_users: Vec<KeyUserBinding>,
     trusted_cas: Vec<[u8; 32]>,
     stop: Option<&AtomicBool>,
 ) -> Result<Option<(ConfirmedClientMeta, Zeroizing<[u8; 32]>, TcpV2Channel)>, RtErr> {
@@ -1820,6 +1905,7 @@ pub(crate) fn accept_pq_tcp_handshake(
         trusted_cas,
     );
     hub.authorized_sk_clients = authorized_sk_clients;
+    hub.key_users = key_users;
     let epoch = Instant::now();
     let mut tb = TcpFrameBuffer::new();
     let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
@@ -1895,6 +1981,7 @@ pub(crate) fn accept_pq_tcp_handshake(
         session_name: prov.session_name,
         granted_caps: prov.granted_caps,
         allowed_cmd_prefix: prov.allowed_cmd_prefix,
+        target_user: prov.target_user,
         used_cert: prov.cert_valid_before_s.is_some(),
         cert_valid_before_s: prov.cert_valid_before_s,
     };
@@ -2136,12 +2223,15 @@ impl ExecBackend {
         command: &str,
         restricted: bool,
         broker: Option<&crate::privsep::ExecBrokerClient>,
+        target_user: Option<&str>,
+        allow_root: bool,
     ) -> Result<Self, RtErr> {
         match broker {
             Some(b) => b
-                .spawn_exec_stream_inner(command, restricted)
+                .spawn_exec_stream_inner(command, restricted, target_user)
                 .map(Self::Broker),
-            None => StreamingExecProcess::spawn(command, restricted).map(Self::Local),
+            None => StreamingExecProcess::spawn(command, restricted, target_user, allow_root)
+                .map(Self::Local),
         }
     }
 
@@ -2208,18 +2298,32 @@ pub(crate) fn serve_tcp_exec_req(
     command: &str,
     restricted: bool,
 ) -> Result<(), RtErr> {
-    let _ = serve_tcp_exec_req_with_broker(ch, req_id, command, restricted, None, None)?;
+    let _ = serve_tcp_exec_req_with_broker(
+        ch,
+        req_id,
+        command,
+        restricted,
+        None,
+        None,
+        false,
+        || {},
+        None,
+    )?;
     Ok(())
 }
 
 #[cold]
 #[inline(never)]
-pub(crate) fn serve_tcp_exec_req_with_broker(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn serve_tcp_exec_req_with_broker<F: FnOnce()>(
     ch: &mut TcpV2Channel,
     req_id: u64,
     command: &str,
     restricted: bool,
     broker: Option<&crate::privsep::ExecBrokerClient>,
+    target_user: Option<&str>,
+    allow_root: bool,
+    on_exec_ok: F,
     mut rev: Option<&mut crate::v03_ops::SessionRevocationGuard<'_>>,
 ) -> Result<Vec<u8>, RtErr> {
     ignore_sigpipe();
@@ -2229,7 +2333,8 @@ pub(crate) fn serve_tcp_exec_req_with_broker(
     {
         return Err(RtErr::Msg("session revoked"));
     }
-    let mut backend = ExecBackend::spawn(command, restricted, broker)?;
+    let mut backend = ExecBackend::spawn(command, restricted, broker, target_user, allow_root)?;
+    on_exec_ok();
 
     let _ = ch.conn.set_read_timeout(None);
     let _ = ch.conn.set_write_timeout(None);
@@ -2630,6 +2735,7 @@ fn run_mote2_tcp_exec_server_inner(
         conn,
         server_id,
         authorized_clients,
+        Vec::new(),
         Vec::new(),
         trusted_cas,
         None,
