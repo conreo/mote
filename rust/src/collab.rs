@@ -32,7 +32,7 @@ use crate::mote2_features::{
 use crate::mote2_runtime::{
     connect_pq_tcp_with_cert, fmt_rt_err, wall_unix_seconds, RtErr, TcpV2Channel,
 };
-use crate::v03_ops::{push_u64_str, PersistentAuditLog};
+use crate::v03_ops::{push_u64_str, PersistentAuditLog, SessionRevocationGuard};
 use crate::varint::{hex_encode, hex_encode_into};
 
 pub const COLLAB_MODE_WATCH_TEXT: u16 = 1;
@@ -267,6 +267,29 @@ pub fn drain_collab_input(
     out
 }
 
+/// Mark a live/detached collab session inactive & exited when its owner is revoked.
+#[cold]
+#[inline(never)]
+pub(crate) fn deactivate_collab_session(
+    hub: &SharedCollabHub,
+    name: &str,
+    owner_pub: &[u8; 32],
+) {
+    let Ok(mut st) = hub.lock() else {
+        return;
+    };
+    if let Some(s) = st
+        .sessions
+        .iter_mut()
+        .find(|s| s.name == name && ct_eq_32(&s.owner_pub, owner_pub))
+    {
+        s.active = false;
+        s.exit_code = Some(1);
+        s.pending_input.clear();
+        s.gen = s.gen.saturating_add(1);
+    }
+}
+
 #[inline(never)]
 fn authorize_session_access(
     sess_owner_pub: &[u8; 32],
@@ -400,14 +423,26 @@ impl CollabCtx<'_> {
 
 #[cold]
 #[inline(never)]
-fn serve_collab_blob_fetch(ch: &mut TcpV2Channel, ctx: &CollabCtx<'_>) -> Result<(), RtErr> {
+fn serve_collab_blob_fetch(
+    ch: &mut TcpV2Channel,
+    ctx: &CollabCtx<'_>,
+    rev: &mut SessionRevocationGuard<'_>,
+) -> Result<(), RtErr> {
     if (ctx.granted_caps & (CAP_READ_ONLY | CAP_AGENT_STREAM | CAP_PTY | CAP_BULK_CP)) == 0 {
         return Err(RtErr::V2(Mote2CryptoError::CapabilityDenied));
     }
     for _ in 0..MAX_BLOB_FETCH_REQS_PER_CHAN {
+        if rev.is_revoked() {
+            send_collab_close_graceful(ch, ctx.chan_id, COLLAB_ERR_REVOKED);
+            return Ok(());
+        }
         let Some(frame) = ch.recv_frame()? else {
             return Ok(());
         };
+        if rev.is_revoked() {
+            send_collab_close_graceful(ch, ctx.chan_id, COLLAB_ERR_REVOKED);
+            return Ok(());
+        }
         match frame {
             Mote2Frame::ChanClose { chan_id: cid_f, .. } if cid_f == ctx.chan_id => {
                 return Ok(());
@@ -536,6 +571,7 @@ fn serve_collab_handoff(ch: &mut TcpV2Channel, ctx: &CollabCtx<'_>) -> Result<()
 const COLLAB_ERR_NOT_FOUND: u32 = 2;
 const COLLAB_ERR_DENIED: u32 = 13;
 const COLLAB_ERR_EXPIRED: u32 = 110;
+const COLLAB_ERR_REVOKED: u32 = 111;
 
 #[cold]
 #[inline(never)]
@@ -552,6 +588,7 @@ fn serve_collab_stream(
     ch: &mut TcpV2Channel,
     ctx: &CollabCtx<'_>,
     mode: u16,
+    rev: &mut SessionRevocationGuard<'_>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), RtErr> {
     let req_cap = if mode == COLLAB_MODE_WATCH_TEXT {
@@ -594,6 +631,10 @@ fn serve_collab_stream(
     let is_agent_client = (ctx.granted_caps & CAP_PTY) == 0;
 
     while !stop.load(Ordering::Relaxed) {
+        if rev.is_revoked() {
+            send_collab_close_graceful(ch, ctx.chan_id, COLLAB_ERR_REVOKED);
+            return Ok(());
+        }
         if let Some(exp) = ctx.cert_valid_before_s {
             if wall_unix_seconds() >= exp {
                 ctx.audit("cert_expired", None);
@@ -777,8 +818,13 @@ pub(crate) fn serve_collab_channel(
     audit_id: &IdentityKey,
     audit_log: Option<&Arc<PersistentAuditLog>>,
     collab: &SharedCollabHub,
+    rev: &mut SessionRevocationGuard<'_>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), RtErr> {
+    if rev.is_revoked() {
+        send_collab_close_graceful(&mut ch, chan_id, COLLAB_ERR_REVOKED);
+        return Ok(());
+    }
     let ctx = CollabCtx {
         chan_id,
         session_name,
@@ -793,10 +839,10 @@ pub(crate) fn serve_collab_channel(
         collab,
     };
     match mode {
-        COLLAB_MODE_BLOB_FETCH => serve_collab_blob_fetch(&mut ch, &ctx),
+        COLLAB_MODE_BLOB_FETCH => serve_collab_blob_fetch(&mut ch, &ctx, rev),
         COLLAB_MODE_HANDOFF => serve_collab_handoff(&mut ch, &ctx),
         COLLAB_MODE_WATCH_TEXT | COLLAB_MODE_AGENT_JSON => {
-            serve_collab_stream(&mut ch, &ctx, mode, stop)
+            serve_collab_stream(&mut ch, &ctx, mode, rev, stop)
         }
         _ => Err(RtErr::Msg("invalid collab attach mode")),
     }
@@ -1041,6 +1087,8 @@ fn run_attach_client_inner(
                     return Err(RtErr::V2(Mote2CryptoError::CapabilityDenied));
                 } else if code == COLLAB_ERR_EXPIRED {
                     return Err(RtErr::Msg("observer disconnected: certificate or grant expired"));
+                } else if code == COLLAB_ERR_REVOKED {
+                    return Err(RtErr::Msg("observer disconnected: authorization revoked"));
                 } else if code != 0 {
                     return Err(RtErr::Msg("observer closed with remote error"));
                 }

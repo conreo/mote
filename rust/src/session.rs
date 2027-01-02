@@ -10,8 +10,8 @@ use crate::dict::{DictCodec, MAX_DECOMPRESSED_FRAME};
 use crate::frame::{
     clamp_term_cols, clamp_term_rows, decode_frames_into, decode_state_diff_body,
     encode_frame_with_scratch, is_valid_signal_code, Frame, StateChunk, StateDiff,
-    CLOSE_IDLE_TIMEOUT, FRAME_STATE_DIFF, MAX_BULK_FRAME_BYTES, MAX_INPUT_FRAME_BYTES,
-    MAX_SCROLLBACK_BATCH, MAX_STATE_CHUNKS,
+    CLOSE_IDLE_TIMEOUT, CLOSE_PROTOCOL_ERROR, FRAME_STATE_DIFF, MAX_BULK_FRAME_BYTES,
+    MAX_INPUT_FRAME_BYTES, MAX_SCROLLBACK_BATCH, MAX_STATE_CHUNKS,
 };
 use crate::mote2_crypto::{
     decode_client_confirm2, Mote2CryptoError, SealV2Flags, SessionKeysV2, HS2_MSG_CLIENT_CONFIRM,
@@ -630,6 +630,28 @@ impl ServerSession {
                 self.active_transfer = None;
             }
         }
+    }
+
+    /// Immediately revoke and force-close an active session (`final_state_gen = 0`),
+    /// sealing a P0 `Close` packet for immediate delivery without waiting for diff drain.
+    #[cold]
+    #[inline(never)]
+    pub fn force_revoke_close(&mut self, now_us: u64) -> Result<Vec<Vec<u8>>, Mote2CryptoError> {
+        self.begin_close(CLOSE_PROTOCOL_ERROR, 1, now_us);
+        self.lifecycle = Lifecycle::Closed {
+            reason: CLOSE_PROTOCOL_ERROR,
+            exit_code: 1,
+        };
+        self.pending_p1.clear();
+        self.pending_p2.clear();
+        self.pending_p3.clear();
+        self.active_transfer = None;
+        self.pending_p0.push(Frame::Close {
+            reason: CLOSE_PROTOCOL_ERROR,
+            exit_code: 1,
+            final_state_gen: 0,
+        });
+        self.poll_tx(now_us)
     }
 
     #[inline]

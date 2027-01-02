@@ -318,7 +318,7 @@ pub fn print_main_help() {
 {b}FILES & TUNNELS{r}
   {c}cp{r} [-r] <src> <dst>           Encrypted, SHA-256 verified file / directory copy {d}(<=256 MiB){r}
   {c}forward{r} -L|-R|-D <spec> <h>   Local, remote, Unix socket, or SOCKS5 forwarding
-  {c}mote -L|-R|-D <spec> <host>{r}   Inline forwarding shorthand
+  {c}mote -N -L|-R|-D <spec> <h>{r}   Inline tunnel-only forwarding shorthand {d}(no remote shell){r}
 
 {b}COLLABORATION & BLOBS{r}
   {c}attach{r} -s <name> <host>       Live read-only observation {d}(--read-only, --json){r}
@@ -337,6 +337,12 @@ pub fn print_main_help() {
   {c}--tcp{r} / {c}--tcp-port <n>{r}        Force TCP / set TCP fallback & TOFU port {d}(default 4443){r}
   {c}--cert <file>{r}                 Present a CA-signed capability certificate
   {c}-J, --jump <host>{r}             Connect via a Mote bastion jump host {d}(--jump-pub <hex>){r}
+  {c}-N{r}                            Tunnel-only mode {d}(with -L/-R/-D/-J; no remote shell){r}
+  {c}-n, --stdin-null{r}              Redirect stdin from /dev/null {d}(safe for while-read loops){r}
+  {c}-q, --quiet{r}                   Suppress non-error informational stderr notices
+  {c}--batch{r}                       Non-interactive mode {d}(never prompt for passphrase or TOFU){r}
+  {c}--connect-timeout <secs>{r}      Connect & handshake timeout in seconds {d}(1..=3600){r}
+  {c}-o <Key=Value>{r}                SSH-style option {d}(repeatable: BatchMode, ConnectTimeout, StrictHostKeyChecking, IdentityFile, Port){r}
   {c}--tofu{r}                        Interactive Trust-On-First-Use over TCP {d}(pins UDP + TCP){r}
   {c}--server-pub <hex>{r}            Pin server Ed25519 public key directly
   {c}-V, --version{r}                 Print version and cryptographic suite
@@ -450,10 +456,13 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
   {c}mote cp{r} [-r] [opts] <host[:port]:/remote/path> <local>
 
 {b}OPTIONS{r}
-  {c}-r, --recursive{r}     Transfer an entire directory tree {d}(<=10,000 entries, depth 64, <=256 MiB){r}
-  {c}-i, --key <path>{r}    Override client identity
-  {c}-J, --jump <host>{r}   Transfer through a bastion jump host
-  {c}--tofu{r}              Verify & pin unknown host key on first connect
+  {c}-r, --recursive{r}           Transfer an entire directory tree {d}(<=10,000 entries, depth 64, <=256 MiB){r}
+  {c}-i, --key <path>{r}          Override client identity
+  {c}-J, --jump <host>{r}         Transfer through a bastion jump host
+  {c}--batch{r} / {c}-q, --quiet{r}     Non-interactive batch mode / suppress transfer summary
+  {c}--connect-timeout <secs>{r}  Connect & handshake timeout {d}(1..=3600){r}
+  {c}-o <Key=Value>{r}            SSH-style option {d}(BatchMode, ConnectTimeout, StrictHostKeyChecking, IdentityFile, Port){r}
+  {c}--tofu{r}                    Verify & pin unknown host key on first connect
 
 {b}NOTES{r}
   • Destination filename must be explicit (trailing `/` or `.` is rejected).
@@ -470,7 +479,8 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
   {c}mote forward{r} -D [bind:]port [opts] <host[:port]>
 
 {b}NOTES{r}
-  • Inline syntax `mote -L|-R|-D <spec> <host>` is equivalent.
+  • Inline syntax `mote [-N] -L|-R|-D <spec> <host>` is equivalent (no remote shell).
+  • Supports `--batch`, `-q`/`--quiet`, `--connect-timeout <secs>`, and `-o <Key=Value>`.
   • `-R` accepts one inbound connection (120s accept timeout) and exits when that relay finishes."
         )),
         "grant" => Some(format!(

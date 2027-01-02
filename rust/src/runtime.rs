@@ -19,8 +19,9 @@ use crate::mote2_crypto::{
 };
 use crate::mote2_features::Mote2DaemonHub;
 use crate::mote2_runtime::{
-    addr_tag, build_pq_client_hello, fmt_rt_err, is_would_block, new_daemon_hub,
-    resolve_client_auth, verify_env_known_hosts, wall_unix_seconds, RtErr,
+    addr_tag, build_pq_client_hello, client_connect_timeout_override, client_stdin_null,
+    fmt_rt_err, is_would_block, new_daemon_hub, resolve_client_auth, verify_env_known_hosts,
+    wall_unix_seconds, RtErr,
 };
 use crate::openssh_compat::{parse_target_spec, resolve_host_addr};
 use crate::privsep::ManagedPty;
@@ -206,6 +207,7 @@ pub(crate) struct ClientTtyDriver {
     sb_total: u64,
     sb_lines: Vec<String>,
     sb_dirty: bool,
+    stdin_eof_sent: bool,
 }
 
 impl ClientTtyDriver {
@@ -225,13 +227,14 @@ impl ClientTtyDriver {
             sb_total: 0,
             sb_lines: Vec::new(),
             sb_dirty: false,
+            stdin_eof_sent: false,
         }
     }
 
     #[cfg(unix)]
     #[inline]
     pub fn can_poll_stdin(&self) -> bool {
-        self.unsent_input.is_empty()
+        self.unsent_input.is_empty() && !self.stdin_eof_sent && !client_stdin_null()
     }
 
     fn flush_unsent(&mut self, cli: &mut ClientSession, now: u64) {
@@ -257,62 +260,72 @@ impl ClientTtyDriver {
             cli.send_resize(nr, nc, now);
         }
 
-        if self.unsent_input.is_empty() {
-            match read_stdin_nonblocking(&mut self.in_buf) {
-                Ok(0) => {
-                    let _ = cli.send_signal(SIG_HUP, now);
-                    cli.begin_close(CLOSE_NORMAL, now);
-                }
-                Ok(n) => {
-                    let slice = &self.in_buf[..n];
-                    let is_pgup = slice == b"\x1b[5~";
-                    let is_pgdn = slice == b"\x1b[6~";
-                    let is_ctrl_bracket = slice == b"\x1d";
-                    if is_ctrl_bracket && !cli.viewport.alt_screen {
-                        self.in_scrollback = !self.in_scrollback;
-                        self.sb_dirty = true;
-                        if self.in_scrollback {
-                            let page = self.rows.saturating_sub(1).max(1);
-                            self.sb_start = cli.viewport.scrollback_len.saturating_sub(page);
-                            self.sb_lines.clear();
-                            let _ = cli.request_scrollback(self.sb_start, page);
-                        }
-                    } else if self.in_scrollback && slice == b"\x1b" {
-                        self.in_scrollback = false;
-                        self.sb_dirty = true;
-                    } else if is_pgup && cli.viewport.scrollback_len > 0 && !cli.viewport.alt_screen
-                    {
-                        let page = self.rows.saturating_sub(1).max(1);
-                        if !self.in_scrollback {
-                            self.in_scrollback = true;
-                            self.sb_start = cli.viewport.scrollback_len.saturating_sub(page);
-                        } else {
-                            self.sb_start = self.sb_start.saturating_sub(page);
-                        }
-                        self.sb_lines.clear();
-                        let _ = cli.request_scrollback(self.sb_start, page);
-                    } else if self.in_scrollback && is_pgdn {
-                        let page = self.rows.saturating_sub(1).max(1);
-                        if self.sb_start + page >= cli.viewport.scrollback_len {
-                            self.in_scrollback = false;
-                            self.sb_dirty = true;
-                        } else {
-                            self.sb_start += page;
-                            self.sb_lines.clear();
-                            let _ = cli.request_scrollback(self.sb_start, page);
-                        }
-                    } else {
-                        if self.in_scrollback {
-                            self.in_scrollback = false;
-                            self.sb_dirty = true;
-                        }
-                        self.unsent_input.extend_from_slice(slice);
+        if self.unsent_input.is_empty() && !self.stdin_eof_sent {
+            if client_stdin_null() {
+                self.stdin_eof_sent = true;
+                let _ = cli.send_signal(SIG_HUP, now);
+                cli.begin_close(CLOSE_NORMAL, now);
+            } else {
+                match read_stdin_nonblocking(&mut self.in_buf) {
+                    Ok(0) => {
+                        self.stdin_eof_sent = true;
+                        let _ = cli.send_signal(SIG_HUP, now);
+                        cli.begin_close(CLOSE_NORMAL, now);
                     }
-                }
-                Err(e) if is_would_block(&e) => {}
-                Err(_) => {
-                    let _ = cli.send_signal(SIG_HUP, now);
-                    cli.begin_close(CLOSE_NORMAL, now);
+                    Ok(n) => {
+                        let slice = &self.in_buf[..n];
+                        let is_pgup = slice == b"\x1b[5~";
+                        let is_pgdn = slice == b"\x1b[6~";
+                        let is_ctrl_bracket = slice == b"\x1d";
+                        if is_ctrl_bracket && !cli.viewport.alt_screen {
+                            self.in_scrollback = !self.in_scrollback;
+                            self.sb_dirty = true;
+                            if self.in_scrollback {
+                                let page = self.rows.saturating_sub(1).max(1);
+                                self.sb_start = cli.viewport.scrollback_len.saturating_sub(page);
+                                self.sb_lines.clear();
+                                let _ = cli.request_scrollback(self.sb_start, page);
+                            }
+                        } else if self.in_scrollback && slice == b"\x1b" {
+                            self.in_scrollback = false;
+                            self.sb_dirty = true;
+                        } else if is_pgup
+                            && cli.viewport.scrollback_len > 0
+                            && !cli.viewport.alt_screen
+                        {
+                            let page = self.rows.saturating_sub(1).max(1);
+                            if !self.in_scrollback {
+                                self.in_scrollback = true;
+                                self.sb_start = cli.viewport.scrollback_len.saturating_sub(page);
+                            } else {
+                                self.sb_start = self.sb_start.saturating_sub(page);
+                            }
+                            self.sb_lines.clear();
+                            let _ = cli.request_scrollback(self.sb_start, page);
+                        } else if self.in_scrollback && is_pgdn {
+                            let page = self.rows.saturating_sub(1).max(1);
+                            if self.sb_start + page >= cli.viewport.scrollback_len {
+                                self.in_scrollback = false;
+                                self.sb_dirty = true;
+                            } else {
+                                self.sb_start += page;
+                                self.sb_lines.clear();
+                                let _ = cli.request_scrollback(self.sb_start, page);
+                            }
+                        } else {
+                            if self.in_scrollback {
+                                self.in_scrollback = false;
+                                self.sb_dirty = true;
+                            }
+                            self.unsent_input.extend_from_slice(slice);
+                        }
+                    }
+                    Err(e) if is_would_block(&e) => {}
+                    Err(_) => {
+                        self.stdin_eof_sent = true;
+                        let _ = cli.send_signal(SIG_HUP, now);
+                        cli.begin_close(CLOSE_NORMAL, now);
+                    }
                 }
             }
         }
@@ -629,10 +642,19 @@ fn run_live_client_inner(
     let epoch = Instant::now();
     let start_us = now_us(epoch);
     let nonce = random_bytes::<16>()?;
-    let hs_deadline_us = if tcp_fallback_target.is_some() {
-        1_500_000
-    } else {
-        HANDSHAKE_TIMEOUT_US
+    let total_timeout_override = client_connect_timeout_override();
+    let hs_deadline_us = match (tcp_fallback_target.is_some(), total_timeout_override) {
+        (true, Some(dur)) => {
+            let udp_budget = if dur >= Duration::from_secs(3) {
+                Duration::from_millis(1500)
+            } else {
+                (dur / 2).max(Duration::from_millis(300))
+            };
+            udp_budget.as_micros() as u64
+        }
+        (true, None) => 1_500_000,
+        (false, Some(dur)) => dur.as_micros() as u64,
+        (false, None) => HANDSHAKE_TIMEOUT_US,
     };
     let mut cookie = [0u8; 16];
     let mut got_cookie = false;
@@ -659,12 +681,17 @@ fn run_live_client_inner(
             if now >= start_us + hs_deadline_us {
                 if let Some(tcp_target) = tcp_fallback_target {
                     drop(tty);
-                    return crate::daemon::run_live_tcp_client_with_cert(
+                    let tcp_rem = total_timeout_override.map(|dur| {
+                        dur.saturating_sub(epoch.elapsed())
+                            .max(Duration::from_millis(250))
+                    });
+                    return crate::daemon::run_live_tcp_client_with_cert_timeout(
                         tcp_target,
                         key_or_agent,
                         expected_server_pub,
                         session_name,
                         cert_bytes,
+                        tcp_rem,
                     )
                     .map_err(RtErr::Owned);
                 }
