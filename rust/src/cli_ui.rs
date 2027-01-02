@@ -319,7 +319,7 @@ pub fn print_main_help() {
   {c}grant{r}                         Mint or inspect an ephemeral bearer grant (`MOTE_GRANT`)
 
 {b}FILES & TUNNELS{r}
-  {c}cp{r} [-r|--resume] <src> <dst>  Encrypted, SHA-256 verified file / dir copy {d}(<=16 GiB / 256 MiB dir){r}
+  {c}cp{r} [-r|--resume] <src> <dst>  Encrypted, SHA-256 verified streaming file / dir copy {d}(unlimited){r}
   {c}forward{r} -L|-R|-D <spec> <h>   Local, remote, Unix socket, or SOCKS5 forwarding
   {c}mote -N -L|-R|-D <spec> <h>{r}   Inline tunnel-only forwarding shorthand {d}(no remote shell){r}
 
@@ -459,7 +459,7 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
   {c}mote cp{r} [-r|--resume] [opts] <host[:port]:/remote/path> <local>
 
 {b}OPTIONS{r}
-  {c}-r, --recursive{r}           Transfer an entire directory tree {d}(<=10,000 entries, depth 64, <=256 MiB){r}
+  {c}-r, --recursive{r}           Stream an entire directory tree {d}(unlimited size, <=1,000,000 entries, depth 64){r}
   {c}--resume{r}                  Resume partial single-file upload/download via `.mote-part` prefix SHA-256
   {c}-i, --key <path>{r}          Override client identity
   {c}-J, --jump <host>{r}         Transfer through a bastion jump host
@@ -470,7 +470,7 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
 
 {b}NOTES{r}
   • Destination filename must be explicit (trailing `/` or `.` is rejected).
-  • Single files stream up to 16 GiB; recursive archives are bounded at 256 MiB."
+  • Both single files (`--resume`) and recursive directories (`-r`) stream in O(1) RAM with no default size cap (unless the daemon sets `--max-cp-bytes`)."
         )),
         "forward" => Some(format!(
             "\
@@ -524,6 +524,7 @@ pub fn print_subcommand_help(cmd: &str) -> bool {
   {c}--sandbox{r}                   Single-process seccomp-bpf denylist hardening
   {c}--privsep{r}                   Multi-process isolation (Monitor exec+PTY broker + locked no-exec/no-fork worker)
   {c}--allow-root-users{r}          Permit `user=root` entries in authorized_keys (denied by default)
+  {c}--max-cp-bytes <bytes>{r}      Optional per-transfer byte quota for `mote cp` / `cp -r` {d}(0 or omitted = unlimited){r}
   {c}--run-as <user>{r}             Drop privileges after binding sockets {d}(not combinable with --privsep){r}
   {c}--shell <path>{r}              Override default login shell for PTYs"
         )),

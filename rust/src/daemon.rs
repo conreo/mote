@@ -55,8 +55,8 @@ use crate::sync::StateSyncServer;
 use crate::v03_ops::{
     apply_process_hardening, auth_slices_allow_identity, check_unpack_dst_dir,
     current_reload_epoch, drop_privileges_to_user, fmt_sock_addr, install_sighup_handler,
-    is_session_still_authorized, pack_dir_archive, poll_sighup_reload, push_u64_str,
-    serve_raw_pty_channel, snapshot_auth_with_users_and_epoch, unpack_dir_archive,
+    is_session_still_authorized, pack_dir_stream_inner, poll_sighup_reload, push_u64_str,
+    serve_raw_pty_channel, snapshot_auth_with_users_and_epoch, unpack_dir_stream_inner,
     validate_unix_sock_path, AuthStore, PersistentAuditLog, SessionAuthIdentity,
     SessionRevocationGuard, SharedAuthStore,
 };
@@ -69,9 +69,9 @@ pub const CP_MODE_UPLOAD_DIR: u16 = 3;
 pub const CP_MODE_DOWNLOAD_DIR: u16 = 4;
 pub const CP_MODE_UPLOAD_RESUME: u16 = 5;
 pub const CP_MODE_DOWNLOAD_RESUME: u16 = 6;
-/// Single-file streaming `mote cp` limit (16 GiB).
-pub const MAX_CP_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-/// Recursive in-memory `MOTEDIR1` directory archive limit (256 MiB).
+/// Default single-file & streaming `mote cp` limit (unlimited unless `--max-cp-bytes` is set).
+pub const MAX_CP_FILE_BYTES: u64 = u64::MAX;
+/// Legacy in-memory `MOTEDIR1` slice archive limit (256 MiB); wire `mote cp -r` streams with no cap.
 pub const MAX_CP_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TCP_CLIENTS: usize = 64;
 pub(crate) const MAX_FWD_CONNS: usize = 64;
@@ -255,6 +255,8 @@ pub struct DaemonOptions {
     pub sandbox: bool,
     pub strict_worker_sandbox: bool,
     pub exec_broker: Option<ExecBrokerClient>,
+    /// Optional daemon-enforced per-transfer byte quota for `mote cp` / `mote cp -r` (`None` = unlimited).
+    pub max_cp_bytes: Option<u64>,
 }
 
 #[cold]
@@ -671,11 +673,7 @@ fn send_cp_reader_from(
             .checked_add(n as u64)
             .ok_or("file exceeds cp size limit")?;
         if next_total > max_bytes {
-            return Err(if max_bytes == MAX_CP_ARCHIVE_BYTES {
-                RtErr::Msg("archive exceeds 256 MiB cp limit")
-            } else {
-                RtErr::Msg("file exceeds 16 GiB cp limit")
-            });
+            return Err(RtErr::Msg("cp exceeds size limit"));
         }
         hasher.update(&chunk[..n]);
         ch.send_frame(&Mote2Frame::ChanData {
@@ -706,6 +704,7 @@ fn send_cp_reader(
     ch: &mut TcpV2Channel,
     reader: &mut dyn Read,
     chan_id: u64,
+    max_bytes: u64,
     send_sha_in_eof: bool,
     rev: Option<&mut SessionRevocationGuard<'_>>,
 ) -> Result<(u64, [u8; 32]), RtErr> {
@@ -715,7 +714,7 @@ fn send_cp_reader(
         chan_id,
         0,
         Sha256::new(),
-        MAX_CP_FILE_BYTES,
+        max_bytes,
         send_sha_in_eof,
         rev,
     )
@@ -727,6 +726,7 @@ fn send_cp_from_file(
     ch: &mut TcpV2Channel,
     src_path: &Path,
     chan_id: u64,
+    max_bytes: u64,
     send_sha_in_eof: bool,
     rev: Option<&mut SessionRevocationGuard<'_>>,
 ) -> Result<(u64, [u8; 32]), RtErr> {
@@ -734,11 +734,11 @@ fn send_cp_from_file(
     if !meta.is_file() {
         return Err(RtErr::Msg("cp source is not a regular file"));
     }
-    if meta.len() > MAX_CP_FILE_BYTES {
-        return Err(RtErr::Msg("file exceeds 16 GiB cp limit"));
+    if meta.len() > max_bytes {
+        return Err(RtErr::Msg("cp exceeds size limit"));
     }
     let mut file = File::open(src_path).map_err(|e| RtErr::Io("cp open", e))?;
-    send_cp_reader(ch, &mut file, chan_id, send_sha_in_eof, rev)
+    send_cp_reader(ch, &mut file, chan_id, max_bytes, send_sha_in_eof, rev)
 }
 
 const CP_ERR_IO: u32 = 5;
@@ -763,7 +763,7 @@ fn cp_err_to_code(e: &RtErr) -> Option<u32> {
                 Some(CP_ERR_RESUME_MISMATCH)
             } else if m.contains("is a directory") {
                 Some(CP_ERR_IS_DIR)
-            } else if m.contains("16 GiB") || m.contains("256 MiB") || m.contains("size limit") {
+            } else if m.contains("size limit") || m.contains("cp limit") || m.contains("exceeds") && m.contains("limit") {
                 Some(CP_ERR_TOO_LARGE)
             } else if m.contains("invalid file path") || m.contains("regular file") {
                 Some(CP_ERR_INVALID_PATH)
@@ -780,7 +780,7 @@ fn cp_err_to_code(e: &RtErr) -> Option<u32> {
                 Some(CP_ERR_PERMISSION)
             } else if s.contains("directory") {
                 Some(CP_ERR_IS_DIR)
-            } else if s.contains("16 GiB") || s.contains("256 MiB") {
+            } else if s.contains("size limit") || s.contains("cp limit") {
                 Some(CP_ERR_TOO_LARGE)
             } else {
                 None
@@ -799,7 +799,7 @@ fn cp_code_to_err(code: u32) -> RtErr {
         }
         CP_ERR_PERMISSION => RtErr::Msg("remote permission denied"),
         CP_ERR_IS_DIR => RtErr::Msg("remote path is a directory (use `mote cp -r`)"),
-        CP_ERR_TOO_LARGE => RtErr::Msg("file exceeds cp size limit (16 GiB file / 256 MiB archive)"),
+        CP_ERR_TOO_LARGE => RtErr::Msg("transfer exceeds daemon cp size limit (--max-cp-bytes)"),
         CP_ERR_INVALID_PATH => RtErr::Msg("invalid remote path or not a regular file"),
         CP_ERR_RESUME_MISMATCH => {
             RtErr::Msg("resume prefix SHA-256 mismatch or source file shrank (fail-closed)")
@@ -864,11 +864,7 @@ fn recv_cp_writer_from(
                     .checked_add(data.len() as u64)
                     .ok_or("cp exceeds size limit")?;
                 if next_total > max_bytes {
-                    return Err(if max_bytes == MAX_CP_ARCHIVE_BYTES {
-                        RtErr::Msg("archive exceeds 256 MiB cp limit")
-                    } else {
-                        RtErr::Msg("cp exceeds 16 GiB limit")
-                    });
+                    return Err(RtErr::Msg("cp exceeds size limit"));
                 }
                 if !data.is_empty() {
                     hasher.update(&data);
@@ -893,6 +889,7 @@ fn recv_cp_writer(
     ch: &mut TcpV2Channel,
     writer: &mut dyn Write,
     chan_id: u64,
+    max_bytes: u64,
     expect_sha_trailer: bool,
     rev: Option<&mut SessionRevocationGuard<'_>>,
 ) -> Result<(u64, [u8; 32]), RtErr> {
@@ -902,7 +899,7 @@ fn recv_cp_writer(
         chan_id,
         0,
         Sha256::new(),
-        MAX_CP_FILE_BYTES,
+        max_bytes,
         expect_sha_trailer,
         None,
         rev,
@@ -915,60 +912,315 @@ fn recv_cp_to_file(
     ch: &mut TcpV2Channel,
     dst_path: &Path,
     chan_id: u64,
+    max_bytes: u64,
     expect_sha_trailer: bool,
     rev: Option<&mut SessionRevocationGuard<'_>>,
 ) -> Result<(u64, [u8; 32]), RtErr> {
     let (mut guard, mut file) = open_exclusive_temp_sibling(dst_path)?;
-    let res = recv_cp_writer(ch, &mut file, chan_id, expect_sha_trailer, rev)?;
+    let res = recv_cp_writer(ch, &mut file, chan_id, max_bytes, expect_sha_trailer, rev)?;
     drop(file);
     fs::rename(guard.path(), dst_path).map_err(|e| RtErr::Io("cp rename", e))?;
     guard.disarm();
     Ok(res)
 }
 
-#[inline(never)]
-fn send_cp_from_bytes(
-    ch: &mut TcpV2Channel,
-    mut bytes: &[u8],
+/// Streaming `std::io::Write` adapter over `Mote2Frame::ChanData` with 16 KiB frame coalescing,
+/// rolling SHA-256, optional byte quota, and live `SIGHUP` revocation checks.
+struct CpChannelWriter<'a, 'b> {
+    ch: &'a mut TcpV2Channel,
     chan_id: u64,
-    send_sha_in_eof: bool,
-    rev: Option<&mut SessionRevocationGuard<'_>>,
-) -> Result<(u64, [u8; 32]), RtErr> {
-    if bytes.len() as u64 > MAX_CP_ARCHIVE_BYTES {
-        return Err(RtErr::Msg("archive exceeds 256 MiB cp limit"));
-    }
-    send_cp_reader_from(
-        ch,
-        &mut bytes,
-        chan_id,
-        0,
-        Sha256::new(),
-        MAX_CP_ARCHIVE_BYTES,
-        send_sha_in_eof,
-        rev,
-    )
+    buf: Vec<u8>,
+    hasher: Sha256,
+    total: u64,
+    max_bytes: u64,
+    rev: Option<&'a mut SessionRevocationGuard<'b>>,
+    err: Option<RtErr>,
 }
 
-#[inline(never)]
-fn recv_cp_to_bytes(
-    ch: &mut TcpV2Channel,
+impl<'a, 'b> CpChannelWriter<'a, 'b> {
+    fn new(
+        ch: &'a mut TcpV2Channel,
+        chan_id: u64,
+        max_bytes: u64,
+        rev: Option<&'a mut SessionRevocationGuard<'b>>,
+    ) -> Self {
+        Self {
+            ch,
+            chan_id,
+            buf: Vec::with_capacity(MAX_TCP_EXT_DATA),
+            hasher: Sha256::new(),
+            total: 0,
+            max_bytes,
+            rev,
+            err: None,
+        }
+    }
+
+    fn take_err(&mut self) -> Option<RtErr> {
+        self.err.take()
+    }
+
+    fn flush_chunk(&mut self) -> Result<(), RtErr> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        if self
+            .rev
+            .as_deref_mut()
+            .is_some_and(SessionRevocationGuard::is_revoked)
+        {
+            return Err(RtErr::Msg("session revoked"));
+        }
+        let n = self.buf.len() as u64;
+        let next_total = self
+            .total
+            .checked_add(n)
+            .ok_or(RtErr::Msg("cp exceeds size limit"))?;
+        if next_total > self.max_bytes {
+            return Err(RtErr::Msg("cp exceeds size limit"));
+        }
+        self.hasher.update(&self.buf);
+        let data = std::mem::replace(&mut self.buf, Vec::with_capacity(MAX_TCP_EXT_DATA));
+        self.ch.send_frame(&Mote2Frame::ChanData {
+            chan_id: self.chan_id,
+            offset: self.total,
+            eof: false,
+            data,
+        })?;
+        self.total = next_total;
+        Ok(())
+    }
+
+    fn finish(mut self, send_sha_in_eof: bool) -> Result<(u64, [u8; 32]), RtErr> {
+        if let Some(e) = self.err.take() {
+            return Err(e);
+        }
+        self.flush_chunk()?;
+        let digest: [u8; 32] = self.hasher.finalize().into();
+        self.ch.send_frame(&Mote2Frame::ChanData {
+            chan_id: self.chan_id,
+            offset: self.total,
+            eof: true,
+            data: if send_sha_in_eof {
+                digest.to_vec()
+            } else {
+                Vec::new()
+            },
+        })?;
+        let _ = self.ch.conn.flush();
+        Ok((self.total, digest))
+    }
+}
+
+impl Write for CpChannelWriter<'_, '_> {
+    fn write(&mut self, mut src: &[u8]) -> std::io::Result<usize> {
+        if self.err.is_some() {
+            return Err(std::io::Error::other("cp channel write failed"));
+        }
+        let orig_len = src.len();
+        while !src.is_empty() {
+            let room = MAX_TCP_EXT_DATA - self.buf.len();
+            let take = src.len().min(room);
+            self.buf.extend_from_slice(&src[..take]);
+            src = &src[take..];
+            if self.buf.len() == MAX_TCP_EXT_DATA {
+                if let Err(e) = self.flush_chunk() {
+                    self.err = Some(e);
+                    return Err(std::io::Error::other("cp channel write failed"));
+                }
+            }
+        }
+        Ok(orig_len)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.err.is_some() {
+            return Err(std::io::Error::other("cp channel flush failed"));
+        }
+        if let Err(e) = self.flush_chunk() {
+            self.err = Some(e);
+            return Err(std::io::Error::other("cp channel flush failed"));
+        }
+        Ok(())
+    }
+}
+
+/// Streaming `std::io::Read` adapter over `Mote2Frame::ChanData` with O(1) buffering,
+/// end-to-end SHA-256 verification, optional byte quota, and live `SIGHUP` revocation checks.
+struct CpChannelReader<'a, 'b> {
+    ch: &'a mut TcpV2Channel,
     chan_id: u64,
+    pending: Vec<u8>,
+    pos: usize,
+    hasher: Option<Sha256>,
+    total: u64,
+    max_bytes: u64,
     expect_sha_trailer: bool,
-    rev: Option<&mut SessionRevocationGuard<'_>>,
-) -> Result<(Vec<u8>, [u8; 32]), RtErr> {
-    let mut out = Vec::new();
-    let (_, sha) = recv_cp_writer_from(
-        ch,
-        &mut out,
-        chan_id,
-        0,
-        Sha256::new(),
-        MAX_CP_ARCHIVE_BYTES,
-        expect_sha_trailer,
-        None,
-        rev,
-    )?;
-    Ok((out, sha))
+    eof: bool,
+    verified_sha: Option<[u8; 32]>,
+    rev: Option<&'a mut SessionRevocationGuard<'b>>,
+    err: Option<RtErr>,
+}
+
+impl<'a, 'b> CpChannelReader<'a, 'b> {
+    fn new(
+        ch: &'a mut TcpV2Channel,
+        chan_id: u64,
+        max_bytes: u64,
+        expect_sha_trailer: bool,
+        rev: Option<&'a mut SessionRevocationGuard<'b>>,
+    ) -> Self {
+        Self {
+            ch,
+            chan_id,
+            pending: Vec::new(),
+            pos: 0,
+            hasher: Some(Sha256::new()),
+            total: 0,
+            max_bytes,
+            expect_sha_trailer,
+            eof: false,
+            verified_sha: None,
+            rev,
+            err: None,
+        }
+    }
+
+    fn take_err(&mut self) -> Option<RtErr> {
+        self.err.take()
+    }
+
+    fn pull_next_frame(&mut self) -> Result<(), RtErr> {
+        loop {
+            if self.eof {
+                return Ok(());
+            }
+            if self
+                .rev
+                .as_deref_mut()
+                .is_some_and(SessionRevocationGuard::is_revoked)
+            {
+                return Err(RtErr::Msg("session revoked"));
+            }
+            let Some(frame) = self.ch.recv_frame()? else {
+                return Err(RtErr::Msg("unexpected EOF during cp transfer"));
+            };
+            match frame {
+                Mote2Frame::ChanClose { chan_id: cid, code }
+                    if cid == self.chan_id && code != 0 =>
+                {
+                    return Err(cp_code_to_err(code));
+                }
+                Mote2Frame::ChanData {
+                    chan_id: cid,
+                    offset,
+                    eof,
+                    data,
+                } if cid == self.chan_id => {
+                    if offset != self.total {
+                        return Err(RtErr::Msg("cp offset mismatch"));
+                    }
+                    if eof && self.expect_sha_trailer {
+                        if data.len() != 32 {
+                            return Err(RtErr::Msg("invalid SHA-256 trailer"));
+                        }
+                        let mut remote_sha = [0u8; 32];
+                        remote_sha.copy_from_slice(&data);
+                        let local_sha: [u8; 32] = self
+                            .hasher
+                            .take()
+                            .ok_or(RtErr::Msg("duplicate cp EOF"))?
+                            .finalize()
+                            .into();
+                        if !ct_eq_32(&local_sha, &remote_sha) {
+                            return Err(RtErr::Msg("SHA-256 mismatch on cp transfer"));
+                        }
+                        self.verified_sha = Some(local_sha);
+                        self.eof = true;
+                        return Ok(());
+                    }
+                    let next_total = self
+                        .total
+                        .checked_add(data.len() as u64)
+                        .ok_or(RtErr::Msg("cp exceeds size limit"))?;
+                    if next_total > self.max_bytes {
+                        return Err(RtErr::Msg("cp exceeds size limit"));
+                    }
+                    if !data.is_empty() {
+                        if let Some(h) = self.hasher.as_mut() {
+                            h.update(&data);
+                        }
+                        self.total = next_total;
+                        self.pending = data;
+                        self.pos = 0;
+                    }
+                    if eof {
+                        let local_sha: [u8; 32] = self
+                            .hasher
+                            .take()
+                            .ok_or(RtErr::Msg("duplicate cp EOF"))?
+                            .finalize()
+                            .into();
+                        self.verified_sha = Some(local_sha);
+                        self.eof = true;
+                        return Ok(());
+                    }
+                    if self.pos < self.pending.len() {
+                        return Ok(());
+                    }
+                }
+                _ => return Err(RtErr::Msg("unexpected frame during cp transfer")),
+            }
+        }
+    }
+
+    fn finish(mut self) -> Result<(u64, [u8; 32]), RtErr> {
+        if let Some(e) = self.err.take() {
+            return Err(e);
+        }
+        while !self.eof {
+            self.pull_next_frame()?;
+            if self.pos < self.pending.len() {
+                return Err(RtErr::Msg("trailing bytes after MOTEDIR1 terminator"));
+            }
+        }
+        let sha = self
+            .verified_sha
+            .ok_or(RtErr::Msg("missing cp EOF digest"))?;
+        Ok((self.total, sha))
+    }
+}
+
+impl Read for CpChannelReader<'_, '_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.err.is_some() {
+            return Err(std::io::Error::other("cp channel read failed"));
+        }
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pos >= self.pending.len() {
+            if self.eof {
+                return Ok(0);
+            }
+            if let Err(e) = self.pull_next_frame() {
+                self.err = Some(e);
+                return Err(std::io::Error::other("cp channel read failed"));
+            }
+            if self.pos >= self.pending.len() {
+                return Ok(0);
+            }
+        }
+        let avail = self.pending.len() - self.pos;
+        let take = avail.min(out.len());
+        out[..take].copy_from_slice(&self.pending[self.pos..self.pos + take]);
+        self.pos += take;
+        if self.pos == self.pending.len() {
+            self.pending.clear();
+            self.pos = 0;
+        }
+        Ok(take)
+    }
 }
 
 #[cold]
@@ -1889,6 +2141,7 @@ fn serve_tcp_bulk_cp_upload_resume(
     ch: &mut TcpV2Channel,
     chan_id: u64,
     dst_path: &Path,
+    max_cp_bytes: u64,
     rev: Option<&mut SessionRevocationGuard<'_>>,
 ) -> Result<(), RtErr> {
     if fs::symlink_metadata(dst_path)
@@ -1903,8 +2156,8 @@ fn serve_tcp_bulk_cp_upload_resume(
         .metadata()
         .map_err(|e| RtErr::Io("stat part file", e))?
         .len();
-    if existing_len > MAX_CP_FILE_BYTES {
-        return Err(RtErr::Msg("file exceeds 16 GiB cp limit"));
+    if existing_len > max_cp_bytes {
+        return Err(RtErr::Msg("cp exceeds size limit"));
     }
     file.seek(SeekFrom::Start(0))
         .map_err(|e| RtErr::Io("seek part file", e))?;
@@ -1933,7 +2186,7 @@ fn serve_tcp_bulk_cp_upload_resume(
         chan_id,
         existing_len,
         hasher,
-        MAX_CP_FILE_BYTES,
+        max_cp_bytes,
         true,
         None,
         rev,
@@ -1957,14 +2210,15 @@ fn serve_tcp_bulk_cp_download_resume(
     ch: &mut TcpV2Channel,
     chan_id: u64,
     src_path: &Path,
+    max_cp_bytes: u64,
     rev: Option<&mut SessionRevocationGuard<'_>>,
 ) -> Result<(), RtErr> {
     let meta = fs::metadata(src_path).map_err(|e| RtErr::Io("cp stat", e))?;
     if !meta.is_file() {
         return Err(RtErr::Msg("cp source is not a regular file"));
     }
-    if meta.len() > MAX_CP_FILE_BYTES {
-        return Err(RtErr::Msg("file exceeds 16 GiB cp limit"));
+    if meta.len() > max_cp_bytes {
+        return Err(RtErr::Msg("cp exceeds size limit"));
     }
     let Some(probe) = ch.recv_frame()? else {
         return Err(RtErr::Msg("unexpected EOF waiting for resume probe"));
@@ -2002,7 +2256,7 @@ fn serve_tcp_bulk_cp_download_resume(
         chan_id,
         req_offset,
         hasher,
-        MAX_CP_FILE_BYTES,
+        max_cp_bytes,
         true,
         rev,
     )?;
@@ -2016,13 +2270,36 @@ fn serve_tcp_bulk_cp(
     chan_id: u64,
     path: &Path,
     mode: u16,
+    max_cp_bytes: u64,
     rev: &mut SessionRevocationGuard<'_>,
 ) -> Result<(), RtErr> {
     if rev.is_revoked() {
         return Err(RtErr::Msg("session revoked"));
     }
     let res: Result<(), RtErr> = if mode == CP_MODE_UPLOAD {
-        recv_cp_to_file(&mut ch, path, chan_id, false, Some(rev)).and_then(|(total, digest)| {
+        recv_cp_to_file(&mut ch, path, chan_id, max_cp_bytes, false, Some(rev)).and_then(
+            |(total, digest)| {
+                ch.send_frame(&Mote2Frame::ChanData {
+                    chan_id,
+                    offset: total,
+                    eof: true,
+                    data: digest.to_vec(),
+                })?;
+                let _ = ch.conn.flush();
+                Ok(())
+            },
+        )
+    } else if mode == CP_MODE_DOWNLOAD {
+        send_cp_from_file(&mut ch, path, chan_id, max_cp_bytes, true, Some(rev)).map(|_| ())
+    } else if mode == CP_MODE_UPLOAD_DIR {
+        check_unpack_dst_dir(path).and_then(|()| {
+            let mut reader = CpChannelReader::new(&mut ch, chan_id, max_cp_bytes, false, Some(rev));
+            let unpack_res = unpack_dir_stream_inner(&mut reader, path, max_cp_bytes);
+            if let Some(ch_err) = reader.take_err() {
+                return Err(ch_err);
+            }
+            unpack_res?;
+            let (total, digest) = reader.finish()?;
             ch.send_frame(&Mote2Frame::ChanData {
                 chan_id,
                 offset: total,
@@ -2032,31 +2309,21 @@ fn serve_tcp_bulk_cp(
             let _ = ch.conn.flush();
             Ok(())
         })
-    } else if mode == CP_MODE_DOWNLOAD {
-        send_cp_from_file(&mut ch, path, chan_id, true, Some(rev)).map(|_| ())
-    } else if mode == CP_MODE_UPLOAD_DIR {
-        check_unpack_dst_dir(path).and_then(|()| {
-            let (archive, digest) = recv_cp_to_bytes(&mut ch, chan_id, false, Some(rev))?;
-            unpack_dir_archive(&archive, path).map_err(RtErr::Owned)?;
-            ch.send_frame(&Mote2Frame::ChanData {
-                chan_id,
-                offset: archive.len() as u64,
-                eof: true,
-                data: digest.to_vec(),
-            })?;
-            let _ = ch.conn.flush();
-            Ok(())
-        })
     } else if mode == CP_MODE_DOWNLOAD_DIR {
-        pack_dir_archive(path)
-            .map_err(RtErr::Owned)
-            .and_then(|archive| {
-                send_cp_from_bytes(&mut ch, &archive, chan_id, true, Some(rev)).map(|_| ())
-            })
+        let mut writer = CpChannelWriter::new(&mut ch, chan_id, max_cp_bytes, Some(rev));
+        let pack_res = pack_dir_stream_inner(path, &mut writer, max_cp_bytes);
+        if let Some(ch_err) = writer.take_err() {
+            Err(ch_err)
+        } else {
+            match pack_res {
+                Ok(_) => writer.finish(true).map(|_| ()),
+                Err(e) => Err(e),
+            }
+        }
     } else if mode == CP_MODE_UPLOAD_RESUME {
-        serve_tcp_bulk_cp_upload_resume(&mut ch, chan_id, path, Some(rev))
+        serve_tcp_bulk_cp_upload_resume(&mut ch, chan_id, path, max_cp_bytes, Some(rev))
     } else if mode == CP_MODE_DOWNLOAD_RESUME {
-        serve_tcp_bulk_cp_download_resume(&mut ch, chan_id, path, Some(rev))
+        serve_tcp_bulk_cp_download_resume(&mut ch, chan_id, path, max_cp_bytes, Some(rev))
     } else {
         Err(RtErr::Msg("invalid cp mode"))
     };
@@ -2097,6 +2364,7 @@ fn handle_tcp_client(
     collab: SharedCollabHub,
     strict_worker_sandbox: bool,
     allow_root_users: bool,
+    max_cp_bytes: u64,
     exec_broker: Option<ExecBrokerClient>,
     shell: String,
     detached: SharedDetached,
@@ -2441,7 +2709,7 @@ fn handle_tcp_client(
             rdet.push_str(&det);
             rev.set_detail(rdet);
             aud.rec("bulk_cp", &det);
-            serve_tcp_bulk_cp(ch, chan_id, path, target_port, &mut rev)
+            serve_tcp_bulk_cp(ch, chan_id, path, target_port, max_cp_bytes, &mut rev)
         }
         _ => Err(RtErr::Msg("unsupported daemon TCP frame")),
     }
@@ -2935,6 +3203,7 @@ fn run_tcp_accept_loop(
     collab: SharedCollabHub,
     strict_worker_sandbox: bool,
     allow_root_users: bool,
+    max_cp_bytes: u64,
     exec_broker: Option<ExecBrokerClient>,
     sh: String,
     det: SharedDetached,
@@ -2987,6 +3256,7 @@ fn run_tcp_accept_loop(
                         col_c,
                         strict_worker_sandbox,
                         allow_root_users,
+                        max_cp_bytes,
                         brk_c,
                         shell_c,
                         det_c,
@@ -3103,6 +3373,7 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
         crate::openssh_compat::validate_target_os_user(&b.target_user, opts.allow_root_users)?;
     }
     let allow_root_users = opts.allow_root_users;
+    let max_cp_bytes = opts.max_cp_bytes.unwrap_or(MAX_CP_FILE_BYTES);
     let auth_store: SharedAuthStore = Arc::new(std::sync::RwLock::new(AuthStore {
         authorized_clients: cfg.authorized_clients,
         authorized_sk_clients: opts.authorized_sk_clients,
@@ -3152,6 +3423,7 @@ fn run_daemon_inner(cfg: DaemonConfig, opts: DaemonOptions) -> Result<(), RtErr>
             collab,
             strict_worker,
             allow_root_users,
+            max_cp_bytes,
             opts.exec_broker,
             cfg.shell,
             detached.clone(),
@@ -3642,9 +3914,6 @@ fn run_cp_upload_inner(
     if !meta.is_file() {
         return Err(RtErr::Msg("cp source is not a regular file"));
     }
-    if meta.len() > MAX_CP_FILE_BYTES {
-        return Err(RtErr::Msg("file exceeds 16 GiB cp limit"));
-    }
 
     let mut ch = open_cp_channel(
         target_spec,
@@ -3655,7 +3924,7 @@ fn run_cp_upload_inner(
         remote_path,
         CP_MODE_UPLOAD,
     )?;
-    let (total, local_sha) = match send_cp_from_file(&mut ch, src_path, 1, false, None) {
+    let (total, local_sha) = match send_cp_from_file(&mut ch, src_path, 1, MAX_CP_FILE_BYTES, false, None) {
         Ok(ok) => ok,
         Err(send_err) => {
             if let Ok(Some(Mote2Frame::ChanClose { chan_id: 1, code })) = ch.recv_frame() {
@@ -3722,9 +3991,6 @@ fn run_cp_upload_resume_inner(
     let meta = fs::metadata(src_path).map_err(|e| RtErr::Io("cp stat", e))?;
     if !meta.is_file() {
         return Err(RtErr::Msg("cp source is not a regular file"));
-    }
-    if meta.len() > MAX_CP_FILE_BYTES {
-        return Err(RtErr::Msg("file exceeds 16 GiB cp limit"));
     }
 
     let mut ch = open_cp_channel(
@@ -3872,7 +4138,7 @@ fn run_cp_download_inner(
         CP_MODE_DOWNLOAD,
     )?;
     let _ = ch.conn.flush();
-    recv_cp_to_file(&mut ch, dst_path, 1, true, None)
+    recv_cp_to_file(&mut ch, dst_path, 1, MAX_CP_FILE_BYTES, true, None)
 }
 
 /// Resumable, SHA-256 prefix-verified file download (`mote cp --resume host:remote_path local_path`).
@@ -3940,9 +4206,6 @@ fn run_cp_download_resume_inner(
             .metadata()
             .map_err(|e| RtErr::Io("stat part file", e))?
             .len();
-        if len > MAX_CP_FILE_BYTES {
-            return Err(RtErr::Msg("file exceeds 16 GiB cp limit"));
-        }
         if len > 0 {
             let (h, sha) = hash_prefix_exact(&mut pf, len)?;
             (len, h, Some(sha))
@@ -3955,9 +4218,6 @@ fn run_cp_download_resume_inner(
             .metadata()
             .map_err(|e| RtErr::Io("cp stat", e))?
             .len();
-        if len > MAX_CP_FILE_BYTES {
-            return Err(RtErr::Msg("file exceeds 16 GiB cp limit"));
-        }
         if len > 0 {
             seed_from_dst = true;
             let (h, sha) = hash_prefix_exact(&mut df, len)?;
@@ -4078,7 +4338,13 @@ fn run_cp_dir_upload_inner(
     cert_bytes: &[u8],
 ) -> Result<(u64, [u8; 32]), RtErr> {
     let _ = validate_cp_path(remote_dir)?;
-    let archive = pack_dir_archive(Path::new(local_dir)).map_err(RtErr::Owned)?;
+    let src_dir = Path::new(local_dir);
+    let meta = fs::symlink_metadata(src_dir).map_err(|e| RtErr::Io("stat src_dir", e))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(RtErr::Msg(
+            "cp -r source must be a real directory (not a symlink)",
+        ));
+    }
     let mut ch = open_cp_channel(
         target_spec,
         key_or_agent,
@@ -4088,7 +4354,29 @@ fn run_cp_dir_upload_inner(
         remote_dir,
         CP_MODE_UPLOAD_DIR,
     )?;
-    let (total, local_sha) = send_cp_from_bytes(&mut ch, &archive, 1, false, None)?;
+    let send_res = {
+        let mut writer = CpChannelWriter::new(&mut ch, 1, MAX_CP_FILE_BYTES, None);
+        let pack_res = pack_dir_stream_inner(src_dir, &mut writer, MAX_CP_FILE_BYTES);
+        if let Some(ch_err) = writer.take_err() {
+            Err(ch_err)
+        } else {
+            match pack_res {
+                Ok(_) => writer.finish(false),
+                Err(e) => Err(e),
+            }
+        }
+    };
+    let (total, local_sha) = match send_res {
+        Ok(ok) => ok,
+        Err(send_err) => {
+            if let Ok(Some(Mote2Frame::ChanClose { chan_id: 1, code })) = ch.recv_frame() {
+                if code != 0 {
+                    return Err(cp_code_to_err(code));
+                }
+            }
+            return Err(send_err);
+        }
+    };
     verify_cp_upload_receipt(&mut ch, total, local_sha)
 }
 
@@ -4136,7 +4424,11 @@ fn run_cp_dir_download_inner(
         CP_MODE_DOWNLOAD_DIR,
     )?;
     let _ = ch.conn.flush();
-    let (archive, sha) = recv_cp_to_bytes(&mut ch, 1, true, None)?;
-    unpack_dir_archive(&archive, dst_path).map_err(RtErr::Owned)?;
-    Ok((archive.len() as u64, sha))
+    let mut reader = CpChannelReader::new(&mut ch, 1, MAX_CP_FILE_BYTES, true, None);
+    let unpack_res = unpack_dir_stream_inner(&mut reader, dst_path, MAX_CP_FILE_BYTES);
+    if let Some(ch_err) = reader.take_err() {
+        return Err(ch_err);
+    }
+    unpack_res?;
+    reader.finish()
 }

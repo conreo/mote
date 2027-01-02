@@ -1089,6 +1089,7 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
     let mut sandbox = false;
     let mut privsep = false;
     let mut allow_root_users = false;
+    let mut max_cp_bytes: Option<u64> = None;
     let mut shell = resolve_default_shell();
 
     let usage = "usage: mote daemon --host-key <f> [--auth <f>] [--trusted-ca <f>]";
@@ -1121,6 +1122,13 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
             "--allow-root-users" => {
                 allow_root_users = true;
                 i += 1;
+            }
+            "--max-cp-bytes" => {
+                let raw = next_opt(args, &mut i)?;
+                let parsed: u64 = raw.parse().map_err(|_| {
+                    CliErr::Msg("--max-cp-bytes requires a non-negative integer byte count (0 = unlimited)")
+                })?;
+                max_cp_bytes = if parsed == 0 { None } else { Some(parsed) };
             }
             "--shell" => shell = next_opt(args, &mut i)?.to_owned(),
             _ => return Err(CliErr::Msg(usage)),
@@ -1201,6 +1209,7 @@ fn cmd_daemon(args: &[String], is_privsep_worker: bool) -> Result<ExitCode, CliE
             sandbox,
             strict_worker_sandbox: is_privsep_worker,
             exec_broker,
+            max_cp_bytes,
         },
     )?;
     Ok(ExitCode::SUCCESS)

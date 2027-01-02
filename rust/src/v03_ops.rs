@@ -9,16 +9,19 @@
 //! - Persistent append-only tamper-evident JSONL `AuditLog` writer & strict structural `mote audit verify`.
 //! - `MoteCert` capability parser/formatter for `mote cert issue` & `mote cert inspect`.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex, RwLock,
 };
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
 
 use crate::crypto::IdentityKey;
 #[cfg(unix)]
@@ -1339,10 +1342,13 @@ pub fn tofu_confirm_and_save_ports(
 
 pub const ARCHIVE_MAGIC: &[u8; 8] = b"MOTEDIR1";
 pub const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+/// Streaming `mote cp -r` entry cap (1,000,000 entries; O(1) data RAM via 16 KiB streaming).
+pub const MAX_STREAM_ARCHIVE_ENTRIES: usize = 1_000_000;
 const MAX_ARCHIVE_DEPTH: usize = 64;
 const ARCHIVE_KIND_END: u8 = 0;
 const ARCHIVE_KIND_DIR: u8 = 1;
 const ARCHIVE_KIND_FILE: u8 = 2;
+const ARCHIVE_KIND_IMPLICIT_DIR: u8 = 3;
 
 /// Strict fail-closed relative path validator for `MOTEDIR1` archives.
 /// Rejects absolute paths, drive letters, backslashes, NUL bytes, empty segments, `.`, `..`,
@@ -1788,6 +1794,485 @@ fn unpack_dir_archive_inner(bytes: &[u8], dst_dir: &Path) -> Result<usize, RtErr
         }
     }
     Ok(extracted)
+}
+
+fn hash_rel_path_16(rel: &str) -> [u8; 16] {
+    let digest = Sha256::digest(rel.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+fn write_stream_counted(
+    writer: &mut dyn Write,
+    written: &mut u64,
+    max_bytes: u64,
+    data: &[u8],
+) -> Result<(), RtErr> {
+    let next = written
+        .checked_add(data.len() as u64)
+        .ok_or(RtErr::Msg("cp exceeds size limit"))?;
+    if next > max_bytes {
+        return Err(RtErr::Msg("cp exceeds size limit"));
+    }
+    writer
+        .write_all(data)
+        .map_err(|e| RtErr::Io("cp stream write", e))?;
+    *written = next;
+    Ok(())
+}
+
+fn read_stream_exact_counted(
+    reader: &mut dyn Read,
+    total: &mut u64,
+    max_bytes: u64,
+    mut buf: &mut [u8],
+    eof_msg: &'static str,
+) -> Result<(), RtErr> {
+    let next = total
+        .checked_add(buf.len() as u64)
+        .ok_or(RtErr::Msg("cp exceeds size limit"))?;
+    if next > max_bytes {
+        return Err(RtErr::Msg("cp exceeds size limit"));
+    }
+    while !buf.is_empty() {
+        match reader.read(buf) {
+            Ok(0) => return Err(RtErr::Msg(eof_msg)),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(RtErr::Io("cp stream read", e)),
+        }
+    }
+    *total = next;
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn pack_dir_stream_walk(
+    dir_path: &Path,
+    rel_buf: &mut String,
+    depth: usize,
+    writer: &mut dyn Write,
+    written: &mut u64,
+    max_bytes: u64,
+    entries: &mut usize,
+    chunk: &mut [u8; 16_384],
+) -> Result<(), RtErr> {
+    if depth >= MAX_ARCHIVE_DEPTH {
+        return Err(RtErr::Msg("directory nesting exceeds 64 levels"));
+    }
+    let dmeta = fs::symlink_metadata(dir_path).map_err(|e| RtErr::Io("lstat dir", e))?;
+    if dmeta.file_type().is_symlink() || !dmeta.is_dir() {
+        return Err(RtErr::Msg("refusing to archive symlink"));
+    }
+    let mut names: Vec<String> = Vec::new();
+    for ent in fs::read_dir(dir_path).map_err(|e| RtErr::Io("read_dir", e))? {
+        let ent = ent.map_err(|e| RtErr::Io("read_dir entry", e))?;
+        let fname = ent
+            .file_name()
+            .into_string()
+            .map_err(|_| "non-UTF-8 file name in directory")?;
+        names.push(fname);
+    }
+    sort_strings(&mut names);
+
+    let prev_len = rel_buf.len();
+    let mut hdr = Vec::with_capacity(128);
+    for name in names {
+        if *entries >= MAX_STREAM_ARCHIVE_ENTRIES {
+            return Err(RtErr::Msg("directory exceeds 1,000,000 archive entries"));
+        }
+        let child = dir_path.join(&name);
+        let meta = fs::symlink_metadata(&child).map_err(|e| RtErr::Io("lstat", e))?;
+        if meta.file_type().is_symlink() {
+            return Err(RtErr::Msg("refusing to archive symlink"));
+        }
+        rel_buf.truncate(prev_len);
+        if prev_len > 0 {
+            rel_buf.push('/');
+        }
+        rel_buf.push_str(&name);
+        validate_archive_rel_path_rt(rel_buf)?;
+
+        #[cfg(unix)]
+        let mode: u32 = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o777
+        };
+        #[cfg(not(unix))]
+        let mode: u32 = if meta.is_dir() { 0o755 } else { 0o644 };
+
+        let rb = rel_buf.as_bytes();
+        if meta.is_dir() {
+            *entries += 1;
+            hdr.clear();
+            push_archive_entry_hdr(&mut hdr, ARCHIVE_KIND_DIR, rb, mode);
+            write_stream_counted(writer, written, max_bytes, &hdr)?;
+            pack_dir_stream_walk(
+                &child,
+                rel_buf,
+                depth + 1,
+                writer,
+                written,
+                max_bytes,
+                entries,
+                chunk,
+            )?;
+        } else if meta.is_file() {
+            *entries += 1;
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut f = opts.open(&child).map_err(|e| RtErr::Io("open file", e))?;
+            let fmeta = f.metadata().map_err(|e| RtErr::Io("fstat file", e))?;
+            if !fmeta.is_file() {
+                return Err(RtErr::Msg("refusing to archive non-regular file"));
+            }
+            let flen = fmeta.len();
+            hdr.clear();
+            push_archive_entry_hdr(&mut hdr, ARCHIVE_KIND_FILE, rb, mode);
+            hdr.extend_from_slice(&flen.to_le_bytes());
+            let after_file = written
+                .checked_add(hdr.len() as u64)
+                .and_then(|v| v.checked_add(flen))
+                .and_then(|v| v.checked_add(1))
+                .ok_or(RtErr::Msg("cp exceeds size limit"))?;
+            if after_file > max_bytes {
+                return Err(RtErr::Msg("cp exceeds size limit"));
+            }
+            write_stream_counted(writer, written, max_bytes, &hdr)?;
+            let mut rem = flen;
+            while rem > 0 {
+                let want = (chunk.len() as u64).min(rem) as usize;
+                match f.read(&mut chunk[..want]) {
+                    Ok(0) => return Err(RtErr::Msg("file shrank while archiving")),
+                    Ok(n) => {
+                        write_stream_counted(writer, written, max_bytes, &chunk[..n])?;
+                        rem -= n as u64;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(RtErr::Io("read file", e)),
+                }
+            }
+        } else {
+            return Err(RtErr::Msg("refusing to archive special file"));
+        }
+    }
+    rel_buf.truncate(prev_len);
+    Ok(())
+}
+
+/// Stream a local directory tree as a deterministic, traversal-safe `MOTEDIR1` archive directly
+/// into `writer` with O(1) data RAM (16 KiB copy buffer) and optional `max_bytes` quota.
+#[inline(never)]
+pub fn pack_dir_stream<W: Write>(
+    src_dir: &Path,
+    writer: &mut W,
+    max_bytes: u64,
+) -> Result<u64, String> {
+    pack_dir_stream_inner(src_dir, writer, max_bytes).map_err(fmt_rt_err)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn pack_dir_stream_inner(
+    src_dir: &Path,
+    writer: &mut dyn Write,
+    max_bytes: u64,
+) -> Result<u64, RtErr> {
+    let meta = fs::symlink_metadata(src_dir).map_err(|e| RtErr::Io("stat src_dir", e))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(RtErr::Msg(
+            "cp -r source must be a real directory (not a symlink)",
+        ));
+    }
+    let mut written = 0u64;
+    write_stream_counted(writer, &mut written, max_bytes, ARCHIVE_MAGIC)?;
+    let mut entries = 0usize;
+    let mut rel_buf = String::with_capacity(128);
+    let mut chunk = [0u8; 16_384];
+    pack_dir_stream_walk(
+        src_dir,
+        &mut rel_buf,
+        0,
+        writer,
+        &mut written,
+        max_bytes,
+        &mut entries,
+        &mut chunk,
+    )?;
+    write_stream_counted(writer, &mut written, max_bytes, &[ARCHIVE_KIND_END])?;
+    writer.flush().map_err(|e| RtErr::Io("cp stream flush", e))?;
+    Ok(written)
+}
+
+struct UnpackTempGuard(Option<PathBuf>);
+
+impl UnpackTempGuard {
+    fn new(p: PathBuf) -> Self {
+        Self(Some(p))
+    }
+    fn path(&self) -> &Path {
+        self.0.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for UnpackTempGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn open_exclusive_unpack_temp(parent_dir: &Path, mode: u32) -> Result<(UnpackTempGuard, File), RtErr> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent_dir.join(format!(".mote-cp-unpack-{pid}-{n}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        match opts.open(&tmp_path) {
+            Ok(f) => return Ok((UnpackTempGuard::new(tmp_path), f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(RtErr::Io("create unpack temp file", e)),
+        }
+    }
+    Err(RtErr::Msg("failed to allocate unique unpack temp file"))
+}
+
+/// Stream-unpack a `MOTEDIR1` archive directly from `reader` into `dst_dir` with O(1) data RAM
+/// (16 KiB copy buffer), rejecting traversal, symlinks, duplicate/conflicting entries, and
+/// `max_bytes` quota violations fail-closed.
+#[inline(never)]
+pub fn unpack_dir_stream<R: Read>(
+    reader: &mut R,
+    dst_dir: &Path,
+    max_bytes: u64,
+) -> Result<(usize, u64), String> {
+    unpack_dir_stream_inner(reader, dst_dir, max_bytes).map_err(fmt_rt_err)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn unpack_dir_stream_inner(
+    reader: &mut dyn Read,
+    dst_dir: &Path,
+    max_bytes: u64,
+) -> Result<(usize, u64), RtErr> {
+    check_unpack_dst_dir(dst_dir)?;
+    let mut total = 0u64;
+    let mut magic = [0u8; 8];
+    read_stream_exact_counted(
+        reader,
+        &mut total,
+        max_bytes,
+        &mut magic,
+        "invalid MOTEDIR1 archive header",
+    )?;
+    if &magic != ARCHIVE_MAGIC {
+        return Err(RtErr::Msg("invalid MOTEDIR1 archive header"));
+    }
+
+    let mut dst_created = false;
+    let mut extracted = 0usize;
+    let mut seen: HashMap<[u8; 16], u8> = HashMap::new();
+    let mut rel_bytes: Vec<u8> = Vec::with_capacity(256);
+    let mut copy_buf = [0u8; 16_384];
+
+    loop {
+        let mut kind_b = [0u8; 1];
+        read_stream_exact_counted(
+            reader,
+            &mut total,
+            max_bytes,
+            &mut kind_b,
+            "missing MOTEDIR1 terminator",
+        )?;
+        let kind = kind_b[0];
+        if kind == ARCHIVE_KIND_END {
+            let mut trailing = [0u8; 1];
+            loop {
+                match reader.read(&mut trailing) {
+                    Ok(0) => break,
+                    Ok(_) => return Err(RtErr::Msg("trailing bytes after MOTEDIR1 terminator")),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(RtErr::Io("cp stream verify eof", e)),
+                }
+            }
+            if !dst_created && !dst_dir.exists() {
+                create_dir_all_mode(dst_dir, 0o755)
+                    .map_err(|e| RtErr::Io("create_dir_all", e))?;
+            }
+            return Ok((extracted, total));
+        }
+
+        if kind != ARCHIVE_KIND_DIR && kind != ARCHIVE_KIND_FILE {
+            return Err(RtErr::Msg("unknown MOTEDIR1 entry kind"));
+        }
+        if seen.len() >= MAX_STREAM_ARCHIVE_ENTRIES {
+            return Err(RtErr::Msg("archive exceeds 1,000,000 entries"));
+        }
+
+        let mut plen_b = [0u8; 2];
+        read_stream_exact_counted(
+            reader,
+            &mut total,
+            max_bytes,
+            &mut plen_b,
+            "truncated archive path length",
+        )?;
+        let plen = u16::from_le_bytes(plen_b) as usize;
+        if plen == 0 || plen > 512 {
+            return Err(RtErr::Msg("invalid archive relative path length"));
+        }
+        rel_bytes.resize(plen, 0);
+        read_stream_exact_counted(
+            reader,
+            &mut total,
+            max_bytes,
+            &mut rel_bytes,
+            "truncated archive entry header",
+        )?;
+        let rel = core::str::from_utf8(&rel_bytes).map_err(|_| "non-UTF-8 archive path")?;
+        validate_archive_rel_path_rt(rel)?;
+
+        let mut mode_b = [0u8; 4];
+        read_stream_exact_counted(
+            reader,
+            &mut total,
+            max_bytes,
+            &mut mode_b,
+            "truncated archive entry header",
+        )?;
+        let mode = u32::from_le_bytes(mode_b) & 0o777;
+
+        let h_rel = hash_rel_path_16(rel);
+        match seen.get(&h_rel).copied() {
+            Some(ARCHIVE_KIND_FILE) | Some(ARCHIVE_KIND_DIR) => {
+                return Err(RtErr::Msg("duplicate or conflicting archive entry path"));
+            }
+            Some(ARCHIVE_KIND_IMPLICIT_DIR) if kind == ARCHIVE_KIND_FILE => {
+                return Err(RtErr::Msg("conflicting file and directory path in archive"));
+            }
+            _ => {}
+        }
+        for (slash_idx, ch) in rel.bytes().enumerate() {
+            if ch == b'/' {
+                let ph = hash_rel_path_16(&rel[..slash_idx]);
+                if seen.get(&ph) == Some(&ARCHIVE_KIND_FILE) {
+                    return Err(RtErr::Msg("conflicting file and directory path in archive"));
+                }
+                seen.entry(ph).or_insert(ARCHIVE_KIND_IMPLICIT_DIR);
+            }
+        }
+        seen.insert(h_rel, kind);
+
+        if !dst_created {
+            if !dst_dir.exists() {
+                create_dir_all_mode(dst_dir, 0o755)
+                    .map_err(|e| RtErr::Io("create_dir_all", e))?;
+            }
+            dst_created = true;
+        }
+
+        match kind {
+            ARCHIVE_KIND_DIR => {
+                let target = ensure_safe_dir_components(dst_dir, rel)?;
+                #[cfg(unix)]
+                set_dir_mode_nofollow(&target, mode | 0o700);
+                #[cfg(not(unix))]
+                let _ = (target, mode);
+                extracted += 1;
+            }
+            ARCHIVE_KIND_FILE => {
+                let mut dlen_b = [0u8; 8];
+                read_stream_exact_counted(
+                    reader,
+                    &mut total,
+                    max_bytes,
+                    &mut dlen_b,
+                    "truncated archive file length",
+                )?;
+                let dlen = u64::from_le_bytes(dlen_b);
+                if total.checked_add(dlen).is_none_or(|t| t > max_bytes) {
+                    return Err(RtErr::Msg("cp exceeds size limit"));
+                }
+                let (parent_rel, fname) = match rel.rsplit_once('/') {
+                    Some((p, n)) => (p, n),
+                    None => ("", rel),
+                };
+                let parent_dir = ensure_safe_dir_components(dst_dir, parent_rel)?;
+                let target = parent_dir.join(fname);
+                if let Ok(m) = fs::symlink_metadata(&target) {
+                    if m.file_type().is_symlink() {
+                        return Err(RtErr::Msg("refusing to unpack through symlink"));
+                    }
+                    if m.is_dir() {
+                        return Err(RtErr::Msg("archive file conflicts with existing directory"));
+                    }
+                }
+                let (mut guard, mut f) = open_exclusive_unpack_temp(&parent_dir, mode)?;
+                if !f
+                    .metadata()
+                    .map_err(|e| RtErr::Io("fstat file", e))?
+                    .is_file()
+                {
+                    return Err(RtErr::Msg("refusing to write non-regular file"));
+                }
+                let mut rem = dlen;
+                while rem > 0 {
+                    let want = (copy_buf.len() as u64).min(rem) as usize;
+                    read_stream_exact_counted(
+                        reader,
+                        &mut total,
+                        max_bytes,
+                        &mut copy_buf[..want],
+                        "truncated archive file payload",
+                    )?;
+                    f.write_all(&copy_buf[..want])
+                        .map_err(|e| RtErr::Io("write file", e))?;
+                    rem -= want as u64;
+                }
+                f.flush().map_err(|e| RtErr::Io("flush file", e))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = f.set_permissions(fs::Permissions::from_mode(mode));
+                }
+                drop(f);
+                if let Ok(m) = fs::symlink_metadata(&target) {
+                    if m.file_type().is_symlink() {
+                        return Err(RtErr::Msg("refusing to unpack through symlink"));
+                    }
+                    if m.is_dir() {
+                        return Err(RtErr::Msg("archive file conflicts with existing directory"));
+                    }
+                }
+                fs::rename(guard.path(), &target).map_err(|e| RtErr::Io("rename unpacked file", e))?;
+                guard.disarm();
+                extracted += 1;
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 
 // ============================================================================

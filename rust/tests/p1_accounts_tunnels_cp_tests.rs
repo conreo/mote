@@ -642,7 +642,7 @@ fn multi_connection_reverse_port_forward_3_consecutive_and_concurrent() {
 
 #[test]
 fn mote_cp_resume_upload_download_and_corrupted_prefix_fail_closed() {
-    assert_eq!(MAX_CP_FILE_BYTES, 16 * 1024 * 1024 * 1024);
+    assert_eq!(MAX_CP_FILE_BYTES, u64::MAX);
     assert_eq!(MAX_CP_ARCHIVE_BYTES, 256 * 1024 * 1024);
 
     let dir = unique_tmp_dir("cp-resume");
@@ -1056,5 +1056,285 @@ fn packaging_mote_upgrade_atomic_success_and_automatic_rollback() {
 
     hl_stop.store(true, Ordering::Relaxed);
     let _ = hl_h.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// 5. Unlimited Streaming `mote cp` & `mote cp -r` + Optional `--max-cp-bytes`
+// ============================================================================
+
+#[test]
+fn mote_cp_unlimited_streaming_dir_and_max_cp_bytes_quota() {
+    use mote::daemon::{run_cp_dir_download, run_cp_dir_upload, run_cp_download, run_cp_upload};
+    use mote::v03_ops::{pack_dir_stream, unpack_dir_stream, ARCHIVE_MAGIC};
+    use sha2::{Digest, Sha256};
+
+    let dir = unique_tmp_dir("cp-unlimited-stream");
+
+    // 1. Direct streaming pack_dir_stream / unpack_dir_stream invariants:
+    //    - multi-MB multi-file tree round-trip
+    //    - duplicate / ancestor conflicts fail closed
+    //    - truncation cleans up temp files (zero leftover `.mote-cp-unpack-*.tmp`)
+    //    - max_bytes quota fails closed
+    let src_tree = dir.join("src_tree");
+    fs::create_dir_all(src_tree.join("nested/deep")).unwrap();
+    let big_payload: Vec<u8> = (0..1_500_000usize)
+        .map(|i| ((i * 73 + (i >> 9) * 19) & 0xFF) as u8)
+        .collect();
+    let big_sha: [u8; 32] = Sha256::digest(&big_payload).into();
+    fs::write(src_tree.join("nested/deep/blob.bin"), &big_payload).unwrap();
+    fs::write(src_tree.join("nested/note.txt"), b"streaming-motedir1").unwrap();
+    fs::create_dir_all(src_tree.join("empty_sub")).unwrap();
+
+    let mut wire = Vec::new();
+    let packed_bytes = pack_dir_stream(&src_tree, &mut wire, u64::MAX).expect("pack_dir_stream");
+    assert_eq!(packed_bytes, wire.len() as u64);
+
+    // Unpack with unlimited quota
+    let dst_tree = dir.join("dst_tree");
+    let mut cursor = std::io::Cursor::new(&wire);
+    let (extracted, read_bytes) =
+        unpack_dir_stream(&mut cursor, &dst_tree, u64::MAX).expect("unpack_dir_stream");
+    assert_eq!(read_bytes, packed_bytes);
+    assert!(extracted >= 4);
+    let got_sha: [u8; 32] = Sha256::digest(fs::read(dst_tree.join("nested/deep/blob.bin")).unwrap()).into();
+    assert_eq!(got_sha, big_sha);
+    assert_eq!(fs::read(dst_tree.join("nested/note.txt")).unwrap(), b"streaming-motedir1");
+    assert!(dst_tree.join("empty_sub").is_dir());
+
+    // Quota failure during pack_dir_stream and unpack_dir_stream
+    let mut tiny_sink = Vec::new();
+    assert!(pack_dir_stream(&src_tree, &mut tiny_sink, 512 * 1024).is_err());
+    let dst_quota = dir.join("dst_quota");
+    let mut q_cur = std::io::Cursor::new(&wire);
+    assert!(unpack_dir_stream(&mut q_cur, &dst_quota, 512 * 1024).is_err());
+
+    // Truncated stream mid-file must fail closed and leave ZERO `.mote-cp-unpack-*.tmp` files
+    let dst_trunc = dir.join("dst_trunc");
+    let truncated = &wire[..wire.len() / 2];
+    let mut t_cur = std::io::Cursor::new(truncated);
+    assert!(unpack_dir_stream(&mut t_cur, &dst_trunc, u64::MAX).is_err());
+    let mut stack = vec![dst_trunc.clone()];
+    while let Some(p) = stack.pop() {
+        if let Ok(rd) = fs::read_dir(&p) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                assert!(!name.contains(".mote-cp-unpack-"), "leftover temp file: {name}");
+                if ent.path().is_dir() {
+                    stack.push(ent.path());
+                }
+            }
+        }
+    }
+
+    // Trailing bytes after terminator must be rejected
+    let mut with_trailing = wire.clone();
+    with_trailing.push(0x42);
+    let dst_trail = dir.join("dst_trail");
+    let mut tr_cur = std::io::Cursor::new(&with_trailing);
+    assert!(unpack_dir_stream(&mut tr_cur, &dst_trail, u64::MAX).is_err());
+
+    // Duplicate & ancestor file/dir conflicts rejected
+    let mut anc = ARCHIVE_MAGIC.to_vec();
+    // file "a"
+    anc.push(2);
+    anc.extend_from_slice(&1u16.to_le_bytes());
+    anc.extend_from_slice(b"a");
+    anc.extend_from_slice(&0o644u32.to_le_bytes());
+    anc.extend_from_slice(&2u64.to_le_bytes());
+    anc.extend_from_slice(b"hi");
+    // file "a/b"
+    anc.push(2);
+    anc.extend_from_slice(&3u16.to_le_bytes());
+    anc.extend_from_slice(b"a/b");
+    anc.extend_from_slice(&0o644u32.to_le_bytes());
+    anc.extend_from_slice(&1u64.to_le_bytes());
+    anc.extend_from_slice(b"x");
+    anc.push(0);
+    let dst_anc = dir.join("dst_anc");
+    let mut anc_cur = std::io::Cursor::new(&anc);
+    assert!(unpack_dir_stream(&mut anc_cur, &dst_anc, u64::MAX).is_err());
+
+    // 2. End-to-end live daemon:
+    //    (a) Default unlimited daemon: streaming `mote cp -r` upload & download of multi-MB tree
+    //    (b) Quota daemon (`max_cp_bytes = Some(200_000)`): rejects >200 KB single-file & dir cp,
+    //        allows <=200 KB transfers!
+    let srv_seed = [0xE1; 32];
+    let cli_seed = [0xE2; 32];
+    let srv_id = IdentityKey::from_seed(srv_seed);
+    let cli_id = IdentityKey::from_seed(cli_seed);
+    let cli_key_path = dir.join("cli.pem");
+    fs::write(
+        &cli_key_path,
+        format_openssh_ed25519_private_key(&cli_seed, &cli_id.public, "cp-stream@mote"),
+    )
+    .unwrap();
+    let key_s = cli_key_path.to_str().unwrap();
+
+    // (a) Unlimited daemon
+    let tcp_unlim = free_tcp_addr();
+    let stop_u = Arc::new(AtomicBool::new(false));
+    let du_stop = stop_u.clone();
+    let dh_u = std::thread::spawn(move || {
+        let _ = run_daemon_with_options(
+            DaemonConfig {
+                udp_bind: None,
+                tcp_bind: Some(tcp_unlim),
+                server_id_seed: Zeroizing::new(srv_seed),
+                authorized_clients: vec![cli_id.public],
+                trusted_cas: Vec::new(),
+                shell: default_shell().to_owned(),
+                stop: du_stop,
+            },
+            DaemonOptions::default(),
+        );
+    });
+    wait_tcp_ready(tcp_unlim);
+
+    let remote_tree = dir.join("remote_tree");
+    let (up_n, up_sha) = run_cp_dir_upload(
+        src_tree.to_str().unwrap(),
+        &tcp_unlim.to_string(),
+        remote_tree.to_str().unwrap(),
+        key_s,
+        srv_id.public,
+        &[],
+    )
+    .expect("streaming dir upload");
+    assert_eq!(up_n, packed_bytes);
+
+    let down_tree = dir.join("down_tree");
+    let (dn_n, dn_sha) = run_cp_dir_download(
+        &tcp_unlim.to_string(),
+        remote_tree.to_str().unwrap(),
+        down_tree.to_str().unwrap(),
+        key_s,
+        srv_id.public,
+        &[],
+    )
+    .expect("streaming dir download");
+    assert_eq!(dn_n, up_n);
+    assert_eq!(dn_sha, up_sha);
+    let dn_blob_sha: [u8; 32] =
+        Sha256::digest(fs::read(down_tree.join("nested/deep/blob.bin")).unwrap()).into();
+    assert_eq!(dn_blob_sha, big_sha);
+
+    stop_u.store(true, Ordering::Relaxed);
+    let _ = dh_u.join();
+
+    // (b) Quota-enforcing daemon (`--max-cp-bytes 200000`)
+    let tcp_quota = free_tcp_addr();
+    let stop_q = Arc::new(AtomicBool::new(false));
+    let dq_stop = stop_q.clone();
+    let dh_q = std::thread::spawn(move || {
+        let _ = run_daemon_with_options(
+            DaemonConfig {
+                udp_bind: None,
+                tcp_bind: Some(tcp_quota),
+                server_id_seed: Zeroizing::new(srv_seed),
+                authorized_clients: vec![cli_id.public],
+                trusted_cas: Vec::new(),
+                shell: default_shell().to_owned(),
+                stop: dq_stop,
+            },
+            DaemonOptions {
+                max_cp_bytes: Some(200_000),
+                ..DaemonOptions::default()
+            },
+        );
+    });
+    wait_tcp_ready(tcp_quota);
+
+    let q_target = tcp_quota.to_string();
+    let small_file = dir.join("small.bin");
+    fs::write(&small_file, vec![0x5Au8; 32_768]).unwrap();
+    let big_file = dir.join("big.bin");
+    fs::write(&big_file, vec![0xA5u8; 300_000]).unwrap();
+
+    // Small single-file upload & download succeed within 200 KB quota
+    let q_small_remote = dir.join("q_small_remote.bin");
+    run_cp_upload(
+        small_file.to_str().unwrap(),
+        &q_target,
+        q_small_remote.to_str().unwrap(),
+        key_s,
+        srv_id.public,
+    )
+    .expect("small upload within quota");
+    let q_small_back = dir.join("q_small_back.bin");
+    run_cp_download(
+        &q_target,
+        q_small_remote.to_str().unwrap(),
+        q_small_back.to_str().unwrap(),
+        key_s,
+        srv_id.public,
+    )
+    .expect("small download within quota");
+
+    // Oversized single-file upload & download rejected fail-closed
+    let q_big_remote = dir.join("q_big_remote.bin");
+    let up_err = run_cp_upload(
+        big_file.to_str().unwrap(),
+        &q_target,
+        q_big_remote.to_str().unwrap(),
+        key_s,
+        srv_id.public,
+    )
+    .expect_err("oversized single-file upload must fail");
+    assert!(
+        up_err.contains("limit") || up_err.contains("max-cp-bytes") || up_err.contains("closed"),
+        "expected quota error, got: {up_err}"
+    );
+    assert!(!q_big_remote.exists(), "rejected upload must not create destination file");
+
+    let q_big_back = dir.join("q_big_back.bin");
+    let dn_err = run_cp_download(
+        &q_target,
+        big_file.to_str().unwrap(),
+        q_big_back.to_str().unwrap(),
+        key_s,
+        srv_id.public,
+    )
+    .expect_err("oversized single-file download must fail");
+    assert!(
+        dn_err.contains("limit") || dn_err.contains("max-cp-bytes"),
+        "expected quota error on download, got: {dn_err}"
+    );
+
+    // Oversized streaming dir upload & download rejected fail-closed
+    let q_dir_remote = dir.join("q_dir_remote");
+    let dir_up_err = run_cp_dir_upload(
+        src_tree.to_str().unwrap(),
+        &q_target,
+        q_dir_remote.to_str().unwrap(),
+        key_s,
+        srv_id.public,
+        &[],
+    )
+    .expect_err("oversized dir upload must fail");
+    assert!(
+        dir_up_err.contains("limit")
+            || dir_up_err.contains("max-cp-bytes")
+            || dir_up_err.contains("closed"),
+        "expected quota error on dir upload, got: {dir_up_err}"
+    );
+
+    let q_dir_back = dir.join("q_dir_back");
+    let dir_dn_err = run_cp_dir_download(
+        &q_target,
+        src_tree.to_str().unwrap(),
+        q_dir_back.to_str().unwrap(),
+        key_s,
+        srv_id.public,
+        &[],
+    )
+    .expect_err("oversized dir download must fail");
+    assert!(
+        dir_dn_err.contains("limit") || dir_dn_err.contains("max-cp-bytes"),
+        "expected quota error on dir download, got: {dir_dn_err}"
+    );
+
+    stop_q.store(true, Ordering::Relaxed);
+    let _ = dh_q.join();
     let _ = fs::remove_dir_all(&dir);
 }

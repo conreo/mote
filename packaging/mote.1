@@ -121,8 +121,8 @@ Local TCP (\fI[bind:]lport:rhost:rport\fR) or Unix domain socket
 (\fI/local.sock:/remote.sock\fR) forward.
 .TP
 .BR \-R " " \fISPEC\fR
-Single-connection remote TCP port forward (\fI[bind:]rport:lhost:lport\fR;
-120s accept timeout).
+Multi-connection remote TCP port forward (\fI[bind:]rport:lhost:lport\fR) with
+keepalives.
 .TP
 .BR \-D " " \fI[bind:]port\fR
 Local RFC 1928 SOCKS5 dynamic proxy. Only one of \fB\-L\fR, \fB\-R\fR, or
@@ -235,10 +235,18 @@ allows interactive PTYs). Used by packaged \fBmoted.service\fR. Mutually
 exclusive with \fB\-\-privsep\fR.
 .TP
 .BR \-\-privsep
-Restricted non-PTY multi-process mode: monitor exec broker + locked worker
+Multi-process isolation: monitor exec + PTY broker + locked worker
 (Linux/Android \fBseccomp-bpf\fR no-exec/no-fork, macOS Seatbelt, Windows Job
-Object). Interactive PTY and \fB\-\-raw\fR requests are denied. Forwards
-\fBSIGHUP\fR to the worker. Cannot be combined with \fB\-\-run\-as\fR.
+Object). Supports interactive PTYs, \fB\-\-raw\fR, streaming \fBexec\fR,
+\fBcp\fR, and forwarding. Forwards \fBSIGHUP\fR to the worker. Cannot be
+combined with \fB\-\-run\-as\fR.
+.TP
+.BR \-\-allow\-root\-users
+Permit \fBuser=root\fR entries in \fIauthorized_keys\fR (denied by default).
+.TP
+.BR \-\-max\-cp\-bytes " " \fIBYTES\fR
+Optional per-transfer byte quota for \fBmote cp\fR and \fBmote cp \-r\fR
+(default: unlimited; \fB0\fR disables the cap).
 .TP
 .BR \-\-run\-as " " \fIUSER\fR
 Drop privileges to \fIUSER\fR after binding sockets (Unix; refuses UID 0; not

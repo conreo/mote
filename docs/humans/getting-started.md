@@ -195,7 +195,7 @@ mote -L /tmp/docker.sock:/var/run/docker.sock SERVER
 mote -R 9000:127.0.0.1:3000 SERVER      # Accepts 1 inbound connection (120s accept timeout)
 mote -D 1080 SERVER
 
-# Encrypted SHA-256 verified file & recursive directory copy (<=256 MiB; explicit filename required)
+# Encrypted SHA-256 verified streaming file & recursive directory copy (unlimited size; explicit filename required)
 # Under systemd moted (ProtectSystem=strict + PrivateTmp=yes), write to /var/lib/mote/
 mote cp ./app.tar.zst SERVER:/var/lib/mote/app.tar.zst
 mote cp SERVER:/var/lib/mote/app.tar.zst ./downloaded.tar.zst
