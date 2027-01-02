@@ -1581,7 +1581,7 @@ mod unix_e4_tests {
         let custom_tmp = dir.join("t");
         fs::create_dir_all(&custom_tmp).unwrap();
         let srv_key = dir.join("srv.key");
-        let _ = mote::runtime::generate_identity_file(srv_key.to_str().unwrap()).unwrap();
+        let srv_pub = mote::runtime::generate_identity_file(srv_key.to_str().unwrap()).unwrap();
         let cli_key = dir.join("cli.key");
         let cli_pub = mote::runtime::generate_identity_file(cli_key.to_str().unwrap()).unwrap();
         let auth_file = dir.join("authorized_keys");
@@ -1619,6 +1619,60 @@ mod unix_e4_tests {
                     .is_some_and(|s| s.starts_with("mp-"))
             })
             .expect("locate mp-* broker dir");
+
+        // Also test RemoteAgentSocket (ma-*/agent.sock) symlink-redirect Drop safety E4 via `mote -A`.
+        let victim_asock = victim.join("agent.sock");
+        fs::write(&victim_asock, b"DO_NOT_DELETE_ASOCK").unwrap();
+        let dummy_agent = dir.join("dummy-agent.sock");
+        let _dummy_listener = UnixListener::bind(&dummy_agent).expect("bind dummy agent");
+        let srv_hex = hex_encode(&srv_pub);
+        let sock_out = dir.join("agent-path.txt");
+        let ag_cmd = format!(
+            "printf '%s\\n' \"$SSH_AUTH_SOCK\" > {}; sleep 1",
+            sock_out.display()
+        );
+        let mut ag_child = Command::new(bin)
+            .args([
+                "--batch",
+                "-A",
+                "-i",
+                cli_key.to_str().unwrap(),
+                "--server-pub",
+                &srv_hex,
+                &tcp_addr,
+                "--",
+                &ag_cmd,
+            ])
+            .env("SSH_AUTH_SOCK", &dummy_agent)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mote -A for ma-* drop test");
+        let ag_dl = Instant::now() + Duration::from_secs(5);
+        while !sock_out.exists() && Instant::now() < ag_dl {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let remote_agent_path = PathBuf::from(fs::read_to_string(&sock_out).unwrap().trim());
+        let agent_dir = remote_agent_path.parent().unwrap().to_path_buf();
+        assert!(
+            agent_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.starts_with("ma-")),
+            "expected ma-* dir, got {}",
+            agent_dir.display()
+        );
+        let moved_agent = custom_tmp.join("ma-moved");
+        fs::rename(&agent_dir, &moved_agent).expect("rename ma-* dir");
+        std::os::unix::fs::symlink(&victim, &agent_dir).expect("plant symlink at ma-*");
+        let _ = ag_child.wait();
+        assert!(
+            victim_asock.exists(),
+            "R2-2 REGRESSION: RemoteAgentSocket::drop followed symlink and deleted victim/agent.sock!"
+        );
+        assert_eq!(fs::read(&victim_asock).unwrap(), b"DO_NOT_DELETE_ASOCK");
+
         let moved = custom_tmp.join("mp-moved");
         fs::rename(&mp_dir, &moved).expect("rename mp-*");
         std::os::unix::fs::symlink(&victim, &mp_dir).expect("plant symlink to victim");
@@ -1787,6 +1841,266 @@ mod unix_e4_tests {
             .output();
         let _ = master.wait();
         drop(_daemon);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // =========================================================================
+    // R3-1: CHAN_KIND_REV_FWD root & privileged-port (<1024 / 0) fail-closed policy
+    // =========================================================================
+
+    #[test]
+    fn r3_1_rev_fwd_root_and_privileged_port_policy_matrix() {
+        use mote::pty_sys::{is_user_denied_err, validate_rev_fwd_port_policy};
+
+        // Port 0 always rejected regardless of uid/user/allow_root_users
+        assert!(validate_rev_fwd_port_policy(1000, 0, None, false).is_err());
+        assert!(validate_rev_fwd_port_policy(0, 0, Some("root"), true).is_err());
+
+        // Root daemon without --allow-root-users rejects unbound key even on unprivileged ports
+        let e1 = validate_rev_fwd_port_policy(0, 8080, None, false).unwrap_err();
+        assert!(is_user_denied_err(e1), "expected user_denied err, got: {e1}");
+        let e2 = validate_rev_fwd_port_policy(0, 80, None, false).unwrap_err();
+        assert!(is_user_denied_err(e2), "expected user_denied err, got: {e2}");
+
+        // Root daemon rejects privileged ports (<1024) for non-root target user (even with --allow-root-users)
+        let e3 = validate_rev_fwd_port_policy(0, 80, Some("alice"), false).unwrap_err();
+        assert!(is_user_denied_err(e3), "expected user_denied err, got: {e3}");
+        let e4 = validate_rev_fwd_port_policy(0, 443, Some("alice"), true).unwrap_err();
+        assert!(is_user_denied_err(e4), "expected user_denied err, got: {e4}");
+        let e5 = validate_rev_fwd_port_policy(0, 1023, Some("alice"), true).unwrap_err();
+        assert!(is_user_denied_err(e5), "expected user_denied err, got: {e5}");
+
+        // Root daemon permits non-root target user on unprivileged ports (>=1024)
+        assert!(validate_rev_fwd_port_policy(0, 1024, Some("alice"), false).is_ok());
+        assert!(validate_rev_fwd_port_policy(0, 8080, Some("alice"), false).is_ok());
+
+        // Root daemon with --allow-root-users permits root/unbound keys on privileged ports
+        assert!(validate_rev_fwd_port_policy(0, 80, None, true).is_ok());
+        assert!(validate_rev_fwd_port_policy(0, 443, Some("root"), true).is_ok());
+        // Non-root daemon defers privileged port enforcement to OS kernel
+        assert!(validate_rev_fwd_port_policy(1000, 8080, None, false).is_ok());
+        assert!(validate_rev_fwd_port_policy(1000, 80, Some("alice"), false).is_ok());
+    }
+
+    // =========================================================================
+    // R3-2: Under `--privsep`, Monitor MPS2 stdin credit flow control + POLLHUP
+    // polling must preserve 1 MiB lossless stdin AND immediately terminate remote
+    // child processes on SIGINT, SIGKILL, -O exit, standalone SIGKILL, and SIGHUP!
+    // =========================================================================
+
+    #[test]
+    fn r3_2_privsep_stalled_stdin_signal_sigkill_exit_revocation_and_lossless_1mib() {
+        let bin = env!("CARGO_BIN_EXE_mote");
+        let dir = unique_tmp_dir("r3-2-privsep");
+        let srv_key = dir.join("srv.key");
+        let srv_pub = mote::runtime::generate_identity_file(srv_key.to_str().unwrap()).unwrap();
+        let cli_key = dir.join("cli.key");
+        let cli_pub = mote::runtime::generate_identity_file(cli_key.to_str().unwrap()).unwrap();
+        let auth_file = dir.join("authorized_keys");
+        fs::write(&auth_file, format_openssh_ed25519_pub(&cli_pub, "r32@mote")).unwrap();
+        let tcp_port = free_tcp_port();
+        let target = format!("127.0.0.1:{tcp_port}");
+        let srv_hex = hex_encode(&srv_pub);
+
+        let daemon = ChildGuard::new(
+            Command::new(bin)
+                .args([
+                    "daemon",
+                    "--privsep",
+                    "--no-udp",
+                    "--tcp",
+                    &target,
+                    "--host-key",
+                    srv_key.to_str().unwrap(),
+                    "--auth",
+                    auth_file.to_str().unwrap(),
+                    "--drain-timeout",
+                    "1",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn --privsep daemon"),
+        );
+        wait_tcp_ready(tcp_port);
+
+        let wait_pid_gone = |pid: i32, label: &str| {
+            let dl = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < dl {
+                if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            panic!("R3-2 REGRESSION ({label}): remote pid {pid} stayed alive under --privsep!");
+        };
+
+        let spawn_stalled = |args: &[&str], pid_file: &Path| -> (Child, std::thread::JoinHandle<()>, i32) {
+            let _ = fs::remove_file(pid_file);
+            let mut child = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn stalled exec");
+            let mut stdin_pipe = child.stdin.take().unwrap();
+            let writer_h = std::thread::spawn(move || {
+                let blob = vec![b'P'; 512 * 1024];
+                let _ = stdin_pipe.write_all(&blob);
+                std::thread::sleep(Duration::from_secs(4));
+            });
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !pid_file.exists() && Instant::now() < dl {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(pid_file.exists(), "remote sleep did not write {}", pid_file.display());
+            let rpid: i32 = fs::read_to_string(pid_file).unwrap().trim().parse().unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+            (child, writer_h, rpid)
+        };
+
+        let sock = dir.join("cm.sock");
+        let sock_s = sock.to_str().unwrap();
+        let spawn_master = || -> Child {
+            let _ = fs::remove_file(&sock);
+            let m = Command::new(bin)
+                .args([
+                    "-M",
+                    "-N",
+                    "--batch",
+                    "-S",
+                    sock_s,
+                    "-i",
+                    cli_key.to_str().unwrap(),
+                    "--server-pub",
+                    &srv_hex,
+                    &target,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn master");
+            wait_mux_ready(&sock);
+            m
+        };
+
+        let mut master = spawn_master();
+
+        // (1) Lossless 1 MiB stdin over --privsep ControlMaster (proves EXEC_MSG_STDIN_CREDIT works!)
+        let payload: Vec<u8> = (0..(1024 * 1024)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let mut cat_child = Command::new(bin)
+            .args(["--batch", "-S", sock_s, &target, "--", "wc -c"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn 1MiB wc -c");
+        let mut cat_in = cat_child.stdin.take().unwrap();
+        let pclone = payload.clone();
+        let wh = std::thread::spawn(move || {
+            cat_in.write_all(&pclone).unwrap();
+            drop(cat_in);
+        });
+        let out = cat_child.wait_with_output().expect("wait 1MiB wc -c");
+        wh.join().unwrap();
+        assert!(
+            out.status.success(),
+            "R3-2 1MiB privsep mux stdin failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "1048576",
+            "R3-2 1MiB privsep mux stdin truncated!"
+        );
+
+        // (2) ControlMaster SIGINT under stalled 512 KiB stdin
+        let pf1 = dir.join("s1.pid");
+        let cmd1 = format!("echo $$ > {}; exec sleep 15", pf1.display());
+        let (mut c1, w1, rpid1) =
+            spawn_stalled(&["--batch", "-S", sock_s, &target, "--", &cmd1], &pf1);
+        let chk_t0 = Instant::now();
+        let chk = Command::new(bin)
+            .args(["--batch", "-O", "check", "-S", sock_s])
+            .output()
+            .unwrap();
+        assert!(chk.status.success() && chk_t0.elapsed() < Duration::from_secs(2));
+        unsafe { libc::kill(c1.id() as libc::pid_t, libc::SIGINT) };
+        wait_pid_gone(rpid1, "privsep ControlMaster SIGINT");
+        let _ = c1.kill();
+        let _ = c1.wait();
+        let _ = w1.join();
+
+        // (3) ControlMaster client SIGKILL orphan cleanup under stalled 512 KiB stdin
+        let pf2 = dir.join("s2.pid");
+        let cmd2 = format!("echo $$ > {}; exec sleep 15", pf2.display());
+        let (mut c2, w2, rpid2) =
+            spawn_stalled(&["--batch", "-S", sock_s, &target, "--", &cmd2], &pf2);
+        unsafe { libc::kill(c2.id() as libc::pid_t, libc::SIGKILL) };
+        let _ = c2.wait();
+        wait_pid_gone(rpid2, "privsep ControlMaster client SIGKILL");
+        let _ = w2.join();
+
+        // (4) ControlMaster `-O exit` under stalled 512 KiB stdin
+        let pf3 = dir.join("s3.pid");
+        let cmd3 = format!("echo $$ > {}; exec sleep 15", pf3.display());
+        let (mut c3, w3, rpid3) =
+            spawn_stalled(&["--batch", "-S", sock_s, &target, "--", &cmd3], &pf3);
+        let ex_out = Command::new(bin)
+            .args(["--batch", "-O", "exit", "-S", sock_s])
+            .output()
+            .unwrap();
+        assert!(ex_out.status.success());
+        let _ = master.wait();
+        wait_pid_gone(rpid3, "privsep ControlMaster -O exit");
+        let _ = c3.kill();
+        let _ = c3.wait();
+        let _ = w3.join();
+
+        // (5) Standalone TCP exec client SIGKILL under stalled 512 KiB stdin
+        let pf4 = dir.join("s4.pid");
+        let cmd4 = format!("echo $$ > {}; exec sleep 15", pf4.display());
+        let (mut c4, w4, rpid4) = spawn_stalled(
+            &[
+                "--batch",
+                "-i",
+                cli_key.to_str().unwrap(),
+                "--server-pub",
+                &srv_hex,
+                &target,
+                "--",
+                &cmd4,
+            ],
+            &pf4,
+        );
+        unsafe { libc::kill(c4.id() as libc::pid_t, libc::SIGKILL) };
+        let _ = c4.wait();
+        wait_pid_gone(rpid4, "privsep standalone TCP exec SIGKILL");
+        let _ = w4.join();
+
+        // (6) Live SIGHUP key revocation under --privsep with stalled 512 KiB stdin!
+        let mut master2 = spawn_master();
+        let pf5 = dir.join("s5.pid");
+        let cmd5 = format!("echo $$ > {}; exec sleep 15", pf5.display());
+        let (mut c5, w5, rpid5) =
+            spawn_stalled(&["--batch", "-S", sock_s, &target, "--", &cmd5], &pf5);
+        // Revoke client key (replace with a different key so lockout guard accepts reload)
+        // and SIGHUP the --privsep daemon (Monitor forwards SIGHUP to Worker).
+        let other_key = dir.join("other.key");
+        let other_pub = mote::runtime::generate_identity_file(other_key.to_str().unwrap()).unwrap();
+        fs::write(&auth_file, format_openssh_ed25519_pub(&other_pub, "other@mote")).unwrap();
+        unsafe { libc::kill(daemon.0.as_ref().unwrap().id() as libc::pid_t, libc::SIGHUP) };
+        wait_pid_gone(rpid5, "privsep live SIGHUP revocation");
+        let _ = c5.kill();
+        let _ = c5.wait();
+        let _ = w5.join();
+        let _ = master2.kill();
+        let _ = master2.wait();
+
+        drop(daemon);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -668,9 +668,15 @@ const EXEC_MSG_STDERR: u8 = 0x82;
 const EXEC_MSG_STDOUT_EOF: u8 = 0x83;
 const EXEC_MSG_STDERR_EOF: u8 = 0x84;
 const EXEC_MSG_EXIT: u8 = 0x85;
+const EXEC_MSG_STDIN_CREDIT: u8 = 0x86;
 const MAX_EXEC_IPC_PAYLOAD: usize = 16_384;
 const MAX_EXEC_IPC_TX_BUF: usize = 131_072;
 const MAX_EXEC_IPC_IN_BUF: usize = 65_536;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const POLL_PEER_HUP: i16 = libc::POLLRDHUP;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+const POLL_PEER_HUP: i16 = 0;
 
 fn encode_line_mode(m: LineMode) -> u8 {
     match m {
@@ -1048,6 +1054,8 @@ pub struct BrokerExecStream {
     err_off: usize,
     tx_buf: Vec<u8>,
     tx_off: usize,
+    stdin_window: usize,
+    stdin_credit_ready: usize,
     tx_closed: bool,
     stdin_eof_sent: bool,
     stdout_eof: bool,
@@ -1070,6 +1078,20 @@ impl BrokerExecStream {
 
     pub fn has_pending_tx(&self) -> bool {
         !self.tx_closed && self.tx_off < self.tx_buf.len()
+    }
+
+    pub fn can_accept_stdin(&self) -> bool {
+        !self.tx_closed
+            && !self.remote_eof
+            && !self.stdin_eof_sent
+            && self.stdin_window > 0
+            && self.tx_buf.len().saturating_sub(self.tx_off) < MAX_EXEC_IPC_IN_BUF
+    }
+
+    pub fn take_stdin_credit(&mut self) -> usize {
+        let c = self.stdin_credit_ready;
+        self.stdin_credit_ready = 0;
+        c
     }
 
     pub fn wants_rx(&self) -> bool {
@@ -1175,6 +1197,19 @@ impl BrokerExecStream {
                     self.stdout_eof = true;
                     self.stderr_eof = true;
                 }
+                EXEC_MSG_STDIN_CREDIT if len == 4 => {
+                    let credit = u32::from_le_bytes([
+                        self.rx_buf[start],
+                        self.rx_buf[start + 1],
+                        self.rx_buf[start + 2],
+                        self.rx_buf[start + 3],
+                    ]) as usize;
+                    self.stdin_window = self
+                        .stdin_window
+                        .saturating_add(credit)
+                        .min(MAX_EXEC_IPC_IN_BUF);
+                    self.stdin_credit_ready = self.stdin_credit_ready.saturating_add(credit);
+                }
                 _ => return false,
             }
             self.rx_off = end;
@@ -1193,14 +1228,16 @@ impl BrokerExecStream {
             return Ok(0);
         }
         let queued = self.tx_buf.len().saturating_sub(self.tx_off);
-        if queued >= MAX_EXEC_IPC_IN_BUF {
+        if queued >= MAX_EXEC_IPC_IN_BUF || self.stdin_window == 0 {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
         let take = bytes
             .len()
             .min(MAX_EXEC_IPC_PAYLOAD)
-            .min(MAX_EXEC_IPC_IN_BUF - queued);
+            .min(MAX_EXEC_IPC_IN_BUF - queued)
+            .min(self.stdin_window);
         push_pty_ipc_frame(&mut self.tx_buf, EXEC_MSG_STDIN, &bytes[..take]);
+        self.stdin_window -= take;
         if flush_tx_buf(&mut self.conn, &mut self.tx_buf, &mut self.tx_off).is_err() {
             self.tx_closed = true;
             self.tx_buf.clear();
@@ -2538,6 +2575,8 @@ impl ExecBrokerClient {
             err_off: 0,
             tx_buf: Vec::with_capacity(16_384),
             tx_off: 0,
+            stdin_window: MAX_EXEC_IPC_IN_BUF,
+            stdin_credit_ready: 0,
             tx_closed: false,
             stdin_eof_sent: false,
             stdout_eof: false,
@@ -3055,13 +3094,15 @@ fn flush_monitor_exec_in(
     pending_in: &mut Vec<u8>,
     in_off: &mut usize,
     child_stdin_closed: &mut bool,
-) -> bool {
+) -> (bool, usize) {
     let mut progressed = false;
+    let mut drained = 0usize;
     while !*child_stdin_closed && *in_off < pending_in.len() {
         match proc.write_stdin_nonblocking(&pending_in[*in_off..]) {
             Ok(0) => break,
             Ok(n) => {
                 *in_off += n;
+                drained = drained.saturating_add(n);
                 progressed = true;
             }
             Err(e) if is_would_block(&e) => break,
@@ -3082,7 +3123,7 @@ fn flush_monitor_exec_in(
         pending_in.drain(..*in_off);
         *in_off = 0;
     }
-    progressed
+    (progressed, drained)
 }
 
 #[cold]
@@ -3218,14 +3259,16 @@ fn handle_exec_stream_broker_req(
     let mut stderr_eof = false;
     let mut exit_code: Option<u32> = None;
     let mut exit_sent = false;
+    let mut stdin_credit_unacked = 0usize;
 
     while !stop.load(Ordering::Relaxed) {
-        let mut did_work = flush_monitor_exec_in(
+        let (mut did_work, drained) = flush_monitor_exec_in(
             &mut proc,
             &mut pending_in,
             &mut in_off,
             &mut child_stdin_closed,
         );
+        stdin_credit_unacked = stdin_credit_unacked.saturating_add(drained);
         if stdin_eof_received && pending_in.is_empty() && !child_stdin_closed {
             proc.close_stdin();
             child_stdin_closed = true;
@@ -3236,15 +3279,12 @@ fn handle_exec_stream_broker_req(
             Err(_) => break,
         }
 
-        // Read Worker -> Monitor frames when stdin queue has headroom (or child stdin already closed).
-        if child_stdin_closed || pending_in.len().saturating_sub(in_off) < MAX_EXEC_IPC_IN_BUF {
+        // Always read Worker -> Monitor frames so EXEC_MSG_SIGNAL / EXEC_MSG_CLOSE and peer EOF
+        // are delivered promptly even when child stdin is stalled. Worker enforces the 64 KiB
+        // EXEC_MSG_STDIN_CREDIT window; fail closed if a peer exceeds the 4x hard DoS cap.
+        {
             let mut closed = false;
             for _ in 0..8 {
-                if !child_stdin_closed
-                    && pending_in.len().saturating_sub(in_off) >= MAX_EXEC_IPC_IN_BUF
-                {
-                    break;
-                }
                 match conn.read(&mut tmp) {
                     Ok(0) => {
                         closed = true;
@@ -3275,13 +3315,25 @@ fn handle_exec_stream_broker_req(
                             match tag {
                                 EXEC_MSG_STDIN => {
                                     if !child_stdin_closed && !stdin_eof_received && len > 0 {
+                                        if pending_in
+                                            .len()
+                                            .saturating_sub(in_off)
+                                            .saturating_add(len)
+                                            > MAX_EXEC_IPC_IN_BUF * 4
+                                        {
+                                            closed = true;
+                                            break;
+                                        }
                                         pending_in.extend_from_slice(&rx_buf[start..end]);
-                                        did_work |= flush_monitor_exec_in(
+                                        let (p, d) = flush_monitor_exec_in(
                                             &mut proc,
                                             &mut pending_in,
                                             &mut in_off,
                                             &mut child_stdin_closed,
                                         );
+                                        did_work |= p;
+                                        stdin_credit_unacked =
+                                            stdin_credit_unacked.saturating_add(d);
                                     }
                                 }
                                 EXEC_MSG_STDIN_EOF if len == 0 => {
@@ -3332,6 +3384,18 @@ fn handle_exec_stream_broker_req(
             if closed {
                 break;
             }
+        }
+
+        // Propagate real child-pipe stdin drain credits back to the Worker.
+        if !child_stdin_closed
+            && (stdin_credit_unacked >= 16_384
+                || (stdin_credit_unacked > 0 && pending_in.is_empty()))
+            && tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_IPC_TX_BUF
+        {
+            let credit = (stdin_credit_unacked as u32).to_le_bytes();
+            stdin_credit_unacked = 0;
+            push_pty_ipc_frame(&mut tx_buf, EXEC_MSG_STDIN_CREDIT, &credit);
+            did_work = true;
         }
 
         // Read child stdout -> Worker frames when TX buffer has headroom.
@@ -3423,23 +3487,16 @@ fn handle_exec_stream_broker_req(
                 ];
                 let mut nfds = 0usize;
 
-                let mut conn_ev = 0i16;
-                if child_stdin_closed
-                    || pending_in.len().saturating_sub(in_off) < MAX_EXEC_IPC_IN_BUF
-                {
-                    conn_ev |= libc::POLLIN;
-                }
+                let mut conn_ev = libc::POLLIN | POLL_PEER_HUP;
                 if tx_off < tx_buf.len() {
                     conn_ev |= libc::POLLOUT;
                 }
-                if conn_ev != 0 {
-                    pfds[nfds] = libc::pollfd {
-                        fd: conn.as_raw_fd(),
-                        events: conn_ev,
-                        revents: 0,
-                    };
-                    nfds += 1;
-                }
+                pfds[nfds] = libc::pollfd {
+                    fd: conn.as_raw_fd(),
+                    events: conn_ev,
+                    revents: 0,
+                };
+                nfds += 1;
 
                 if !child_stdin_closed && in_off < pending_in.len() {
                     if let Some(fd) = proc.stdin_fd() {
@@ -3478,10 +3535,14 @@ fn handle_exec_stream_broker_req(
                 } else {
                     50
                 };
-                if nfds > 0 {
-                    let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
-                } else {
-                    std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+                let prc =
+                    unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+                if prc > 0
+                    && (pfds[0].revents
+                        & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL | POLL_PEER_HUP))
+                        != 0
+                {
+                    break;
                 }
             }
             #[cfg(not(unix))]
@@ -3816,17 +3877,50 @@ fn handle_pty_broker_req(
         if !did_work {
             #[cfg(unix)]
             {
-                let pty_fd = if !eof_sent && tx_buf.len().saturating_sub(tx_off) < MAX_PTY_IPC_TX_BUF
-                {
-                    Some(proc.raw_fd())
-                } else {
-                    None
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: -1,
+                        events: 0,
+                        revents: 0,
+                    };
+                    2
+                ];
+                let mut conn_ev = POLL_PEER_HUP;
+                if pending_in.len().saturating_sub(in_off) < MAX_PTY_IPC_IN_BUF {
+                    conn_ev |= libc::POLLIN;
+                }
+                if tx_off < tx_buf.len() {
+                    conn_ev |= libc::POLLOUT;
+                }
+                pfds[0] = libc::pollfd {
+                    fd: conn.as_raw_fd(),
+                    events: conn_ev,
+                    revents: 0,
                 };
-                let _ = crate::pty_sys::poll_two(
-                    conn.as_raw_fd(),
-                    pty_fd,
-                    Duration::from_millis(20),
-                );
+                let mut nfds = 1usize;
+                let mut pty_ev = 0i16;
+                if !eof_sent && tx_buf.len().saturating_sub(tx_off) < MAX_PTY_IPC_TX_BUF {
+                    pty_ev |= libc::POLLIN;
+                }
+                if in_off < pending_in.len() {
+                    pty_ev |= libc::POLLOUT;
+                }
+                if pty_ev != 0 {
+                    pfds[1] = libc::pollfd {
+                        fd: proc.raw_fd(),
+                        events: pty_ev,
+                        revents: 0,
+                    };
+                    nfds = 2;
+                }
+                let prc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, 20) };
+                if prc > 0
+                    && (pfds[0].revents
+                        & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL | POLL_PEER_HUP))
+                        != 0
+                {
+                    break;
+                }
             }
             #[cfg(not(unix))]
             {

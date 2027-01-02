@@ -3434,6 +3434,24 @@ fn handle_tcp_client(
                 }
                 return Err(RtErr::V2(Mote2CryptoError::CapabilityDenied));
             }
+            if target_port == 0 {
+                return Err(RtErr::Msg("invalid port 0"));
+            }
+            #[cfg(unix)]
+            if let Err(msg) = crate::pty_sys::validate_rev_fwd_port_policy(
+                unsafe { libc::geteuid() },
+                target_port,
+                link.target_user.as_deref(),
+                allow_root_users,
+            ) {
+                aud.rec("user_denied", msg);
+                let _ = ch.send_frame(&Mote2Frame::ChanClose {
+                    chan_id,
+                    code: POLICY_DENIED_CHAN_CODE,
+                });
+                let _ = ch.conn.flush();
+                return Err(RtErr::Msg(msg));
+            }
             validate_fwd_host(&target_host)?;
             let det = fmt_host_port_plain(&target_host, target_port);
             if !link
@@ -4195,16 +4213,24 @@ fn serve_tcp_mux_session(
                                     overflowed = true;
                                 } else {
                                     ex.pending_stdin.extend_from_slice(&data);
-                                    let (_, drained) = ex.flush_stdin();
+                                    let (_, local_drained) = ex.flush_stdin();
+                                    let credit = match &mut ex.backend {
+                                        ExecBackend::Local(_) => local_drained,
+                                        ExecBackend::Broker(b) => b.take_stdin_credit(),
+                                    };
                                     ex.stdin_credit_unacked =
-                                        ex.stdin_credit_unacked.saturating_add(drained);
+                                        ex.stdin_credit_unacked.saturating_add(credit);
                                 }
                             }
                             if !overflowed && eof {
                                 ex.client_stdin_eof = true;
-                                let (_, drained) = ex.flush_stdin();
+                                let (_, local_drained) = ex.flush_stdin();
+                                let credit = match &mut ex.backend {
+                                    ExecBackend::Local(_) => local_drained,
+                                    ExecBackend::Broker(b) => b.take_stdin_credit(),
+                                };
                                 ex.stdin_credit_unacked =
-                                    ex.stdin_credit_unacked.saturating_add(drained);
+                                    ex.stdin_credit_unacked.saturating_add(credit);
                             }
                         }
                         if overflowed {
@@ -4836,8 +4862,12 @@ fn serve_tcp_mux_session(
         while idx < execs.len() {
             let ex = &mut execs[idx];
             ex.backend.pump();
-            let (stdin_prog, stdin_drained) = ex.flush_stdin();
-            if stdin_prog {
+            let (stdin_prog, local_drained) = ex.flush_stdin();
+            let stdin_drained = match &mut ex.backend {
+                ExecBackend::Local(_) => local_drained,
+                ExecBackend::Broker(b) => b.take_stdin_credit(),
+            };
+            if stdin_prog || stdin_drained > 0 {
                 did_work = true;
             }
             if stdin_drained > 0 {
@@ -5309,23 +5339,26 @@ fn serve_tcp_mux_session(
             #[cfg(unix)]
             {
                 use std::os::fd::AsRawFd;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                const POLL_PEER_HUP: i16 = libc::POLLRDHUP;
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                const POLL_PEER_HUP: i16 = 0;
+
                 let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(
                     1 + execs.len() * 3 + tcp_fwds.len() + agent_fwds.len() * 2,
                 );
-                let mut conn_ev = 0i16;
+                let mut conn_ev = POLL_PEER_HUP;
                 if tx_room_now {
                     conn_ev |= libc::POLLIN;
                 }
                 if tx_off < tx_buf.len() {
                     conn_ev |= libc::POLLOUT;
                 }
-                if conn_ev != 0 {
-                    pfds.push(libc::pollfd {
-                        fd: ch.conn.as_raw_fd(),
-                        events: conn_ev,
-                        revents: 0,
-                    });
-                }
+                pfds.push(libc::pollfd {
+                    fd: ch.conn.as_raw_fd(),
+                    events: conn_ev,
+                    revents: 0,
+                });
                 let tx_room = tx_room_now;
                 for ex in &execs {
                     match &ex.backend {
@@ -5365,7 +5398,8 @@ fn serve_tcp_mux_session(
                             }
                             if b.has_pending_tx()
                                 || (!ex.backend_stdin_closed
-                                    && ex.stdin_off < ex.pending_stdin.len())
+                                    && ex.stdin_off < ex.pending_stdin.len()
+                                    && b.can_accept_stdin())
                             {
                                 bev |= libc::POLLOUT;
                             }
@@ -5401,7 +5435,17 @@ fn serve_tcp_mux_session(
                     ag.sock.push_poll_fds(&mut pfds, tx_room);
                 }
                 let timeout_ms: libc::c_int = if short_wait { 5 } else { 20 };
-                let _ = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+                let prc = unsafe {
+                    libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms)
+                };
+                if prc > 0
+                    && (pfds[0].revents
+                        & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL | POLL_PEER_HUP))
+                        != 0
+                    && (pfds[0].revents & libc::POLLIN) == 0
+                {
+                    break;
+                }
             }
             #[cfg(not(unix))]
             {

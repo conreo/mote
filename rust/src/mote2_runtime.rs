@@ -2505,6 +2505,8 @@ pub(crate) fn serve_tcp_exec_req_with_broker<F: FnOnce()>(
     let mut blob_capture: Option<Vec<u8>> = Some(Vec::new());
     let mut io_chunk = [0u8; MAX_TCP_EXT_DATA];
     let mut rx_tmp = [0u8; 16_384];
+    let mut client_supports_stdin_window = false;
+    let mut stdin_credit_unacked = 0usize;
 
     loop {
         if rev
@@ -2517,12 +2519,14 @@ pub(crate) fn serve_tcp_exec_req_with_broker<F: FnOnce()>(
         backend.pump();
 
         // 1. Flush queued stdin bytes to child/broker non-blockingly.
+        let mut local_drained = 0usize;
         if !backend_stdin_closed {
             while stdin_off < pending_stdin.len() {
                 match backend.write_stdin_nonblocking(&pending_stdin[stdin_off..]) {
                     Ok(0) => break,
                     Ok(n) => {
                         stdin_off += n;
+                        local_drained = local_drained.saturating_add(n);
                         did_work = true;
                     }
                     Err(e) if is_would_block(&e) => break,
@@ -2549,6 +2553,25 @@ pub(crate) fn serve_tcp_exec_req_with_broker<F: FnOnce()>(
                 did_work = true;
             }
         }
+        let credit_drained = match &mut backend {
+            ExecBackend::Local(_) => local_drained,
+            ExecBackend::Broker(b) => b.take_stdin_credit(),
+        };
+        if credit_drained > 0 {
+            did_work = true;
+            stdin_credit_unacked = stdin_credit_unacked.saturating_add(credit_drained);
+        }
+        if client_supports_stdin_window
+            && !backend_stdin_closed
+            && (stdin_credit_unacked >= 16_384
+                || (stdin_credit_unacked > 0 && pending_stdin.is_empty()))
+            && tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_TX_BUF
+        {
+            let credit = (stdin_credit_unacked as u32).to_le_bytes();
+            stdin_credit_unacked = 0;
+            ch.seal_exec_data_into(req_id, STREAM_STDIN, false, &credit, &mut tx_buf)?;
+            did_work = true;
+        }
 
         // 2. Flush encrypted TX packets to client socket non-blockingly.
         match flush_tcp_tx(&mut ch.conn, &mut tx_buf, &mut tx_off) {
@@ -2559,9 +2582,12 @@ pub(crate) fn serve_tcp_exec_req_with_broker<F: FnOnce()>(
             }
         }
 
-        // 3. Read & decode client STDIN frames when stdin queue has headroom (or child stdin closed).
-        let can_accept_stdin =
-            backend_stdin_closed || pending_stdin.len().saturating_sub(stdin_off) < MAX_EXEC_STDIN_BUF;
+        // 3. Read & decode client STDIN/signal frames. When the client opted into STREAM_STDIN
+        // windowing, keep the TCP socket readable (up to the 4x DoS cap) so ExecSignal and TCP
+        // EOF arrive immediately even while child stdin is stalled.
+        let can_accept_stdin = client_supports_stdin_window
+            || backend_stdin_closed
+            || pending_stdin.len().saturating_sub(stdin_off) < MAX_EXEC_STDIN_BUF;
         if !client_disconnected && can_accept_stdin {
             for _ in 0..8 {
                 if ch.pending.len() >= 4 {
@@ -2582,7 +2608,8 @@ pub(crate) fn serve_tcp_exec_req_with_broker<F: FnOnce()>(
                     }
                 }
             }
-            while backend_stdin_closed
+            while client_supports_stdin_window
+                || backend_stdin_closed
                 || pending_stdin.len().saturating_sub(stdin_off) < MAX_EXEC_STDIN_BUF
             {
                 let Some(pkt) = ch.pending.pop_front() else {
@@ -2596,12 +2623,35 @@ pub(crate) fn serve_tcp_exec_req_with_broker<F: FnOnce()>(
                         eof,
                         data,
                     } if rid == req_id => {
+                        if data.is_empty() && !eof && !client_supports_stdin_window {
+                            client_supports_stdin_window = true;
+                            ch.seal_exec_data_into(
+                                req_id,
+                                STREAM_STDIN,
+                                false,
+                                &0u32.to_le_bytes(),
+                                &mut tx_buf,
+                            )?;
+                        }
                         if !data.is_empty() && !backend_stdin_closed && !client_stdin_eof {
+                            if client_supports_stdin_window
+                                && pending_stdin
+                                    .len()
+                                    .saturating_sub(stdin_off)
+                                    .saturating_add(data.len())
+                                    > MAX_EXEC_STDIN_BUF * 4
+                            {
+                                return Err(RtErr::Msg("exec stdin window exceeded"));
+                            }
                             pending_stdin.extend_from_slice(&data);
+                            let mut drained_now = 0usize;
                             while stdin_off < pending_stdin.len() {
                                 match backend.write_stdin_nonblocking(&pending_stdin[stdin_off..]) {
                                     Ok(0) => break,
-                                    Ok(n) => stdin_off += n,
+                                    Ok(n) => {
+                                        stdin_off += n;
+                                        drained_now = drained_now.saturating_add(n);
+                                    }
                                     Err(e) if is_would_block(&e) => break,
                                     Err(_) => {
                                         backend.close_stdin();
@@ -2612,6 +2662,11 @@ pub(crate) fn serve_tcp_exec_req_with_broker<F: FnOnce()>(
                                     }
                                 }
                             }
+                            let c_now = match &mut backend {
+                                ExecBackend::Local(_) => drained_now,
+                                ExecBackend::Broker(b) => b.take_stdin_credit(),
+                            };
+                            stdin_credit_unacked = stdin_credit_unacked.saturating_add(c_now);
                             if stdin_off == pending_stdin.len() {
                                 pending_stdin.clear();
                                 stdin_off = 0;
@@ -2752,7 +2807,8 @@ pub(crate) fn serve_tcp_exec_req_with_broker<F: FnOnce()>(
         }
 
         let has_ready_pending = !ch.pending.is_empty()
-            && (backend_stdin_closed
+            && (client_supports_stdin_window
+                || backend_stdin_closed
                 || pending_stdin.len().saturating_sub(stdin_off) < MAX_EXEC_STDIN_BUF);
         let has_ready_out = backend.has_buffered_output()
             && tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_TX_BUF;
@@ -2770,8 +2826,14 @@ pub(crate) fn serve_tcp_exec_req_with_broker<F: FnOnce()>(
                 ];
                 let mut nfds = 0usize;
 
-                let mut conn_ev = 0i16;
-                if backend_stdin_closed
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                const POLL_PEER_HUP: i16 = libc::POLLRDHUP;
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                const POLL_PEER_HUP: i16 = 0;
+
+                let mut conn_ev = POLL_PEER_HUP;
+                if client_supports_stdin_window
+                    || backend_stdin_closed
                     || pending_stdin.len().saturating_sub(stdin_off) < MAX_EXEC_STDIN_BUF
                 {
                     conn_ev |= libc::POLLIN;
@@ -2779,14 +2841,12 @@ pub(crate) fn serve_tcp_exec_req_with_broker<F: FnOnce()>(
                 if tx_off < tx_buf.len() {
                     conn_ev |= libc::POLLOUT;
                 }
-                if conn_ev != 0 {
-                    pfds[nfds] = libc::pollfd {
-                        fd: ch.conn.as_raw_fd(),
-                        events: conn_ev,
-                        revents: 0,
-                    };
-                    nfds += 1;
-                }
+                pfds[nfds] = libc::pollfd {
+                    fd: ch.conn.as_raw_fd(),
+                    events: conn_ev,
+                    revents: 0,
+                };
+                nfds += 1;
 
                 let tx_room = tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_TX_BUF;
                 match &backend {
@@ -2828,7 +2888,9 @@ pub(crate) fn serve_tcp_exec_req_with_broker<F: FnOnce()>(
                             b_ev |= libc::POLLIN;
                         }
                         if b.has_pending_tx()
-                            || (!backend_stdin_closed && stdin_off < pending_stdin.len())
+                            || (!backend_stdin_closed
+                                && stdin_off < pending_stdin.len()
+                                && b.can_accept_stdin())
                         {
                             b_ev |= libc::POLLOUT;
                         }
@@ -2848,10 +2910,14 @@ pub(crate) fn serve_tcp_exec_req_with_broker<F: FnOnce()>(
                 } else {
                     50
                 };
-                if nfds > 0 {
-                    let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
-                } else {
-                    std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+                let prc =
+                    unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+                if prc > 0
+                    && (pfds[0].revents
+                        & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL | POLL_PEER_HUP))
+                        != 0
+                {
+                    return Ok(Vec::new());
                 }
             }
             #[cfg(not(unix))]
@@ -3337,10 +3403,19 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
 
     let mut sig_guard = ExecSignalGuard::install();
 
+    enum StdinWindowState {
+        Probing { sent_at: Instant, in_flight: usize },
+        Active { window: usize },
+        Legacy,
+    }
+
     let mut tx_buf: Vec<u8> = Vec::with_capacity(32_768);
     let mut tx_off = 0usize;
     let mut tx_closed = false;
     let mut stdin_eof = false;
+    let mut win_state = StdinWindowState::Legacy;
+    let mut pending_chunk: Option<(Vec<u8>, usize)> = None;
+    let mut pending_chan_eof = false;
 
     ch.seal_frame_into(
         &Mote2Frame::ExecReq {
@@ -3353,6 +3428,15 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
     if matches!(stdin_src, ClientStdinSrc::Empty) {
         ch.seal_exec_data_into(1, STREAM_STDIN, true, &[], &mut tx_buf)?;
         stdin_eof = true;
+    } else {
+        // 0-byte non-EOF STREAM_STDIN probe: backward-compatible no-op on legacy servers,
+        // opts into real child-pipe credit windowing on servers that support it so TCP
+        // buffers never saturate on stalled stdin (keeping SIGINT and SIGKILL instant).
+        ch.seal_exec_data_into(1, STREAM_STDIN, false, &[], &mut tx_buf)?;
+        win_state = StdinWindowState::Probing {
+            sent_at: Instant::now(),
+            in_flight: 0,
+        };
     }
     if flush_tcp_tx(&mut ch.conn, &mut tx_buf, &mut tx_off).is_err() {
         tx_closed = true;
@@ -3364,6 +3448,15 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
     let mut rx_tmp = [0u8; 16_384];
     loop {
         let mut did_work = false;
+
+        // If probing a legacy server that never ACKs STREAM_STDIN windowing, fall back
+        // to unwindowed TCP streaming after 250ms once the initial 64 KiB is in flight.
+        if let StdinWindowState::Probing { sent_at, in_flight } = win_state {
+            if in_flight >= MAX_EXEC_STDIN_BUF && sent_at.elapsed() >= Duration::from_millis(250) {
+                win_state = StdinWindowState::Legacy;
+                did_work = true;
+            }
+        }
 
         // 0. Forward local SIGINT / SIGTERM as encrypted V2_FRAME_EXEC_SIGNAL (2nd press force-exits).
         if let Some(action) = sig_guard.poll() {
@@ -3389,7 +3482,26 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
             }
         }
 
-        // 1. Pull available stdin chunks into bounded encrypted TX buffer.
+        let win_budget = |st: &StdinWindowState| -> usize {
+            match *st {
+                StdinWindowState::Probing { in_flight, .. } => {
+                    MAX_EXEC_STDIN_BUF.saturating_sub(in_flight)
+                }
+                StdinWindowState::Active { window } => window,
+                StdinWindowState::Legacy => MAX_TCP_EXT_DATA,
+            }
+        };
+        let consume_win = |st: &mut StdinWindowState, n: usize| match st {
+            StdinWindowState::Probing { in_flight, .. } => {
+                *in_flight = in_flight.saturating_add(n);
+            }
+            StdinWindowState::Active { window } => {
+                *window = window.saturating_sub(n);
+            }
+            StdinWindowState::Legacy => {}
+        };
+
+        // 1. Pull available stdin chunks into bounded encrypted TX buffer (respecting stdin window).
         if !stdin_eof && !tx_closed && tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_TX_BUF {
             match &mut stdin_src {
                 ClientStdinSrc::Empty => {
@@ -3399,10 +3511,11 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
                 }
                 ClientStdinSrc::Slice { data, off } => {
                     for _ in 0..8 {
-                        if tx_buf.len().saturating_sub(tx_off) >= MAX_EXEC_TX_BUF {
+                        let avail_w = win_budget(&win_state);
+                        if avail_w == 0 || tx_buf.len().saturating_sub(tx_off) >= MAX_EXEC_TX_BUF {
                             break;
                         }
-                        let take = (data.len() - *off).min(MAX_TCP_EXT_DATA);
+                        let take = (data.len() - *off).min(MAX_TCP_EXT_DATA).min(avail_w);
                         let eof = *off + take >= data.len();
                         ch.seal_exec_data_into(
                             1,
@@ -3412,6 +3525,7 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
                             &mut tx_buf,
                         )?;
                         *off += take;
+                        consume_win(&mut win_state, take);
                         did_work = true;
                         if eof {
                             stdin_eof = true;
@@ -3433,20 +3547,53 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
                         if tx_buf.len().saturating_sub(tx_off) >= MAX_EXEC_TX_BUF {
                             break;
                         }
-                        match rx.try_recv() {
-                            Ok(StdinChunkMsg::Data(buf)) => {
-                                ch.seal_exec_data_into(1, STREAM_STDIN, false, &buf, &mut tx_buf)?;
-                                let _ = pool_tx.try_send(buf);
-                                did_work = true;
-                            }
-                            Ok(StdinChunkMsg::Eof | StdinChunkMsg::Err)
-                            | Err(mpsc::TryRecvError::Disconnected) => {
-                                ch.seal_exec_data_into(1, STREAM_STDIN, true, &[], &mut tx_buf)?;
-                                stdin_eof = true;
-                                did_work = true;
+                        if pending_chunk.is_none() && !pending_chan_eof {
+                            if win_budget(&win_state) == 0 {
                                 break;
                             }
-                            Err(mpsc::TryRecvError::Empty) => break,
+                            match rx.try_recv() {
+                                Ok(StdinChunkMsg::Data(buf)) => {
+                                    if !buf.is_empty() {
+                                        pending_chunk = Some((buf, 0));
+                                    } else {
+                                        let _ = pool_tx.try_send(buf);
+                                    }
+                                }
+                                Ok(StdinChunkMsg::Eof | StdinChunkMsg::Err)
+                                | Err(mpsc::TryRecvError::Disconnected) => {
+                                    pending_chan_eof = true;
+                                }
+                                Err(mpsc::TryRecvError::Empty) => break,
+                            }
+                        }
+                        if let Some((buf, mut off)) = pending_chunk.take() {
+                            let avail_w = win_budget(&win_state);
+                            if avail_w == 0 {
+                                pending_chunk = Some((buf, off));
+                                break;
+                            }
+                            let take = (buf.len() - off).min(MAX_TCP_EXT_DATA).min(avail_w);
+                            ch.seal_exec_data_into(
+                                1,
+                                STREAM_STDIN,
+                                false,
+                                &buf[off..off + take],
+                                &mut tx_buf,
+                            )?;
+                            off += take;
+                            consume_win(&mut win_state, take);
+                            did_work = true;
+                            if off < buf.len() {
+                                pending_chunk = Some((buf, off));
+                                break;
+                            } else {
+                                let _ = pool_tx.try_send(buf);
+                            }
+                        } else if pending_chan_eof {
+                            ch.seal_exec_data_into(1, STREAM_STDIN, true, &[], &mut tx_buf)?;
+                            stdin_eof = true;
+                            did_work = true;
+                            break;
                         }
                     }
                 }
@@ -3521,6 +3668,25 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
                         err_dirty = true;
                     }
                 }
+                Mote2Frame::ExecData {
+                    req_id: 1,
+                    stream: STREAM_STDIN,
+                    data,
+                    ..
+                } if data.len() == 4 => {
+                    let credit = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+                    win_state = match win_state {
+                        StdinWindowState::Probing { in_flight, .. } => StdinWindowState::Active {
+                            window: MAX_EXEC_STDIN_BUF
+                                .saturating_sub(in_flight)
+                                .saturating_add(credit),
+                        },
+                        StdinWindowState::Active { window } => StdinWindowState::Active {
+                            window: window.saturating_add(credit),
+                        },
+                        StdinWindowState::Legacy => StdinWindowState::Legacy,
+                    };
+                }
                 Mote2Frame::ExecExit {
                     req_id: 1,
                     exit_code,
@@ -3549,7 +3715,9 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
         // 5. Wait efficiently for socket readability/writability or new stdin bytes.
         let tx_has_room = !stdin_eof
             && !tx_closed
-            && tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_TX_BUF;
+            && tx_buf.len().saturating_sub(tx_off) < MAX_EXEC_TX_BUF
+            && win_budget(&win_state) > 0
+            && pending_chunk.is_none();
         if !did_work {
             #[cfg(unix)]
             {
@@ -3585,7 +3753,12 @@ fn run_mote2_tcp_exec_client_duplex<W1: Write, W2: Write>(
                         nfds = 2;
                     }
                 }
-                let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 50) };
+                let poll_ms = if matches!(win_state, StdinWindowState::Probing { .. }) {
+                    25
+                } else {
+                    50
+                };
+                let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, poll_ms) };
             }
             #[cfg(not(unix))]
             {

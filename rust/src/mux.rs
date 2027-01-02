@@ -93,7 +93,7 @@ const MTMX_TAG_STDERR: u8 = 0x82;
 #[cfg(unix)]
 const MTMX_TAG_EXIT: u8 = 0x83;
 #[cfg(unix)]
-const MTMX_TAG_STDIN_WINDOW: u8 = 0x87;
+const MTMX_TAG_STDIN_WINDOW: u8 = 0x89;
 #[cfg(unix)]
 const MTMX_TAG_ERR: u8 = 0x84;
 #[cfg(unix)]

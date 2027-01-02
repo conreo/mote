@@ -1332,12 +1332,43 @@ pub fn validate_root_exec_target(
     Ok(())
 }
 
+/// Fail-closed root and privileged-port gate for reverse TCP port forwarding (`CHAN_KIND_REV_FWD`).
+///
+/// - Always rejects `target_port == 0` (matching `CHAN_KIND_TCP_FWD`).
+/// - When running as UID 0 (`euid == 0`):
+///   - Enforces `validate_root_exec_target(euid, target_user, allow_root_users)` so an unbound key
+///     cannot bind reverse listeners without `--allow-root-users`.
+///   - Rejects privileged ports (`1..1024`) unless `allow_root_users` is enabled AND `target_user`
+///     is either `None` (root) or `Some("root")`, preventing a non-root `user=<account>` key from
+///     exercising the daemon's `CAP_NET_BIND_SERVICE` privilege.
+pub fn validate_rev_fwd_port_policy(
+    euid: u32,
+    target_port: u16,
+    target_user: Option<&str>,
+    allow_root_users: bool,
+) -> Result<(), &'static str> {
+    if target_port == 0 {
+        return Err("invalid port 0");
+    }
+    validate_root_exec_target(euid, target_user, allow_root_users)?;
+    if euid == 0 && target_port < 1024 {
+        let root_target = target_user.is_none_or(|u| u == "root");
+        if !allow_root_users || !root_target {
+            return Err(
+                "target user cannot bind privileged reverse-forward port (<1024) as root daemon",
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Returns true if an error message represents a fail-closed `user=<target>` isolation denial.
 pub fn is_user_denied_err(msg: &str) -> bool {
     msg.contains("target user '")
         || msg.contains("unknown target user '")
         || msg.contains("invalid target user '")
         || msg.contains("root daemon requires explicit non-root target user")
+        || msg.contains("cannot bind privileged reverse-forward port")
 }
 
 pub fn default_shell() -> &'static str {
