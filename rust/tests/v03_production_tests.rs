@@ -60,31 +60,19 @@ fn unique_tmp_dir(tag: &str) -> PathBuf {
 fn next_test_port() -> u16 {
     use std::sync::atomic::AtomicU16;
     static CURSOR: AtomicU16 = AtomicU16::new(0);
-    let base = 24_000u16 + ((std::process::id() as u16) % 10_000);
-    let off = CURSOR.fetch_add(1, Ordering::Relaxed) % 20_000;
-    base.wrapping_add(off)
+    // Stay strictly below Linux's default ephemeral range (32768..60999) and avoid
+    // binding/dropping temporary TcpListeners while parallel test threads fork().
+    let base = 24_200u16 + ((std::process::id() as u16 % 64) * 120);
+    let off = CURSOR.fetch_add(1, Ordering::Relaxed) % 120;
+    base + off
 }
 
 fn free_tcp_addr() -> SocketAddr {
-    for _ in 0..512 {
-        let port = next_test_port();
-        if let Ok(l) = TcpListener::bind(("127.0.0.1", port)) {
-            return l.local_addr().unwrap();
-        }
-    }
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind tcp 0");
-    l.local_addr().unwrap()
+    SocketAddr::from(([127, 0, 0, 1], next_test_port()))
 }
 
 fn free_udp_addr() -> SocketAddr {
-    for _ in 0..512 {
-        let port = next_test_port();
-        if let Ok(s) = UdpSocket::bind(("127.0.0.1", port)) {
-            return s.local_addr().unwrap();
-        }
-    }
-    let s = UdpSocket::bind("127.0.0.1:0").expect("bind udp 0");
-    s.local_addr().unwrap()
+    SocketAddr::from(([127, 0, 0, 1], next_test_port()))
 }
 
 fn wait_tcp_ready(addr: SocketAddr) {
