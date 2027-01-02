@@ -93,6 +93,8 @@ const MTMX_TAG_STDERR: u8 = 0x82;
 #[cfg(unix)]
 const MTMX_TAG_EXIT: u8 = 0x83;
 #[cfg(unix)]
+const MTMX_TAG_STDIN_WINDOW: u8 = 0x87;
+#[cfg(unix)]
 const MTMX_TAG_ERR: u8 = 0x84;
 #[cfg(unix)]
 const MTMX_TAG_AGENT_REQ: u8 = 0x85;
@@ -870,6 +872,7 @@ mod unix_imp {
                                 let tag = match stream {
                                     STREAM_STDOUT => MTMX_TAG_STDOUT,
                                     STREAM_STDERR => MTMX_TAG_STDERR,
+                                    STREAM_STDIN if data.len() == 4 => MTMX_TAG_STDIN_WINDOW,
                                     _ => continue,
                                 };
                                 cli.queue_frame(tag, &data);
@@ -1464,6 +1467,17 @@ mod unix_imp {
                             }
                             _ => {}
                         }
+                    } else {
+                        // Graceful half-close + non-blocking drain prevents ECONNRESET when
+                        // a fast command exits while the client's MTMX_TAG_STDIN_EOF is in flight.
+                        let _ = cli.stream.shutdown(std::net::Shutdown::Write);
+                        let mut drain = [0u8; 256];
+                        for _ in 0..4 {
+                            match cli.stream.read(&mut drain) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => continue,
+                            }
+                        }
                     }
                     clients.swap_remove(cidx);
                     last_active = Instant::now();
@@ -1679,6 +1693,8 @@ mod unix_imp {
         let mut rx_buf: Vec<u8> = Vec::with_capacity(16_384);
         let mut rx_off = 0usize;
         let mut stdin_eof = stdin_rx.is_none();
+        let mut stdin_window: usize = 65_536;
+        let mut pending_stdin: Option<(Vec<u8>, usize)> = None;
         if stdin_eof {
             push_mtmx_frame(&mut tx_buf, MTMX_TAG_STDIN_EOF, &[]);
         }
@@ -1703,21 +1719,46 @@ mod unix_imp {
                 }
             }
 
-            if !stdin_eof && tx_buf.len().saturating_sub(tx_off) < MTMX_MAX_LOCAL_TX_BUF {
-                if let Some(ref rx) = stdin_rx {
-                    for _ in 0..8 {
-                        match rx.try_recv() {
-                            Ok(StdinMsg::Data(chunk)) => {
-                                push_mtmx_frame(&mut tx_buf, MTMX_TAG_STDIN, &chunk);
-                                did_work = true;
+            if !stdin_eof
+                && stdin_window > 0
+                && tx_buf.len().saturating_sub(tx_off) < MTMX_MAX_LOCAL_TX_BUF
+            {
+                for _ in 0..8 {
+                    if stdin_window == 0
+                        || tx_buf.len().saturating_sub(tx_off) >= MTMX_MAX_LOCAL_TX_BUF
+                    {
+                        break;
+                    }
+                    if pending_stdin.is_none() {
+                        if let Some(ref rx) = stdin_rx {
+                            match rx.try_recv() {
+                                Ok(StdinMsg::Data(chunk)) if !chunk.is_empty() => {
+                                    pending_stdin = Some((chunk, 0));
+                                }
+                                Ok(StdinMsg::Data(_)) => continue,
+                                Ok(StdinMsg::Eof) | Err(mpsc::TryRecvError::Disconnected) => {
+                                    push_mtmx_frame(&mut tx_buf, MTMX_TAG_STDIN_EOF, &[]);
+                                    stdin_eof = true;
+                                    did_work = true;
+                                    break;
+                                }
+                                Err(mpsc::TryRecvError::Empty) => break,
                             }
-                            Ok(StdinMsg::Eof) | Err(mpsc::TryRecvError::Disconnected) => {
-                                push_mtmx_frame(&mut tx_buf, MTMX_TAG_STDIN_EOF, &[]);
-                                stdin_eof = true;
-                                did_work = true;
-                                break;
-                            }
-                            Err(mpsc::TryRecvError::Empty) => break,
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some((buf, off)) = pending_stdin.as_mut() {
+                        let avail = buf.len().saturating_sub(*off);
+                        let take = avail.min(stdin_window).min(MAX_TCP_EXT_DATA);
+                        if take > 0 {
+                            push_mtmx_frame(&mut tx_buf, MTMX_TAG_STDIN, &buf[*off..*off + take]);
+                            *off += take;
+                            stdin_window -= take;
+                            did_work = true;
+                        }
+                        if *off >= buf.len() {
+                            pending_stdin = None;
                         }
                     }
                 }
@@ -1744,6 +1785,7 @@ mod unix_imp {
             }
 
             let mut eof = false;
+            let mut read_err: Option<io::Error> = None;
             for _ in 0..8 {
                 match stream.read(&mut tmp) {
                     Ok(0) => {
@@ -1756,7 +1798,10 @@ mod unix_imp {
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) if is_would_block(&e) => break,
-                    Err(e) => return Err(format!("mux read error: {e}")),
+                    Err(e) => {
+                        read_err = Some(e);
+                        break;
+                    }
                 }
             }
 
@@ -1790,6 +1835,12 @@ mod unix_imp {
                             .write_all(&rx_buf[start..end])
                             .map_err(|e| format!("stderr write failed: {e}"))?;
                         err_dirty = true;
+                    }
+                    MTMX_TAG_STDIN_WINDOW if plen == 4 => {
+                        let credit =
+                            u32::from_le_bytes(rx_buf[start..end].try_into().unwrap()) as usize;
+                        stdin_window = stdin_window.saturating_add(credit);
+                        did_work = true;
                     }
                     MTMX_TAG_EXIT if plen == 4 => {
                         let code =
@@ -1842,6 +1893,9 @@ mod unix_imp {
                 err_io
                     .flush()
                     .map_err(|e| format!("stderr flush failed: {e}"))?;
+            }
+            if let Some(e) = read_err {
+                return Err(format!("mux read error: {e}"));
             }
             if eof {
                 return Err("ControlMaster closed connection before command exit".into());

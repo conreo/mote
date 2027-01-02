@@ -513,7 +513,9 @@ mod remote_sock_imp {
     /// Automatically removes `agent.sock` and the parent directory on `Drop`.
     pub(crate) struct RemoteAgentSocket {
         dir_path: PathBuf,
-        sock_path: PathBuf,
+        dir_fd: RawFd,
+        dir_dev: u64,
+        dir_ino: u64,
         sock_path_str: String,
         listener: UnixListener,
         allowed_uid: libc::uid_t,
@@ -528,6 +530,9 @@ mod remote_sock_imp {
             target_user: Option<&str>,
             allow_root_users: bool,
         ) -> Result<Self, RtErr> {
+            let euid = unsafe { libc::geteuid() };
+            crate::pty_sys::validate_root_exec_target(euid, target_user, allow_root_users)
+                .map_err(RtErr::Msg)?;
             let mut switch_ids: Option<(libc::uid_t, libc::gid_t)> = None;
             let allowed_uid = if let Some(u) = target_user {
                 let creds = crate::pty_sys::resolve_target_user_creds(u, allow_root_users)
@@ -537,16 +542,19 @@ mod remote_sock_imp {
                 }
                 creds.uid
             } else {
-                unsafe { libc::geteuid() }
+                euid
             };
 
-            let base_tmp = std::env::temp_dir();
-            let base_dir: PathBuf =
+            let base_dir: PathBuf = if euid == 0 && switch_ids.is_some() {
+                PathBuf::from("/tmp")
+            } else {
+                let base_tmp = std::env::temp_dir();
                 if base_tmp.as_os_str().as_bytes().len() + 34 <= 100 {
                     base_tmp
                 } else {
                     PathBuf::from("/tmp")
-                };
+                }
+            };
 
             let mut dir_path = PathBuf::new();
             let mut created = false;
@@ -577,12 +585,14 @@ mod remote_sock_imp {
                 }
             };
 
-            let setup_res: Result<UnixListener, RtErr> = (|| {
-                struct DirFdGuard(RawFd);
+            let setup_res: Result<(UnixListener, RawFd, u64, u64), RtErr> = (|| {
+                struct DirFdGuard(Option<RawFd>);
                 impl Drop for DirFdGuard {
                     fn drop(&mut self) {
-                        unsafe {
-                            libc::close(self.0);
+                        if let Some(fd) = self.0.take() {
+                            unsafe {
+                                libc::close(fd);
+                            }
                         }
                     }
                 }
@@ -590,7 +600,7 @@ mod remote_sock_imp {
                 let c_dir = CString::new(dir_path.as_os_str().as_bytes())
                     .map_err(|_| RtErr::Msg("invalid agent dir path"))?;
                 // Open the private 0700 directory without following symlinks while still owned
-                // by the daemon, so subsequent fchownat/fchown operate exclusively on this inode.
+                // by the daemon, so fchownat/fchown/unlinkat operate exclusively on this inode.
                 let dir_fd = unsafe {
                     libc::open(
                         c_dir.as_ptr(),
@@ -603,9 +613,18 @@ mod remote_sock_imp {
                         io::Error::last_os_error(),
                     ));
                 }
-                let dir_fd_guard = DirFdGuard(dir_fd);
+                let mut dir_fd_guard = DirFdGuard(Some(dir_fd));
+                let mut dst: libc::stat = unsafe { core::mem::zeroed() };
+                if unsafe { libc::fstat(dir_fd, &mut dst) } != 0 {
+                    return Err(RtErr::Io(
+                        "fstat private remote agent dir",
+                        io::Error::last_os_error(),
+                    ));
+                }
+                let dir_dev = dst.st_dev as u64;
+                let dir_ino = dst.st_ino as u64;
 
-                if unsafe { libc::fchmod(dir_fd_guard.0, 0o700 as libc::mode_t) } != 0 {
+                if unsafe { libc::fchmod(dir_fd, 0o700 as libc::mode_t) } != 0 {
                     return Err(RtErr::Io(
                         "fchmod agent dir 0700",
                         io::Error::last_os_error(),
@@ -616,11 +635,11 @@ mod remote_sock_imp {
                 fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))
                     .map_err(|e| RtErr::Io("chmod remote agent.sock 0600", e))?;
                 if let Some((uid, gid)) = switch_ids {
-                    // 1. Chown agent.sock WITHOUT following symlinks while dir_path is still
+                    // 1. Chown agent.sock WITHOUT following symlinks while dir_fd is still
                     //    0700 owned by the daemon (target_user cannot race/replace agent.sock).
                     if unsafe {
                         libc::fchownat(
-                            dir_fd_guard.0,
+                            dir_fd,
                             c"agent.sock".as_ptr(),
                             uid,
                             gid,
@@ -633,10 +652,13 @@ mod remote_sock_imp {
                             io::Error::last_os_error(),
                         ));
                     }
-                    // 2. Only after agent.sock is chowned, transfer ownership of dir_fd itself.
-                    if unsafe { libc::fchown(dir_fd_guard.0, uid, gid) } != 0 {
+                    // 2. Keep dir_fd owned by root:gid mode 0710 so target_user can traverse
+                    //    and connect to agent.sock, but CANNOT rename dir_path or replace files.
+                    if unsafe { libc::fchown(dir_fd, 0, gid) } != 0
+                        || unsafe { libc::fchmod(dir_fd, 0o710 as libc::mode_t) } != 0
+                    {
                         return Err(RtErr::Io(
-                            "fchown remote agent dir",
+                            "fchown/fchmod remote agent dir",
                             io::Error::last_os_error(),
                         ));
                     }
@@ -650,13 +672,16 @@ mod remote_sock_imp {
                 listener
                     .set_nonblocking(true)
                     .map_err(|e| RtErr::Io("agent.sock nonblocking", e))?;
-                Ok(listener)
+                let kept_fd = dir_fd_guard.0.take().unwrap();
+                Ok((listener, kept_fd, dir_dev, dir_ino))
             })();
 
             match setup_res {
-                Ok(listener) => Ok(Self {
+                Ok((listener, dir_fd, dir_dev, dir_ino)) => Ok(Self {
                     dir_path,
-                    sock_path,
+                    dir_fd,
+                    dir_dev,
+                    dir_ino,
                     sock_path_str,
                     listener,
                     allowed_uid,
@@ -810,8 +835,22 @@ mod remote_sock_imp {
     impl Drop for RemoteAgentSocket {
         fn drop(&mut self) {
             self.conns.clear();
-            let _ = fs::remove_file(&self.sock_path);
-            let _ = fs::remove_dir(&self.dir_path);
+            unsafe {
+                // Unlink agent.sock strictly relative to the pinned dir_fd (never follows
+                // symlink redirection of dir_path).
+                let _ = libc::unlinkat(self.dir_fd, c"agent.sock".as_ptr(), 0);
+                if let Ok(c_dir) = CString::new(self.dir_path.as_os_str().as_bytes()) {
+                    let mut st: libc::stat = core::mem::zeroed();
+                    if libc::lstat(c_dir.as_ptr(), &mut st) == 0
+                        && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                        && (st.st_dev as u64) == self.dir_dev
+                        && (st.st_ino as u64) == self.dir_ino
+                    {
+                        let _ = libc::rmdir(c_dir.as_ptr());
+                    }
+                }
+                libc::close(self.dir_fd);
+            }
         }
     }
 }
@@ -1383,6 +1422,8 @@ where
     let mut proxy = ClientAgentProxy::new(local_agent_sock.to_owned(), max_signs);
     let mut rx_tmp = [0u8; 16_384];
     let mut exit_code_res: Option<u8> = None;
+    let mut stdin_window: usize = 65_536;
+    let mut pending_stdin: Option<(Vec<u8>, usize)> = None;
 
     loop {
         let mut did_work = false;
@@ -1408,21 +1449,47 @@ where
             }
         }
 
-        if !stdin_eof && tx_buf.len().saturating_sub(tx_off) < MAX_CLIENT_EXEC_TX_BUF {
-            if let Some(ref rx) = stdin_rx {
-                for _ in 0..8 {
-                    match rx.try_recv() {
-                        Ok(StdinMsg::Data(chunk)) => {
-                            ch.seal_exec_data_into(1, STREAM_STDIN, false, &chunk, &mut tx_buf)?;
-                            did_work = true;
+        if !stdin_eof && stdin_window > 0 && tx_buf.len().saturating_sub(tx_off) < MAX_CLIENT_EXEC_TX_BUF {
+            for _ in 0..8 {
+                if stdin_window == 0 || tx_buf.len().saturating_sub(tx_off) >= MAX_CLIENT_EXEC_TX_BUF {
+                    break;
+                }
+                if pending_stdin.is_none() {
+                    if let Some(ref rx) = stdin_rx {
+                        match rx.try_recv() {
+                            Ok(StdinMsg::Data(chunk)) if !chunk.is_empty() => {
+                                pending_stdin = Some((chunk, 0));
+                            }
+                            Ok(StdinMsg::Data(_)) => continue,
+                            Ok(StdinMsg::Eof) | Err(mpsc::TryRecvError::Disconnected) => {
+                                ch.seal_exec_data_into(1, STREAM_STDIN, true, &[], &mut tx_buf)?;
+                                stdin_eof = true;
+                                did_work = true;
+                                break;
+                            }
+                            Err(mpsc::TryRecvError::Empty) => break,
                         }
-                        Ok(StdinMsg::Eof) | Err(mpsc::TryRecvError::Disconnected) => {
-                            ch.seal_exec_data_into(1, STREAM_STDIN, true, &[], &mut tx_buf)?;
-                            stdin_eof = true;
-                            did_work = true;
-                            break;
-                        }
-                        Err(mpsc::TryRecvError::Empty) => break,
+                    } else {
+                        break;
+                    }
+                }
+                if let Some((buf, off)) = pending_stdin.as_mut() {
+                    let avail = buf.len().saturating_sub(*off);
+                    let take = avail.min(stdin_window).min(MAX_TCP_EXT_DATA);
+                    if take > 0 {
+                        ch.seal_exec_data_into(
+                            1,
+                            STREAM_STDIN,
+                            false,
+                            &buf[*off..*off + take],
+                            &mut tx_buf,
+                        )?;
+                        *off += take;
+                        stdin_window -= take;
+                        did_work = true;
+                    }
+                    if *off >= buf.len() {
+                        pending_stdin = None;
                     }
                 }
             }
@@ -1450,6 +1517,15 @@ where
         while let Some(pkt) = ch.pending.pop_front() {
             did_work = true;
             match ch.open_pkt(&pkt)? {
+                Mote2Frame::ExecData {
+                    req_id: 1,
+                    stream: STREAM_STDIN,
+                    eof: false,
+                    data,
+                } if data.len() == 4 => {
+                    let credit = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+                    stdin_window = stdin_window.saturating_add(credit);
+                }
                 Mote2Frame::ExecData {
                     req_id: 1,
                     stream: STREAM_STDOUT,

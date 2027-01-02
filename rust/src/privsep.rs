@@ -1420,13 +1420,32 @@ fn lookup_broker_unix_path(addr: SocketAddr) -> Option<PathBuf> {
 struct UnixBrokerDirGuard {
     dir_path: PathBuf,
     sock_path: PathBuf,
+    dir_fd: std::os::fd::RawFd,
+    dir_dev: u64,
+    dir_ino: u64,
 }
 
 #[cfg(unix)]
 impl Drop for UnixBrokerDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.sock_path);
-        let _ = fs::remove_dir(&self.dir_path);
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        unsafe {
+            // Unlink b.sock strictly relative to the pinned directory FD (never follows
+            // symlink replacements of dir_path).
+            let _ = libc::unlinkat(self.dir_fd, c"b.sock".as_ptr(), 0);
+            if let Ok(c_dir) = CString::new(self.dir_path.as_os_str().as_bytes()) {
+                let mut st: libc::stat = core::mem::zeroed();
+                if libc::lstat(c_dir.as_ptr(), &mut st) == 0
+                    && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                    && (st.st_dev as u64) == self.dir_dev
+                    && (st.st_ino as u64) == self.dir_ino
+                {
+                    let _ = libc::rmdir(c_dir.as_ptr());
+                }
+            }
+            libc::close(self.dir_fd);
+        }
     }
 }
 
@@ -1496,21 +1515,26 @@ fn create_private_unix_broker_listener(
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+    let euid = unsafe { libc::geteuid() };
     let base = {
-        let d = std::env::temp_dir();
         #[cfg(not(target_os = "android"))]
-        if d.as_os_str().as_bytes().len() > 60 {
+        if euid == 0 && worker_uid_gid.is_some_and(|(wuid, _)| wuid != 0) {
+            // Avoid a root-only 0700 $TMPDIR (e.g. pam_tmpdir) blocking --worker-user traversal.
             PathBuf::from("/tmp")
         } else {
-            d
+            let d = std::env::temp_dir();
+            if d.as_os_str().as_bytes().len() > 60 {
+                PathBuf::from("/tmp")
+            } else {
+                d
+            }
         }
         #[cfg(target_os = "android")]
         {
-            d
+            std::env::temp_dir()
         }
     };
 
-    let euid = unsafe { libc::geteuid() };
     let mut created_dir: Option<(PathBuf, CString)> = None;
     for _ in 0..8 {
         let rand = random_bytes::<8>()?;
@@ -1540,21 +1564,47 @@ fn create_private_unix_broker_listener(
     let Some((dir_path, dir_c)) = created_dir else {
         return Err(RtErr::Msg("failed to allocate unique privsep broker temp dir"));
     };
+    let dir_fd = unsafe {
+        libc::open(
+            dir_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        let _ = fs::remove_dir(&dir_path);
+        return Err(RtErr::Io(
+            "privsep broker open dir",
+            io::Error::last_os_error(),
+        ));
+    }
+    let mut dst: libc::stat = unsafe { core::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd, &mut dst) } != 0 {
+        unsafe { libc::close(dir_fd) };
+        let _ = fs::remove_dir(&dir_path);
+        return Err(RtErr::Io(
+            "privsep broker fstat dir",
+            io::Error::last_os_error(),
+        ));
+    }
     let sock_path = dir_path.join("b.sock");
     let guard = UnixBrokerDirGuard {
         dir_path: dir_path.clone(),
         sock_path: sock_path.clone(),
+        dir_fd,
+        dir_dev: dst.st_dev as u64,
+        dir_ino: dst.st_ino as u64,
     };
 
-    if unsafe { libc::chmod(dir_c.as_ptr(), 0o700) } != 0 {
-        return Err(RtErr::Io("privsep broker dir chmod", io::Error::last_os_error()));
+    if unsafe { libc::fchmod(guard.dir_fd, 0o700 as libc::mode_t) } != 0 {
+        return Err(RtErr::Io(
+            "privsep broker dir fchmod",
+            io::Error::last_os_error(),
+        ));
     }
-    let dmeta = fs::symlink_metadata(&dir_path)
-        .map_err(|e| RtErr::Io("privsep broker dir stat", e))?;
-    if dmeta.file_type().is_symlink()
-        || !dmeta.is_dir()
-        || dmeta.uid() != euid
-        || (dmeta.mode() & 0o777) != 0o700
+    if unsafe { libc::fstat(guard.dir_fd, &mut dst) } != 0
+        || (dst.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        || dst.st_uid != euid
+        || (dst.st_mode & 0o777) != 0o700
     {
         return Err(RtErr::Msg("privsep broker dir failed 0700 ownership check"));
     }
@@ -1572,17 +1622,29 @@ fn create_private_unix_broker_listener(
     if euid == 0 {
         if let Some((wuid, wgid)) = worker_uid_gid {
             if wuid != 0 {
-                let sock_c = CString::new(sock_path.as_os_str().as_bytes())
-                    .map_err(|_| RtErr::Msg("invalid NUL in privsep broker sock"))?;
-                if unsafe { libc::chown(sock_c.as_ptr(), wuid, wgid) } != 0 {
+                // 1. Chown b.sock without following symlinks while dir_fd is still root:root 0700.
+                if unsafe {
+                    libc::fchownat(
+                        guard.dir_fd,
+                        c"b.sock".as_ptr(),
+                        wuid,
+                        wgid,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } != 0
+                {
                     return Err(RtErr::Io(
-                        "privsep unix broker sock chown",
+                        "privsep unix broker sock fchownat",
                         io::Error::last_os_error(),
                     ));
                 }
-                if unsafe { libc::chown(dir_c.as_ptr(), wuid, wgid) } != 0 {
+                // 2. Keep dir_fd owned by root:wgid mode 0710 so the worker can traverse to
+                //    connect to b.sock, but CANNOT rename dir_path or replace b.sock.
+                if unsafe { libc::fchown(guard.dir_fd, 0, wgid) } != 0
+                    || unsafe { libc::fchmod(guard.dir_fd, 0o710 as libc::mode_t) } != 0
+                {
                     return Err(RtErr::Io(
-                        "privsep unix broker dir chown",
+                        "privsep unix broker dir fchown/fchmod",
                         io::Error::last_os_error(),
                     ));
                 }

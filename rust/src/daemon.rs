@@ -3313,6 +3313,36 @@ fn handle_tcp_client(
                 let _ = ch.conn.shutdown(Shutdown::Both);
                 return Ok(());
             }
+            #[cfg(unix)]
+            {
+                if let Err(msg) = crate::pty_sys::validate_root_exec_target(
+                    unsafe { libc::geteuid() },
+                    link.target_user.as_deref(),
+                    allow_root_users,
+                ) {
+                    aud.rec("user_denied", msg);
+                    let _ = ch.send_frame(&Mote2Frame::ChanClose {
+                        chan_id,
+                        code: POLICY_DENIED_CHAN_CODE,
+                    });
+                    let _ = ch.conn.flush();
+                    let _ = ch.conn.shutdown(Shutdown::Write);
+                    return Err(RtErr::Msg(msg));
+                }
+                if let Some(ref u) = link.target_user {
+                    if let Err(e) = validate_in_process_target_user(u, allow_root_users) {
+                        let msg = e.to_string();
+                        aud.rec("user_denied", &msg);
+                        let _ = ch.send_frame(&Mote2Frame::ChanClose {
+                            chan_id,
+                            code: POLICY_DENIED_CHAN_CODE,
+                        });
+                        let _ = ch.conn.flush();
+                        let _ = ch.conn.shutdown(Shutdown::Write);
+                        return Err(RtErr::Owned(msg));
+                    }
+                }
+            }
             aud.rec("unix_fwd", &target_host);
             #[cfg(unix)]
             {
@@ -3523,6 +3553,16 @@ fn handle_tcp_client(
             rev.set_detail(rdet);
             rev.set_required_cap(CAP_BULK_CP);
 
+            #[cfg(unix)]
+            if let Err(msg) = crate::pty_sys::validate_root_exec_target(
+                unsafe { libc::geteuid() },
+                link.target_user.as_deref(),
+                allow_root_users,
+            ) {
+                aud.rec("user_denied", msg);
+                send_cp_error_close(&mut ch, chan_id, CP_ERR_PERMISSION);
+                return Err(RtErr::Msg(msg));
+            }
             if let Some(ref u) = link.target_user {
                 if let Some(ref brk) = exec_broker {
                     return serve_tcp_bulk_cp_brokered(
@@ -3570,14 +3610,16 @@ struct MuxExec {
     stderr_eof: bool,
     exit_code: Option<u32>,
     blob_capture: Option<Vec<u8>>,
+    stdin_credit_unacked: usize,
 }
 
 impl MuxExec {
-    fn flush_stdin(&mut self) -> bool {
+    fn flush_stdin(&mut self) -> (bool, usize) {
         if self.backend_stdin_closed {
-            return false;
+            return (false, 0);
         }
         let mut progressed = false;
+        let mut drained = 0usize;
         while self.stdin_off < self.pending_stdin.len() {
             match self
                 .backend
@@ -3586,6 +3628,7 @@ impl MuxExec {
                 Ok(0) => break,
                 Ok(n) => {
                     self.stdin_off += n;
+                    drained = drained.saturating_add(n);
                     progressed = true;
                 }
                 Err(e) if is_would_block(&e) => break,
@@ -3611,7 +3654,7 @@ impl MuxExec {
             self.backend_stdin_closed = true;
             progressed = true;
         }
-        progressed
+        (progressed, drained)
     }
 }
 
@@ -4006,15 +4049,9 @@ fn serve_tcp_mux_session(
             Err(_) => break,
         }
 
-        // 3. Read encrypted frames from client (with bounded TX and STDIN backpressure).
-        let stdin_backpressured = execs.iter().any(|e| {
-            !e.backend_stdin_closed
-                && e.pending_stdin.len().saturating_sub(e.stdin_off) >= MAX_MUX_STDIN_BUF
-        });
-        if ch.pending.len() < 8
-            && !stdin_backpressured
-            && tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF
-        {
+        // 3. Read encrypted frames from client (bounded by TX room; per-req_id stdin window
+        //    prevents head-of-line blocking so ExecSignal, MUX_PING, and sibling channels stay live).
+        if ch.pending.len() < 8 && tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF {
             match poll_tcp_nb(&mut ch.conn, &mut ch.tb, &mut ch.pending, &mut rx_tmp) {
                 Ok(None) | Err(_) => break,
                 Ok(Some(0)) => {}
@@ -4022,11 +4059,7 @@ fn serve_tcp_mux_session(
             }
         }
 
-        while !execs.iter().any(|e| {
-            !e.backend_stdin_closed
-                && e.pending_stdin.len().saturating_sub(e.stdin_off) >= MAX_MUX_STDIN_BUF
-        }) && tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF
-        {
+        while tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF {
             let Some(pkt) = ch.pending.pop_front() else {
                 break;
             };
@@ -4131,6 +4164,7 @@ fn serve_tcp_mux_session(
                                 stderr_eof: false,
                                 exit_code: None,
                                 blob_capture: Some(Vec::new()),
+                                stdin_credit_unacked: 0,
                             });
                         }
                         Err(e) => {
@@ -4148,14 +4182,41 @@ fn serve_tcp_mux_session(
                     eof,
                     data,
                 } => {
-                    if let Some(ex) = execs.iter_mut().find(|e| e.req_id == req_id) {
-                        if !data.is_empty() && !ex.backend_stdin_closed && !ex.client_stdin_eof {
-                            ex.pending_stdin.extend_from_slice(&data);
-                            ex.flush_stdin();
+                    if let Some(pos) = execs.iter().position(|e| e.req_id == req_id) {
+                        let mut overflowed = false;
+                        {
+                            let ex = &mut execs[pos];
+                            if !data.is_empty() && !ex.backend_stdin_closed && !ex.client_stdin_eof {
+                                let queued = ex.pending_stdin.len().saturating_sub(ex.stdin_off);
+                                // Hard per-exec DoS cap (4x the 64 KiB client window): fail closed
+                                // on a non-windowed peer rather than silently dropping bytes or
+                                // blocking sibling channels on the shared mux session.
+                                if queued.saturating_add(data.len()) > MAX_MUX_STDIN_BUF * 4 {
+                                    overflowed = true;
+                                } else {
+                                    ex.pending_stdin.extend_from_slice(&data);
+                                    let (_, drained) = ex.flush_stdin();
+                                    ex.stdin_credit_unacked =
+                                        ex.stdin_credit_unacked.saturating_add(drained);
+                                }
+                            }
+                            if !overflowed && eof {
+                                ex.client_stdin_eof = true;
+                                let (_, drained) = ex.flush_stdin();
+                                ex.stdin_credit_unacked =
+                                    ex.stdin_credit_unacked.saturating_add(drained);
+                            }
                         }
-                        if eof {
-                            ex.client_stdin_eof = true;
-                            ex.flush_stdin();
+                        if overflowed {
+                            let dropped = execs.swap_remove(pos);
+                            agent_fwds.retain(|a| a.bound_req_id != Some(dropped.req_id));
+                            seal_mux_exec_error(
+                                &mut ch,
+                                &mut tx_buf,
+                                req_id,
+                                125,
+                                "mux stdin window exceeded",
+                            )?;
                         }
                     }
                 }
@@ -4336,6 +4397,23 @@ fn serve_tcp_mux_session(
                             continue;
                         }
                     };
+                    #[cfg(unix)]
+                    if let Err(msg) = crate::pty_sys::validate_root_exec_target(
+                        unsafe { libc::geteuid() },
+                        link.target_user.as_deref(),
+                        allow_root_users,
+                    ) {
+                        aud.rec("user_denied", msg);
+                        ch.seal_frame_into(
+                            &Mote2Frame::ChanClose {
+                                chan_id,
+                                code: CP_ERR_PERMISSION,
+                            },
+                            false,
+                            &mut tx_buf,
+                        )?;
+                        continue;
+                    }
                     if let Some(ref u) = link.target_user {
                         if let Some(brk) = exec_broker {
                             if target_port != CP_MODE_UPLOAD && target_port != CP_MODE_DOWNLOAD {
@@ -4758,7 +4836,21 @@ fn serve_tcp_mux_session(
         while idx < execs.len() {
             let ex = &mut execs[idx];
             ex.backend.pump();
-            if ex.flush_stdin() {
+            let (stdin_prog, stdin_drained) = ex.flush_stdin();
+            if stdin_prog {
+                did_work = true;
+            }
+            if stdin_drained > 0 {
+                ex.stdin_credit_unacked = ex.stdin_credit_unacked.saturating_add(stdin_drained);
+            }
+            if !ex.backend_stdin_closed
+                && (ex.stdin_credit_unacked >= 16_384
+                    || (ex.stdin_credit_unacked > 0 && ex.pending_stdin.is_empty()))
+                && tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF
+            {
+                let credit = (ex.stdin_credit_unacked as u32).to_le_bytes();
+                ex.stdin_credit_unacked = 0;
+                ch.seal_exec_data_into(ex.req_id, STREAM_STDIN, false, &credit, &mut tx_buf)?;
                 did_work = true;
             }
             if !ex.stdout_eof && tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF {
@@ -5199,11 +5291,7 @@ fn serve_tcp_mux_session(
         }
 
         let tx_room_now = tx_buf.len().saturating_sub(tx_off) < MAX_MUX_TX_BUF;
-        let stdin_backpressured_now = execs.iter().any(|e| {
-            !e.backend_stdin_closed
-                && e.pending_stdin.len().saturating_sub(e.stdin_off) >= MAX_MUX_STDIN_BUF
-        });
-        let has_ready_in = !ch.pending.is_empty() && !stdin_backpressured_now && tx_room_now;
+        let has_ready_in = !ch.pending.is_empty() && tx_room_now;
         let has_ready_out =
             execs.iter().any(|e| e.backend.has_buffered_output()) && tx_room_now;
         let has_active_dl = bulk_cps.iter().any(|c| {
@@ -5225,7 +5313,7 @@ fn serve_tcp_mux_session(
                     1 + execs.len() * 3 + tcp_fwds.len() + agent_fwds.len() * 2,
                 );
                 let mut conn_ev = 0i16;
-                if !stdin_backpressured_now && tx_room_now {
+                if tx_room_now {
                     conn_ev |= libc::POLLIN;
                 }
                 if tx_off < tx_buf.len() {

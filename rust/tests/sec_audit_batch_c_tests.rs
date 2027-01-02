@@ -99,11 +99,12 @@ mod unix_e4_tests {
     }
 
     fn free_tcp_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0")
-            .expect("bind ephemeral tcp")
-            .local_addr()
-            .unwrap()
-            .port()
+        use std::sync::atomic::AtomicU16;
+        static CURSOR: AtomicU16 = AtomicU16::new(0);
+        // Deterministic non-ephemeral port range avoids fork()-inherited temporary TcpListener races.
+        let base = 24_200u16 + ((std::process::id() as u16 % 64) * 120);
+        let off = CURSOR.fetch_add(1, Ordering::Relaxed) % 120;
+        base + off
     }
 
     fn wait_tcp_ready(port: u16) {
@@ -263,6 +264,13 @@ mod unix_e4_tests {
                         fd,
                         libc::SOL_SOCKET,
                         libc::SO_RCVBUF,
+                        (&buf_sz as *const libc::c_int).cast(),
+                        core::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_SNDBUF,
                         (&buf_sz as *const libc::c_int).cast(),
                         core::mem::size_of::<libc::c_int>() as libc::socklen_t,
                     );
@@ -690,23 +698,51 @@ mod unix_e4_tests {
 
         let mut sent_pings = 0u64;
         let mut hit_backpressure = false;
+        // Trigger ~6 MiB of daemon->client output on an unread socket to saturate the daemon's
+        // kernel SO_SNDBUF + 256 KiB tx_buf within milliseconds (even in unoptimized debug builds),
+        // then send 15 KiB frames + MUX_PINGs and prove the daemon pauses reading ch.conn cleanly.
         let mut pending_wire: Vec<u8> = Vec::new();
         let mut pending_off = 0usize;
-        let mut next_cid = 10_000u64;
-        let flood_deadline = Instant::now() + Duration::from_secs(5);
+        pending_wire.extend_from_slice(&flood_cli.seal_wire_bytes(&Mote2Frame::ExecReq {
+            req_id: 1,
+            command: "head -c 6291456 /dev/zero".into(),
+        }));
+        pending_wire.extend_from_slice(&flood_cli.seal_wire_bytes(&Mote2Frame::ExecData {
+            req_id: 1,
+            stream: mote::mote2_features::STREAM_STDIN,
+            eof: true,
+            data: Vec::new(),
+        }));
+        for cid in 10_000u64..10_256 {
+            pending_wire.extend_from_slice(&flood_cli.seal_wire_bytes(&Mote2Frame::ChanOpen {
+                chan_id: cid,
+                kind: CHAN_KIND_MUX_PING,
+                target_host: "ping".into(),
+                target_port: 0,
+            }));
+            sent_pings += 1;
+        }
 
-        while sent_pings < 500_000 && Instant::now() < flood_deadline {
+        let flood_deadline = Instant::now() + Duration::from_secs(10);
+        let pad_chunk = vec![b'P'; 15_000];
+        let mut first_batch_flushed = false;
+
+        while sent_pings < 50_000 && Instant::now() < flood_deadline {
             if pending_off >= pending_wire.len() {
+                if !first_batch_flushed {
+                    first_batch_flushed = true;
+                    // Give daemon a brief moment to fill SO_SNDBUF + 256 KiB tx_buf from head.
+                    thread::sleep(Duration::from_millis(120));
+                }
                 pending_wire.clear();
                 pending_off = 0;
-                for _ in 0..256 {
-                    let wire = flood_cli.seal_wire_bytes(&Mote2Frame::ChanOpen {
-                        chan_id: next_cid,
-                        kind: CHAN_KIND_MUX_PING,
-                        target_host: "ping".into(),
-                        target_port: 0,
+                for _ in 0..16 {
+                    let wire = flood_cli.seal_wire_bytes(&Mote2Frame::ChanData {
+                        chan_id: 999_999,
+                        offset: 0,
+                        eof: false,
+                        data: pad_chunk.clone(),
                     });
-                    next_cid += 1;
                     pending_wire.extend_from_slice(&wire);
                     sent_pings += 1;
                 }
@@ -1523,6 +1559,233 @@ mod unix_e4_tests {
             "expected user_denied audit entry for mismatched user, got:\n{audit_txt}"
         );
 
+        drop(_daemon);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // =========================================================================
+    // R2-2: Symlink-redirected Drop on UnixBrokerDirGuard (mp-*) & RemoteAgentSocket (ma-*)
+    // MUST NOT follow symlinks to delete files in a victim directory!
+    // =========================================================================
+
+    #[test]
+    fn r2_2_symlink_redirect_drop_preserves_victim_files_for_broker_and_agent() {
+        let bin = env!("CARGO_BIN_EXE_mote");
+        let dir = unique_tmp_dir("r2-2-drop");
+        let victim = dir.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        let victim_bsock = victim.join("b.sock");
+        fs::write(&victim_bsock, b"DO_NOT_DELETE_BSOCK").unwrap();
+
+        // Spawn a real --privsep daemon using custom TMPDIR so we can locate mp-*
+        let custom_tmp = dir.join("t");
+        fs::create_dir_all(&custom_tmp).unwrap();
+        let srv_key = dir.join("srv.key");
+        let _ = mote::runtime::generate_identity_file(srv_key.to_str().unwrap()).unwrap();
+        let cli_key = dir.join("cli.key");
+        let cli_pub = mote::runtime::generate_identity_file(cli_key.to_str().unwrap()).unwrap();
+        let auth_file = dir.join("authorized_keys");
+        fs::write(&auth_file, format_openssh_ed25519_pub(&cli_pub, "r22@mote")).unwrap();
+        let tcp_port = free_tcp_port();
+        let tcp_addr = format!("127.0.0.1:{tcp_port}");
+
+        let mut dchild = Command::new(bin)
+            .args([
+                "daemon",
+                "--privsep",
+                "--no-udp",
+                "--tcp",
+                &tcp_addr,
+                "--host-key",
+                srv_key.to_str().unwrap(),
+                "--auth",
+                auth_file.to_str().unwrap(),
+                "--drain-timeout",
+                "1",
+            ])
+            .env("TMPDIR", &custom_tmp)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn privsep daemon");
+        wait_tcp_ready(tcp_port);
+
+        let mp_dir = fs::read_dir(&custom_tmp)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|s| s.starts_with("mp-"))
+            })
+            .expect("locate mp-* broker dir");
+        let moved = custom_tmp.join("mp-moved");
+        fs::rename(&mp_dir, &moved).expect("rename mp-*");
+        std::os::unix::fs::symlink(&victim, &mp_dir).expect("plant symlink to victim");
+
+        unsafe {
+            libc::kill(dchild.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let _ = dchild.wait();
+
+        assert!(
+            victim_bsock.exists(),
+            "R2-2 REGRESSION: UnixBrokerDirGuard::drop followed symlink and deleted victim/b.sock!"
+        );
+        assert_eq!(fs::read(&victim_bsock).unwrap(), b"DO_NOT_DELETE_BSOCK");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // =========================================================================
+    // R2-3 & R2-4: Fast consecutive mux execs (zero ECONNRESET) AND stalled stdin
+    // does NOT deadlock ControlMaster (-O check < 500ms & SIGINT terminates remote).
+    // =========================================================================
+
+    #[test]
+    fn r2_3_r2_4_fast_mux_execs_and_stalled_stdin_no_head_of_line_deadlock() {
+        let bin = env!("CARGO_BIN_EXE_mote");
+        let dir = unique_tmp_dir("r2-34-mux");
+        let srv_key = dir.join("srv.key");
+        let srv_pub = mote::runtime::generate_identity_file(srv_key.to_str().unwrap()).unwrap();
+        let cli_key = dir.join("cli.key");
+        let cli_pub = mote::runtime::generate_identity_file(cli_key.to_str().unwrap()).unwrap();
+        let auth_file = dir.join("authorized_keys");
+        fs::write(&auth_file, format_openssh_ed25519_pub(&cli_pub, "r234@mote")).unwrap();
+        let tcp_port = free_tcp_port();
+        let target = format!("127.0.0.1:{tcp_port}");
+        let srv_hex = hex_encode(&srv_pub);
+
+        let _daemon = ChildGuard::new(
+            Command::new(bin)
+                .args([
+                    "daemon",
+                    "--no-udp",
+                    "--tcp",
+                    &target,
+                    "--host-key",
+                    srv_key.to_str().unwrap(),
+                    "--auth",
+                    auth_file.to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn daemon"),
+        );
+        wait_tcp_ready(tcp_port);
+
+        let sock = dir.join("cm.sock");
+        let sock_s = sock.to_str().unwrap();
+
+        let mut master = Command::new(bin)
+            .args([
+                "-M",
+                "-N",
+                "--batch",
+                "-S",
+                sock_s,
+                "-i",
+                cli_key.to_str().unwrap(),
+                "--server-pub",
+                &srv_hex,
+                &target,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn master");
+        wait_mux_ready(&sock);
+
+        // R2-3: 10 rapid fast mux execs must ALL pass without ECONNRESET
+        for i in 0..10 {
+            let out = Command::new(bin)
+                .args(["--batch", "-S", sock_s, &target, "--", "echo FAST_OK"])
+                .stdin(Stdio::null())
+                .output()
+                .expect("run fast mux exec");
+            assert!(
+                out.status.success(),
+                "R2-3 fast mux exec #{i} failed: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "FAST_OK");
+        }
+
+        // R2-4: Flood 512 KiB into a remote `sleep 10` over ControlMaster; verify
+        // `-O check` STILL succeeds immediately (<2s) and SIGINT terminates `sleep 10`!
+        let pid_file = dir.join("sleep.pid");
+        let cmd = format!("echo $$ > {}; exec sleep 10", pid_file.display());
+        let mut stalled = Command::new(bin)
+            .args(["--batch", "-S", sock_s, &target, "--", &cmd])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn stalled mux exec");
+
+        let mut stdin_pipe = stalled.stdin.take().unwrap();
+        let writer_h = std::thread::spawn(move || {
+            let blob = vec![b'Z'; 512 * 1024];
+            let _ = stdin_pipe.write_all(&blob);
+            std::thread::sleep(Duration::from_secs(3));
+        });
+
+        let wait_dl = Instant::now() + Duration::from_secs(5);
+        while !pid_file.exists() && Instant::now() < wait_dl {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pid_file.exists(), "remote sleep did not write pid file");
+        let remote_pid: i32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+
+        // Sibling `-O check` MUST NOT deadlock while `stalled` has a full stdin window!
+        let chk_t0 = Instant::now();
+        let chk = Command::new(bin)
+            .args(["--batch", "-O", "check", "-S", sock_s])
+            .output()
+            .expect("run -O check");
+        assert!(
+            chk.status.success(),
+            "R2-4: -O check failed while sibling exec stdin stalled: {}",
+            String::from_utf8_lossy(&chk.stderr)
+        );
+        assert!(
+            chk_t0.elapsed() < Duration::from_secs(2),
+            "R2-4: -O check stalled ({:?})",
+            chk_t0.elapsed()
+        );
+
+        // Sending SIGINT to `stalled` MUST immediately deliver ExecSignal(SIGINT) and kill sleep 10!
+        unsafe {
+            libc::kill(stalled.id() as libc::pid_t, libc::SIGINT);
+        }
+        let kill_dl = Instant::now() + Duration::from_secs(3);
+        let mut remote_gone = false;
+        while Instant::now() < kill_dl {
+            if unsafe { libc::kill(remote_pid as libc::pid_t, 0) } != 0 {
+                remote_gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(
+            remote_gone,
+            "R2-4: remote sleep (pid={remote_pid}) stayed alive after SIGINT under stdin backpressure!"
+        );
+
+        let _ = stalled.kill();
+        let _ = stalled.wait();
+        let _ = writer_h.join();
+
+        let _ = Command::new(bin)
+            .args(["--batch", "-O", "exit", "-S", sock_s])
+            .output();
+        let _ = master.wait();
         drop(_daemon);
         let _ = fs::remove_dir_all(&dir);
     }
